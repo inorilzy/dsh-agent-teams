@@ -160,14 +160,14 @@ function integrationNote(integrationMode, selectChecksByFiles) {
 // When the captain should pick each built-in preset; only presets the profile has are named.
 const presetUse = {
   architect: 'for the root ticket that fixes the interfaces, skeletons and shared registries other tickets build on',
-  implementer: 'for ordinary code and its tests, including tests for existing code',
-  frontend: 'for user interface work',
+  implementer: 'for ordinary non-UI code with a settled contract and its tests, including tests for existing code',
+  frontend: 'for user interface work (components, styles, rendering, copy)',
   scribe: 'for docs, comments, config and the mechanical ticket that registers upstream modules in a shared file',
   debugger: 'for bug fixes and failing checks, which automatic fix tickets also use',
   verifier: 'for acceptance on real hosts, browsers or SDKs',
-  explorer: 'for read-only codebase search and external documentation lookups',
+  explorer: 'for read-only codebase search and external documentation lookups that return facts, not judgements',
   auditor: 'for read-only security, permission, concurrency and data-integrity audits',
-  reviewer: 'for read-only code review of correctness, edge cases and spec alignment',
+  reviewer: 'for read-only code review of correctness, edge cases and spec alignment (security goes to auditor)',
 }
 
 const subagentNamePattern = /^[a-z][a-z0-9-]{0,31}$/
