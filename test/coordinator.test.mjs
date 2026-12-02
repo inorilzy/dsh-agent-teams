@@ -1527,6 +1527,9 @@ test('a trial merge conflict goes back to the ticket worker, which merges the ti
             gateA.release()
           } else if (job.attempt === 1) {
             await gateA.wait
+            // B already owns the old base; wait for A's publication, not just
+            // its commit, so this fixture deterministically makes B conflict.
+            await until(async () => (await co.status(q)).tickets.find((row) => row.id === 'A').status === 'INTEGRATED', 'A integrated before B submits')
             await editShared(job, 'from B')
           } else {
             // The resumed worker merges the integration tip, resolving to both lines.
@@ -1579,6 +1582,8 @@ test('conflict requeues are bounded; then the ticket needs attention with the co
           gateA.release()
         } else {
           await gateA.wait
+          if (job.attempt === 1)
+            await until(async () => (await co.status(q)).tickets.find((row) => row.id === 'A').status === 'INTEGRATED', 'A integrated before B submits')
           // Each attempt commits another conflicting edit without merging the tip.
           await editShared(job, 'from B ' + job.attempt)
         }
