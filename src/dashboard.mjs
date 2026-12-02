@@ -322,6 +322,7 @@ export class RunCatalog {
         selected = {
           ...summaryRow,
           ...(cursor ? { eventCursor: cursor } : {}),
+          ...(data.cleanupPending ? { cleanupPending: true } : {}),
           ...(data.runReview ? { runReview: data.runReview } : {}),
           ...(data.specSnapshot ? { specSnapshot: data.specSnapshot } : {}),
           ...(data.budget ? { budget: data.budget } : {}),

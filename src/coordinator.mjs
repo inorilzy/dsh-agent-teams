@@ -584,6 +584,7 @@ export class Coordinator {
         again: false,
         work: new Map(),
         integration: null,
+        cleaningTicket: null,
         // Worker-side checks in flight, by ticket ID; at most run.limit of them.
         verifying: new Map(),
         // Probe checkouts that could not be created, by ticket: { tries, at } for a bounded delayed retry.
@@ -930,6 +931,9 @@ export class Coordinator {
     const artifacts = run.db.integratedArtifacts()
     const contextByTicket = latestContextInputs(run.db.events())
     const runReview = run.db.reviewStatus()
+    // Final verification and the optional owner review gate still define completion.
+    const complete = tickets.every((t) => t.status === 'INTEGRATED') &&
+      (!endMode(m.manifest) || run.db.finalVerified(m.tipSha)) && (!runReview || runReview.state === 'approved')
     return {
       runId: m.runId,
       ...(artifacts.length ? { artifacts } : {}),
@@ -940,10 +944,7 @@ export class Coordinator {
       ...(m.manifest.budget ? { budget: run.db.budgetStatus(m.manifest.budget) } : {}),
       ...(m.manifest.specSnapshot ? { specSnapshot: specSnapshotSummary(m.manifest.specSnapshot) } : {}),
       mode: m.mode,
-      // An end-mode run completes only once the final full check passed at its tip.
-      complete:
-        tickets.every((t) => t.status === 'INTEGRATED') && (!endMode(m.manifest) || run.db.finalVerified(m.tipSha)) &&
-        (!runReview || runReview.state === 'approved'),
+      complete,
       // The settings frozen at dag_run, not the live profile.
       integration: integrationOf(m.manifest),
       // Live progress for the final full check or its bisection.
@@ -957,6 +958,8 @@ export class Coordinator {
       revision: run.db.revision(this.agents),
       maxWorkers: Math.min(this.maxWorkers, run.limit),
       counts,
+      cleanupPending: m.mode !== 'cancelled' && (run.cleaningTicket !== null ||
+        (this.autoCleanup && !this.stopping && complete && tickets.some((t) => !t.cleanup))),
       cleanup: {
         cleaned: tickets.filter((t) => t.cleanup === 'cleaned').length,
         skipped: tickets.filter((t) => t.cleanup === 'skipped').length,
@@ -1021,7 +1024,9 @@ export class Coordinator {
                 ? run.integration.phase
                 : status === 'SUBMITTED'
                   ? (run.verifying.get(id)?.phase ?? null)
-                  : null,
+                  : status === 'INTEGRATED' && run.cleaningTicket === id
+                    ? { stage: 'cleanup' }
+                    : null,
           workerLifecycle: publicWorkerLifecycle(lifecycles.get(id)),
           // Worker modes: the latest worker-side result { sourceSha, coveredTip, ok, failed }.
           workerVerify: workerResults.get(id) ?? null,
@@ -1371,6 +1376,7 @@ export class Coordinator {
       let result
       if (!t.path || !t.branch) result = { status: 'skipped', reason: 'no recorded worktree' }
       else {
+        run.cleaningTicket = t.id
         try {
           result = await git.cleanupWorktree(m.repo, {
             path: t.path,
@@ -1381,6 +1387,8 @@ export class Coordinator {
           })
         } catch (err) {
           result = { status: 'skipped', reason: 'refused: ' + message(err) }
+        } finally {
+          run.cleaningTicket = null
         }
       }
       run.db.recordCleanup(t.id, result.status, result.reason ?? null)

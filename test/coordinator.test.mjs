@@ -1010,6 +1010,8 @@ test(
         if (s.counts.NEEDS_ATTENTION) throw Error(JSON.stringify(s))
         return s.complete && s
       }, 'complete')
+      assert.equal(done.cleanupPending, true)
+      assert.ok(done.tickets.every((row) => row.livePhase === null))
       const tip = await git(cwd, 'rev-parse', 'integration/auto-clean')
       await sleep(300)
       // Nothing is removed before the completion notice reaches the captain.
@@ -1023,6 +1025,8 @@ test(
         return s.tickets.every((r) => r.cleanup === 'cleaned') && s
       }, 'auto cleanup')
       assert.equal(notices.length, 1)
+      assert.equal(cleaned.cleanupPending, false)
+      assert.ok(cleaned.tickets.every((row) => row.livePhase === null))
       assert.deepEqual(cleaned.cleanup, { cleaned: 2, skipped: 0 })
       for (const row of done.tickets) assert.equal(await exists(join(row.path, 'A.txt')), false)
       assert.deepEqual(await ticketBranches(cwd), [])
