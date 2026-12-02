@@ -322,6 +322,7 @@ export class RunCatalog {
         selected = {
           ...summaryRow,
           ...(cursor ? { eventCursor: cursor } : {}),
+          livePhaseRevision: coordinator.livePhaseRevision?.(file) ?? null,
           ...(data.cleanupPending ? { cleanupPending: true } : {}),
           ...(data.runReview ? { runReview: data.runReview } : {}),
           ...(data.specSnapshot ? { specSnapshot: data.specSnapshot } : {}),
@@ -857,8 +858,6 @@ function ticketBlocker(ticket, run) {
   if (ticket.status === 'SUBMITTED' && !ticket.livePhase) return 'integration'
   if (ticket.status === 'NEEDS_ATTENTION' && ticket.workerLifecycle?.stopRequestedAt && !ticket.workerLifecycle.stoppedAt)
     return 'stop-unconfirmed'
-  if (ticket.status === 'RUNNING' && ticket.mailbox?.some(q =>
-    q.status === 'pending' && q.sender?.ticketId === ticket.id)) return 'unanswered-question'
   return null
 }
 
@@ -913,7 +912,9 @@ export function mountDashboard(ctx, catalog, coordinator, captainOf) {
         if (after !== null) {
           const entry = catalog.entries(parent).find(row => row.key === key)
           if (!entry) return new Response('Unknown run', { status: 404, headers: noStore })
-          return Response.json(readRunEvents(entry.file, entry, { seq: Number(after), id: anchor }), { headers: noStore })
+          const page = readRunEvents(entry.file, entry, { seq: Number(after), id: anchor })
+          return Response.json({ ...page, livePhaseRevision: coordinator.livePhaseRevision?.(entry.file) ?? null },
+            { headers: noStore })
         }
         const view = catalog.read(coordinator, key, parent, captainOf)
         return view

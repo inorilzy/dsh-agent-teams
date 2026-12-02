@@ -669,6 +669,16 @@ export class Coordinator {
   // An owner dashboard can only observe an already-attached run through this
   // method. It cannot attach to a repository or wake its scheduler.
   // Only the selected run passes now: its timing reads every event of the ledger.
+  livePhaseRevision(file) {
+    const run = this.runs.get(file)
+    if (!run) return null
+    return hash(JSON.stringify([
+      [...run.work].map(([id, job]) => [id, job.phase]),
+      [...run.verifying].map(([id, job]) => [id, job.phase]),
+      run.integration?.phase ?? null, run.cleaningTicket,
+    ]))
+  }
+
   peek(file, now) {
     const run = this.runs.get(file)
     if (!run) return null

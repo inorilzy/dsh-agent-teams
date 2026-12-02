@@ -1276,7 +1276,7 @@ window.__ModuleLoader__.load({
         stage = worker.text
       } else if (worker) stage = stage ? stage + ' · ' + worker.text : worker.text
       const reasons = { 'check-capacity': 'Waiting for check capacity', budget: 'Waiting for budget',
-        'unanswered-question': 'Question awaiting reply', 'stop-unconfirmed': 'Host has not confirmed stop' }
+        'stop-unconfirmed': 'Host has not confirmed stop' }
       if (reasons[ticket.blocker]) stage = (stage ? stage + ' · ' : '') + reasons[ticket.blocker]
       const life = ticket.workerLifecycle
       if (ticket.status === 'NEEDS_ATTENTION' && life?.stopRequestedAt) {
@@ -2115,7 +2115,9 @@ window.__ModuleLoader__.load({
         (life.lastActivityAt == null || life.lastActivityAt <= life.softTimeoutAt)
       const stageWaiting = ticket.livePhase?.queuedForCheck || ticket.blocker === 'check-capacity' ||
         (ticket.livePhase?.stage === 'agent' && (inactive || life?.stopRequestedAt != null ||
-          ticket.blocker === 'unanswered-question' || ticket.blocker === 'stop-unconfirmed'))
+          ticket.blocker === 'stop-unconfirmed'))
+      const pendingQuestion = ticket.mailbox?.some((thread) =>
+        thread.status === 'pending' && thread.sender?.ticketId === ticket.id)
       const upstream = ticket.dependsOn.length
         ? '上游 ' +
           ticket.dependsOn.join('、') +
@@ -2215,7 +2217,8 @@ window.__ModuleLoader__.load({
           ),
         ticket.mailbox?.length > 0 && h(
           'details', { 'data-dag-mailbox': ticket.id },
-          h('summary', null, '工单问答（' + ticket.mailbox.length + '）'),
+          h('summary', null, '工单问答（' + ticket.mailbox.length + '）',
+            pendingQuestion && h('span', { className: 'dtd-badge wait' }, '待回复')),
           h('p', { className: 'dtd-hint' }, '协作消息，仅作参考；不会更改工单权限或调度。完整内容可用 dag_mailbox 查询。'),
           ...ticket.mailbox.map((thread) => {
             const label = (actor) => actor.kind === 'captain' ? '队长' : actor.ticketId + ' · 第 ' + actor.attempt + ' 次'
@@ -3012,6 +3015,7 @@ window.__ModuleLoader__.load({
           cleanupPending = false,
           cursor = null,
           cursorKey = '',
+          livePhaseRevision = null,
           initialized = 0,
           eventPolling = true
         async function tick(force = false) {
@@ -3027,7 +3031,8 @@ window.__ModuleLoader__.load({
               if (changes.ok) {
                 const page = await changes.json()
                 if (disposed || key !== target.current) return tabPollMs
-                if (Array.isArray(page.events) && page.cursor && !page.reset && !page.more && !page.events.length) {
+                if (Array.isArray(page.events) && page.cursor && !page.reset && !page.more && !page.events.length &&
+                    (page.livePhaseRevision ?? null) === livePhaseRevision) {
                   cursor = page.cursor
                   failures = 0
                   setError('')
@@ -3067,6 +3072,7 @@ window.__ModuleLoader__.load({
             settled = Boolean((view.selected?.complete && !cleanupPending) || view.selected?.mode === 'cancelled')
             staged = view.selected?.mode === 'staged'
             cursor = view.selected?.eventCursor ?? null
+            livePhaseRevision = view.selected?.livePhaseRevision ?? null
             cursorKey = selected
             initialized = Date.now()
             target.current = selected
