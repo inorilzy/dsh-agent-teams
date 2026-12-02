@@ -8,6 +8,7 @@ import { readWorkerLifecycles } from './lifecycle.mjs'
 import { dispatchForTicket, dispatchPhases, latestDispatches } from './dispatch.mjs'
 import { TicketMailbox } from './mailbox.mjs'
 import { normalizeSpecSnapshot } from './spec-snapshot.mjs'
+import { artifactId, artifactRunLimit } from './artifacts.mjs'
 
 function sameDispatch(run, ticket, identity) {
   return identity && identity.runId === run?.runId && identity.ticketId === ticket.id &&
@@ -643,6 +644,12 @@ const SCHEMA = `
     stopRequestedAt INTEGER, stoppedAt INTEGER, stopError TEXT,
     PRIMARY KEY(ticketId, lease)
   );
+  CREATE TABLE IF NOT EXISTS artifacts (
+    artifactId TEXT PRIMARY KEY, ticketId TEXT NOT NULL REFERENCES tickets(id), attempt INTEGER NOT NULL,
+    childId TEXT NOT NULL, lease TEXT NOT NULL, sourceSha TEXT NOT NULL, name TEXT NOT NULL,
+    relativePath TEXT NOT NULL, sha256 TEXT NOT NULL, mediaType TEXT NOT NULL, size INTEGER NOT NULL, bytes BLOB NOT NULL,
+    UNIQUE(ticketId, attempt, lease, name)
+  );
   CREATE TABLE IF NOT EXISTS intents (
     ticketId TEXT PRIMARY KEY REFERENCES tickets(id), lease TEXT NOT NULL, oldTip TEXT NOT NULL,
     sourceSha TEXT NOT NULL, candidateSha TEXT NOT NULL
@@ -1267,7 +1274,7 @@ export class RunStore {
   }
 
   /** The caller must verify the Git completion receipt before entering this transaction. */
-  submitReceipt(id, lease, { attempt, childId, sourceSha, message, detail, detailTruncated }) {
+  submitReceipt(id, lease, { attempt, childId, sourceSha, message, detail, detailTruncated, artifacts = [] }) {
     text(sourceSha, 'submitted sourceSha')
     text(message, 'submission message')
     const report = normalizeWorkerReport(detail, detailTruncated)
@@ -1278,11 +1285,36 @@ export class RunStore {
       this.#db.prepare("UPDATE tickets SET status='SUBMITTED',sourceSha=?,message=? WHERE id=?")
         .run(sourceSha, message, id)
       this.#event('submitted', ticket, message, { from: 'RUNNING', to: 'SUBMITTED', lease, sourceSha, message })
+      if (artifacts.length) {
+        const used = this.#db.prepare('SELECT COALESCE(SUM(size),0) AS used FROM artifacts').get().used
+        if (used + artifacts.reduce((n, a) => n + a.size, 0) > artifactRunLimit)
+          throw new Error('Run artifact registry reached its 64 MiB limit')
+        const put = this.#db.prepare('INSERT INTO artifacts VALUES (?,?,?,?,?,?,?,?,?,?,?,?)')
+        for (const a of artifacts) {
+          if (!ticket.produces?.includes(a.name) || !ArrayBuffer.isView(a.bytes) || a.bytes.byteLength !== a.size)
+            throw new Error('Invalid captured artifact')
+          put.run(artifactId(run.runId, ticket, a), id, attempt, childId, lease, sourceSha,
+            a.name, a.relativePath, a.sha256, a.mediaType, a.size, a.bytes)
+        }
+      }
       if (report) this.#event('worker_report', ticket, 'Worker handoff report recorded', {
         ...report, runId: run.runId, ticketId: id, attempt, childId, lease, sourceSha,
       })
       return true
     })
+  }
+
+  integratedArtifacts() {
+    return this.#db.prepare(`SELECT a.artifactId,a.ticketId,a.attempt,a.sourceSha,a.name,
+      a.relativePath,a.sha256,a.mediaType,a.size FROM artifacts a JOIN tickets t ON t.id=a.ticketId
+      WHERE t.status='INTEGRATED' AND t.attempt=a.attempt AND t.childId=a.childId AND t.sourceSha=a.sourceSha
+      ORDER BY t.position,a.name`).all()
+  }
+
+  artifact(id) {
+    return this.#db.prepare(`SELECT a.* FROM artifacts a JOIN tickets t ON t.id=a.ticketId
+      WHERE a.artifactId=? AND t.status='INTEGRATED' AND t.attempt=a.attempt
+      AND t.childId=a.childId AND t.sourceSha=a.sourceSha`).get(id)
   }
 
   workerReports() {
