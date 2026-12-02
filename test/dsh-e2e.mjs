@@ -1,3 +1,4 @@
+import { commitFixture, fixtureCleanup, fixtureTarball } from './fixtures/platform.mjs'
 import test from 'node:test'
 import { reply } from './fixtures/provider.mjs'
 import assert from 'node:assert/strict'
@@ -10,7 +11,6 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
-  rmSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -20,6 +20,11 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { once } from 'node:events'
 import { DatabaseSync } from 'node:sqlite'
 
+function fixtureToolErrors(messages) {
+  return (messages ?? []).flatMap(message => Array.isArray(message.content) ? message.content : [])
+    .filter(part => part.type === 'tool_result' && part.is_error)
+    .map(part => JSON.stringify(part.content).slice(0, 1000))
+}
 const binPath = process.env.DSH_TEST_BIN
 const project = resolve(import.meta.dirname, '..')
 const supportedHostRange = JSON.parse(readFileSync(join(project, 'package.json'))).engines.dsh
@@ -140,7 +145,7 @@ test(
     const singleTicket = action === 'stop'
     const runId = 'dsh-' + action + '-fixture'
     const root = mkdtempSync(join(tmpdir(), 'dsh-agent-teams-' + action + '-'))
-    t.after(() => rmSync(root, { recursive: true, force: true }))
+    const cleanup = fixtureCleanup(t, root)
     const repo = join(root, 'repo'),
       home = join(root, 'dsh')
     mkdirSync(repo)
@@ -161,15 +166,15 @@ test(
       try {
         let raw = ''
         for await (const chunk of req) raw += chunk
-        const messages = JSON.stringify(JSON.parse(raw).messages)
+        const request = JSON.parse(raw)
+        const messages = JSON.stringify(request.messages)
+        const toolErrors = fixtureToolErrors(request.messages)
         if (!messages.includes('ROOT-DAG-CONTROL')) {
           if (singleTicket && messages.includes('CHILD-FIXTURE-B')) {
+            if (toolErrors.length) throw new Error('Fixture B tool failed: ' + toolErrors.join('; '))
             if (++otherWorkerRequests > 1) return reply(res)
-            return reply(res, 'bash', {
-              description: 'Commit the other ticket after A stopped',
-              command: 'printf fixture > B.txt && git add -- B.txt && git commit -m fixture -m ' +
-                "'DAG-Run: " + runId + "\nDAG-Ticket: B\nDAG-Attempt: 1\nDAG-Complete: yes'",
-            })
+            return commitFixture(res, request.tools, { runId, id: 'B',
+              description: 'Commit the other ticket after A stopped' })
           }
           // The worker's model turn stays open: only the host's abort can end it.
           childHeld = true
@@ -219,7 +224,7 @@ test(
     })
     server.listen(0, '127.0.0.1')
     await once(server, 'listening')
-    t.after(() => {
+    cleanup(() => {
       server.closeAllConnections()
       server.close()
     })
@@ -234,16 +239,7 @@ test(
       NO_PROXY: '127.0.0.1',
       TERM: 'dumb',
     }
-    const tarball =
-      process.env.DSH_TEST_TARBALL ??
-      join(
-        root,
-        execFileSync('npm', ['pack', project, '--pack-destination', root, '--silent'], {
-          cwd: root,
-          env,
-          encoding: 'utf8',
-        }).trim(),
-      )
+    const tarball = fixtureTarball(project, root, { cwd: root })
     execFileSync(process.execPath, [bin, 'plugin', '--profile', 'sdk', 'add', resolve(tarball)], {
       env,
       cwd: repo,
@@ -258,7 +254,7 @@ test(
     )
     const cp = spawn(process.execPath, [bin, '--profile', 'sdk'], { cwd: repo, env, stdio: ['pipe', 'pipe', 'pipe'] })
     const exit = once(cp, 'exit')
-    t.after(async () => {
+    cleanup(async () => {
       if (cp.exitCode === null && cp.signalCode === null) cp.kill()
       await exit
     })
@@ -376,7 +372,7 @@ for (const { workers, title, custom } of cases)
         peak = 0
       const bin = realpathSync(binPath)
       const root = mkdtempSync(join(tmpdir(), 'dsh-agent-teams-smoke-'))
-      t.after(() => rmSync(root, { recursive: true, force: true }))
+      const cleanup = fixtureCleanup(t, root)
       const repo = join(root, 'repo'),
         home = join(root, 'dsh')
       mkdirSync(repo)
@@ -439,6 +435,8 @@ for (const { workers, title, custom } of cases)
             childRequests++
             const count = (workerCalls.get(id) ?? 0) + 1
             workerCalls.set(id, count)
+            const toolErrors = fixtureToolErrors(data.messages)
+            if (toolErrors.length) throw new Error('Fixture worker tool failed: ' + toolErrors.join('; '))
             if (count !== 1) return reply(res)
             if (workers > 1) {
               if (id === ids[workers]) refillWhileSlow = !slowFinished
@@ -452,19 +450,9 @@ for (const { workers, title, custom } of cases)
             }
             for (let i = 0; i < 100 && !captainIdle; i++) await delay(30)
             // These commands and filenames are fixed locally; no remote model controls this test.
-            return reply(res, 'bash', {
-              description: 'Commit the fixed local smoke fixture',
-              command:
-                (workers > 1 && id === last ? 'test -f T01.txt && test -f T02.txt && ' : '') +
-                'printf fixture > ' +
-                id +
-                '.txt && git add -- ' +
-                id +
-                '.txt && git commit -m fixture -m ' +
-                "'DAG-Run: dsh-fixture\nDAG-Ticket: " +
-                id +
-                "\nDAG-Attempt: 1\nDAG-Complete: yes'",
-            })
+            return commitFixture(res, data.tools, { runId: smokeId, id,
+              requires: workers > 1 && id === last ? ['T01', 'T02'] : [],
+              description: 'Commit the fixed local smoke fixture' })
           }
           reply(res)
         } catch (err) {
@@ -475,7 +463,7 @@ for (const { workers, title, custom } of cases)
       })
       server.listen(0, '127.0.0.1')
       await once(server, 'listening')
-      t.after(() => {
+      cleanup(() => {
         server.closeAllConnections()
         server.close()
       })
@@ -490,16 +478,7 @@ for (const { workers, title, custom } of cases)
         NO_PROXY: '127.0.0.1',
         TERM: 'dumb',
       }
-      const tarball =
-        process.env.DSH_TEST_TARBALL ??
-        join(
-          root,
-          execFileSync('npm', ['pack', project, '--pack-destination', root, '--silent'], {
-            cwd: root,
-            env,
-            encoding: 'utf8',
-          }).trim(),
-        )
+      const tarball = fixtureTarball(project, root, { cwd: root })
       execFileSync(process.execPath, [bin, 'plugin', '--profile', 'sdk', 'add', resolve(tarball)], {
         env,
         cwd: repo,
@@ -538,7 +517,7 @@ for (const { workers, title, custom } of cases)
       const exit = once(cp, 'exit')
       let stderr = '',
         next = 0
-      t.after(async () => {
+      cleanup(async () => {
         if (cp.exitCode === null && cp.signalCode === null) cp.kill()
         await exit
       })
@@ -660,6 +639,9 @@ for (const { workers, title, custom } of cases)
         assert.ok(refillWhileSlow, diagnostics)
         assert.equal(workerCalls.get(last), 2)
       }
+      assert.deepEqual(readFixtureLedger(repo, smokeId, (db) =>
+        db.prepare('SELECT id, status, message FROM tickets ORDER BY id').all().filter(row => row.status !== 'INTEGRATED')),
+        [], diagnostics)
       for (const id of ids) {
         assert.equal(git('show', 'integration/' + smokeId + ':' + id + '.txt'), 'fixture')
         assert.equal(existsSync(join(repo, id + '.txt')), false)

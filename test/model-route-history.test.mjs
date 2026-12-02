@@ -1,6 +1,7 @@
+import { fixtureCleanup } from './fixtures/platform.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -16,14 +17,13 @@ const identity = (row) => ({ runId: 'routes', attempt: row.attempt, childId: row
 const assignment = (childId) => ({ baseSha: 'base', childId, path: '/work/ticket', branch: 'ticket/A' })
 function directory(t) {
   const root = mkdtempSync(join(tmpdir(), 'dag-routes-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
-  return root
+  return { root, cleanup: fixtureCleanup(t, root) }
 }
 
 test('route history is durable, attempt-fenced, and identical in live and read-only data without changing approval', (t) => {
-  const root = directory(t), file = join(root, 'state.sqlite')
+  const { root, cleanup } = directory(t), file = join(root, 'state.sqlite')
   let db = new RunStore(file)
-  t.after(() => db.close())
+  cleanup(() => db.close())
   db.init({
     runId: 'routes', parentId: 'captain', repo: { root, commonDir: join(root, '.git') },
     ref: 'refs/heads/integration/routes', baseSha: 'base', policyHash: 'policy',
@@ -73,8 +73,8 @@ test('route history is durable, attempt-fenced, and identical in live and read-o
 })
 
 test('fallback with an unknown inherited source still records the known target route', (t) => {
-  const root = directory(t), db = new RunStore(join(root, 'state.sqlite'))
-  t.after(() => db.close())
+  const { root, cleanup } = directory(t), db = new RunStore(join(root, 'state.sqlite'))
+  cleanup(() => db.close())
   db.init({
     runId: 'routes', parentId: 'captain', repo: { root, commonDir: join(root, '.git') },
     ref: 'refs/heads/integration/routes', baseSha: 'base', policyHash: 'policy',
@@ -96,7 +96,7 @@ test('fallback with an unknown inherited source still records the known target r
 })
 
 test('Coordinator wires a fenced route callback and preserves live/read-only parity after cancellation and reopening', async (t) => {
-  const cwd = directory(t)
+  const { root: cwd, cleanup } = directory(t)
   const git = (...args) => execFileSync('git', args, { cwd, encoding: 'utf8', env: {
     ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
   } }).trim()
@@ -111,7 +111,7 @@ test('Coordinator wires a fenced route callback and preserves live/read-only par
     started(job)
     return { childId: job.childId, result, dispose: async () => finish({ ok: false, detail: 'cancelled' }) }
   } })
-  t.after(() => co.close())
+  cleanup(() => co.close())
   const query = { cwd, parentId: 'captain', runId: 'routes' }
   await co.start({ ...query, manifest })
   const job = await launched

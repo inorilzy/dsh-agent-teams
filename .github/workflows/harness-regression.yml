@@ -1,0 +1,49 @@
+name: Harness regression
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  harness:
+    name: Harness rc.5 on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.14.1'
+      - name: Check rejected approvals, cancellation and renewed sign-off
+        run: |
+          node --test --test-concurrency=2 test/fixture-platform.test.mjs test/approval-revision.test.mjs test/cancel-host.test.mjs test/review-gate.test.mjs test/model-route-history.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --test --test-name-pattern='workflow stages' test/coordinator.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Test the exact package with the real SDK and local mock provider
+        run: |
+          $hostDir = Join-Path $env:RUNNER_TEMP 'dsh-host'
+          $artifact = Join-Path $env:RUNNER_TEMP 'dsh-package'
+          New-Item -ItemType Directory -Path $hostDir,$artifact | Out-Null
+          npm install --prefix $hostDir --no-audit --no-fund '@deepseek-ai/dsh@0.2.2-rc.5'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $pkg = npm pack --silent --ignore-scripts --pack-destination $artifact
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:DSH_TEST_TARBALL = Join-Path $artifact ($pkg | Select-Object -Last 1).Trim()
+          $env:DSH_TEST_BIN = Join-Path $hostDir 'node_modules/@deepseek-ai/dsh/lib/bin.js'
+          if (!(Test-Path -LiteralPath $env:DSH_TEST_BIN) -or !(Test-Path -LiteralPath $env:DSH_TEST_TARBALL)) {
+            throw 'Expected SDK and package are required; do not skip the suite'
+          }
+          node --test test/dsh-e2e.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

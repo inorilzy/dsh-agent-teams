@@ -1,10 +1,11 @@
+import { commitFixture, fixtureShell, fixtureCleanup, fixtureTarball } from './fixtures/platform.mjs'
 import test from 'node:test'
 import { createServer } from 'node:http'
 import { randomUUID } from 'node:crypto'
 import { reply } from './fixtures/provider.mjs'
 import assert from 'node:assert/strict'
 import { spawn, execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync } from 'node:fs'
 import { once } from 'node:events'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -53,7 +54,7 @@ async function input(page, label, value, section = '') {
 }
 
 // Only the model transport is simulated. The Web host runs real agents, Git and SQLite.
-async function modelFixture(t) {
+async function modelFixture(cleanup) {
   const calls = new Set()
   const toolErrors = []
   const gates = { A: Promise.withResolvers(), B: Promise.withResolvers(), C: Promise.withResolvers() }
@@ -108,23 +109,13 @@ async function modelFixture(t) {
         !text.includes('ROOT-WEB-CAPTAIN') &&
         id &&
         !calls.has(id) &&
-        data.tools?.some((t) => t.name === 'bash')
+        fixtureShell(data.tools)
       ) {
         calls.add(id)
         await gates[id].promise
-        return reply(res, 'bash', {
-          description: 'Commit the local dashboard test fixture',
-          command:
-            (id === 'A' ? '' : 'test -f A.txt && ') +
-            'echo done > ' +
-            id +
-            '.txt && git add ' +
-            id +
-            '.txt && git commit -m fixture -m ' +
-            "'DAG-Run: web-board\nDAG-Ticket: " +
-            id +
-            "\nDAG-Attempt: 1\nDAG-Complete: yes'",
-        })
+        return commitFixture(res, data.tools, { runId: 'web-board', id, content: 'done',
+          requires: id === 'A' ? [] : ['A'],
+          description: 'Commit the local dashboard test fixture' })
       }
       reply(res)
     } catch (error) {
@@ -134,7 +125,7 @@ async function modelFixture(t) {
   })
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
-  t.after(() => {
+  cleanup(() => {
     for (const gate of Object.values(gates)) gate.resolve()
     server.closeAllConnections()
     server.close()
@@ -174,8 +165,8 @@ test(
   async (t) => {
     const puppeteer = (await import(pathToFileURL(resolve(driver)).href)).default
     const root = mkdtempSync(join(tmpdir(), 'dsh-panel-web-'))
-    t.after(() => rmSync(root, { force: true, recursive: true }))
-    const fixture = await modelFixture(t)
+    const cleanup = fixtureCleanup(t, root)
+    const fixture = await modelFixture(cleanup)
     const repo = join(root, 'repo')
     mkdirSync(repo)
     const git = (...args) =>
@@ -194,14 +185,7 @@ test(
       NO_PROXY: '127.0.0.1',
     }
     const hostBin = resolve(binPath)
-    const tarball =
-      process.env.DSH_TEST_TARBALL ??
-      join(
-        root,
-        execFileSync('npm', ['pack', project, '--pack-destination', root, '--silent'], {
-          encoding: 'utf8',
-        }).trim(),
-      )
+    const tarball = fixtureTarball(project, root)
     execFileSync(process.execPath, [hostBin, 'plugin', '--profile', 'web', 'add', resolve(tarball)], {
       cwd: root,
       env,
@@ -213,7 +197,7 @@ test(
       stdio: ['ignore', 'pipe', 'pipe'],
     })
     const exited = once(host, 'exit')
-    t.after(async () => {
+    cleanup(async () => {
       if (host.exitCode === null && host.signalCode === null) host.kill()
       await exited
     })
@@ -241,7 +225,7 @@ test(
         ...(process.getuid?.() === 0 ? ['--no-sandbox'] : []),
       ],
     })
-    t.after(() => browser.close())
+    cleanup(() => browser.close())
     const page = await browser.newPage()
     await page.setViewport({ width: 1200, height: 850 })
     page.setDefaultTimeout(12000)
