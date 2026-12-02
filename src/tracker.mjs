@@ -206,6 +206,7 @@ export function mergeImportedManifest(imported, overrides = {}) {
       ...(ov.verify !== undefined ? { verify: ov.verify } : {}),
       ...(ov.agent !== undefined ? { agent: ov.agent } : {}),
       ...(ov.files !== undefined ? { files: ov.files } : {}),
+      ...(ov.context_inputs !== undefined ? { context_inputs: ov.context_inputs } : {}),
     }
   })
   const merged = { ...overrides }

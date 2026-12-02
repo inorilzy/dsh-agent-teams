@@ -168,7 +168,11 @@ worker 的完成回复会在 Git 完成提交通过核对后，与 `SUBMITTED` �
 
 | 来源 | spec | 工单 | 依赖 |
 | --- | --- | --- | --- |
-| GitHub | 父 issue（`#1`、`1` 或 issue URL，可用 `repo` 指定 `owner/name`） | 父 issue 的 sub-issues；仓库不支持 sub-issues 时，取正文以 `Part of #1` 开头的 issue | GitHub 原生依赖（blocked-by），以及正文中的 `Blocked by: #n` 行或 `### 已验证的工单产物
+| GitHub | 父 issue（`#1`、`1` 或 issue URL，可用 `repo` 指定 `owner/name`） | 父 issue 的 sub-issues；仓库不支持 sub-issues 时，取正文以 `Part of #1` 开头的 issue | GitHub 原生依赖（blocked-by），以及正文中的 `Blocked by: #n` 行或 `#### Explicit upstream inputs
+
+A ticket may set `context_inputs: { max_chars: 6000, inputs: [{ ticketId: 'A', kind: 'summary' }] }`. The supported kinds are `summary`, `report`, and `artifact` (with `name` also listed in `consumes`). Only direct dependencies may be selected. The list order, not worker completion order, determines the budget. Missing inputs and truncated reports are explicit; artifact content is retrieved by hash-checked reference via `dag_artifact`. The run ledger records the prepared context digest and source attempt, commits and hashes, not a duplicate of the injected text. Omitting the rule preserves legacy automatic handoffs.
+
+## 已验证的工单产物
 
 工单如果声明了 `produces`，可以把证据文件写入 worker 提示提供的当前 attempt 收件目录，并在结构化完成报告中加上 `artifacts: [{name, file}]`。名称必须在 `produces` 中；文件名必须是单层文件名，每次最多 4 个文件，每个不超过 1 MiB，支持 Markdown、纯文本、JSON、PNG 和 JPEG。不要登记秘密或凭据。
 
