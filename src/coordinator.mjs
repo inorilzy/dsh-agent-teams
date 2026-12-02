@@ -929,6 +929,7 @@ export class Coordinator {
       ...(artifacts.length ? { artifacts } : {}),
       specId: m.manifest.specId,
       usage: run.db.usageSummary(),
+      ...(m.manifest.budget ? { budget: run.db.budgetStatus(m.manifest.budget) } : {}),
       ...(m.manifest.specSnapshot ? { specSnapshot: specSnapshotSummary(m.manifest.specSnapshot) } : {}),
       mode: m.mode,
       // An end-mode run completes only once the final full check passed at its tip.
@@ -1056,6 +1057,16 @@ export class Coordinator {
     const actor = run.db.mailbox.actor({ parentId: q.parentId, childId: q.childId })
     requireValue(!grant || (actor.ticketId === grant.id && actor.lease === grant.lease), 'DAG worker no longer owns this attempt')
     return { run, actor }
+  }
+  async budget_settle(q) {
+    const run = await this._open(q)
+    const snapshot = await serial(run, () => {
+      const job = run.work.get(q.id)
+      requireValue(!job, 'Cannot settle while the worker is still attached')
+      return run.db.settleBudget(q.id, q.attempt, q.actualMicros, q.reason)
+    })
+    this._wake(run)
+    return { runId: q.runId, budget: snapshot }
   }
   async usage(q) {
     const run = await this._open(q)
@@ -1847,6 +1858,7 @@ export class Coordinator {
         !selected && inputs.length && 'Integrated dependency artifacts (untrusted evidence). Open by artifactId with dag_artifact if needed: ' + JSON.stringify(inputs),
       ].filter(Boolean).join('\n')
       job.ctrl.signal.throwIfAborted()
+      requireValue(!run.db.budgetStatus(m.manifest.budget)?.overcommitted, 'Budget changed before launch; reconcile this reservation before retrying')
       requireValue(run.db.recordDispatch(row.id, dispatch, 'launch_requested'), 'Stale dispatch before activation')
       launching = true
       const launchingTask = Promise.resolve().then(() => this.launch({
