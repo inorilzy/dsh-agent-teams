@@ -168,7 +168,11 @@ worker 的完成回复会在 Git 完成提交通过核对后，与 `SUBMITTED` �
 
 | 来源 | spec | 工单 | 依赖 |
 | --- | --- | --- | --- |
-| GitHub | 父 issue（`#1`、`1` 或 issue URL，可用 `repo` 指定 `owner/name`） | 父 issue 的 sub-issues；仓库不支持 sub-issues 时，取正文以 `Part of #1` 开头的 issue | GitHub 原生依赖（blocked-by），以及正文中的 `Blocked by: #n` 行或 `######## Global verification capacity
+| GitHub | 父 issue（`#1`、`1` 或 issue URL，可用 `repo` 指定 `owner/name`） | 父 issue 的 sub-issues；仓库不支持 sub-issues 时，取正文以 `Part of #1` 开头的 issue | GitHub 原生依赖（blocked-by），以及正文中的 `Blocked by: #n` 行或 `######### Dashboard event cursors
+
+The selected run's board checks a bounded ledger cursor between full refreshes. A changed or invalid cursor triggers an authoritative snapshot; the full-refresh fallback also covers volatile host phases. Events are authenticated and include IDs, types and timing, not report bodies or diagnostic text. Ticket details identify check-capacity waits, budget holds, unconfirmed stops and unanswered questions when evidence is available. This first version uses cursor polling, not Server-Sent Events.
+
+## Global verification capacity
 
 Set profile `maxConcurrentChecks` (1–32, default 4) to limit automated check batches across all runs in that Harness process. This is independent of model workers. The lane, probes, final verification and bisection use one FIFO pool; queue wait is not part of the per-command timeout. Cancelled queued checks do not start, and active work retains its slot until the check runner settles.
 

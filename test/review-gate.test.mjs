@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { RunStore, normalizeManifest, normalizeAppend } from '../src/store.mjs'
-import { readLedger } from '../src/dashboard.mjs'
+import { readLedger, RunCatalog } from '../src/dashboard.mjs'
 import { captureSpecSnapshot } from '../src/spec-snapshot.mjs'
 
 test('owner review binds the final tip and requirements and reopens after appended fixes', t => {
@@ -37,6 +37,11 @@ test('owner review binds the final tip and requirements and reopens after append
   assert.throws(() => db.recordRunReview(review.key, 'changes_requested', ''), /Invalid/)
   assert.equal(db.recordRunReview(review.key, 'changes_requested', 'add regression').reviewer, 'authenticated-owner')
   assert.equal(readLedger(file, { runId: 'r', parentId: 'cap' }, false, 16).complete, false)
+  const catalog = new RunCatalog()
+  catalog.remember(file, db.meta(), Date.now())
+  const cold = catalog.read({ maxWorkers: 16, runs: new Map() }, null, 'cap')
+  assert.equal(cold.selected.runReview.key, review.key)
+  assert.equal(cold.selected.runReview.state, 'changes_requested')
   db.append(normalizeAppend([{ id: 'B', title: 'Fix', dependsOn: ['A'] }]), { policyHash: 'policy', limit: 20 })
   finish('B', 'first', 'second')
   assert.equal(db.completeRun('second'), true)
