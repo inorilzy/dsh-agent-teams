@@ -656,7 +656,11 @@ test('only active execution shows the double sweep', () => {
   assert.deepEqual(state({ workerLifecycle: life }), ['static', 'step', true])
   assert.deepEqual(state({ workerLifecycle: { ...life, lastActivityAt: 60 } }), ['active', 'step', true])
   assert.deepEqual(state({ workerLifecycle: { ...life, softTimeoutReason: 'duration' } }), ['active', 'step', true])
-  assert.deepEqual(state({ blocker: 'unanswered-question' }), ['static', 'step', true])
+  const question = { id: 'q', status: 'pending', sender: { kind: 'worker', ticketId: 'A', attempt: 1 },
+    recipient: { kind: 'captain' }, question: 'Proceed?', answer: null }
+  assert.deepEqual(state({ mailbox: [question] }), ['active', 'step', true])
+  const withQuestion = boardFor([{ id: 'A', status: 'RUNNING', livePhase: { stage: 'agent' }, mailbox: [question] }])
+  assert.match(text(find(withQuestion, (n) => n.props['data-dag-mailbox'] === 'A')), /待回复/)
   assert.deepEqual(state({ workerLifecycle: { stopRequestedAt: 10 } }), ['static', 'step', true])
   for (const ticket of [{ status: 'PENDING' }, { status: 'NEEDS_ATTENTION' }, { status: 'INTEGRATED' },
     { livePhase: { stage: 'verify' } }]) {
@@ -2184,6 +2188,19 @@ test('a 404 for a pinned run stops polling', async () => {
   await settle()
   assert.equal(host.pending().length, 0)
   assert.ok(host.indexed.some(([at, v]) => at === ERROR && /不可用/.test(v)))
+})
+
+test('a live phase change refreshes the full board even when the ledger cursor is unchanged', async () => {
+  const cursor = { seq: 0, id: '' }
+  const host = pollingTab([
+    answer(200, snapshot({ eventCursor: cursor, livePhaseRevision: 'agent' })),
+    answer(200, { cursor, livePhaseRevision: 'receipt', events: [], more: false, reset: false }),
+    answer(200, snapshot({ eventCursor: cursor, livePhaseRevision: 'receipt' })),
+  ])
+  await settle()
+  host.fire(host.next())
+  await settle()
+  assert.ok(host.indexed.some(([at, v]) => at === DATA && v?.selected?.livePhaseRevision === 'receipt'))
 })
 
 test('a completed run still refreshes promptly while cleanup is pending', async () => {
