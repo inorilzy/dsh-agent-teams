@@ -1156,7 +1156,7 @@ export class RunStore {
       const now = Date.now()
       const note = confirmed
         ? 'Worker stopped. The retained worktree can be resumed with dag_retry.'
-        : 'Worker stop is unconfirmed; the old worktree must not be reused without proof of termination. Use isolated retry. ' + String(error ?? '')
+        : 'Worker stop is unconfirmed; the old worktree must not be reused without proof of termination. Wait for any pending Git or cleanup work to finish before retrying; use isolated retry when termination remains unconfirmed. ' + String(error ?? '')
       this.#db.prepare('UPDATE worker_lifecycle SET stoppedAt=?,stopError=? WHERE ticketId=? AND lease=?')
         .run(confirmed ? now : null, confirmed ? null : String(error ?? 'No termination confirmation'), id, lease)
       const t = this.get(id)

@@ -4,7 +4,7 @@ import { promisify } from 'node:util'
 import { execFile } from 'node:child_process'
 import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { Coordinator } from '../src/coordinator.mjs'
 import { readLedger } from '../src/dashboard.mjs'
@@ -46,6 +46,65 @@ async function until(read, label) {
   throw new Error('Timed out: ' + label)
 }
 const plan = (ids) => ({ spec_id: 'lifecycle', max_workers: 1, tickets: ids.map((id) => ({ id, title: id })) })
+
+test('stop returns while a real checkout hook is blocked, retaining its job and forbidding every retry until Git exits', async (t) => {
+  const q = await fixture(t), root = dirname(q.cwd)
+  const started = join(root, 'checkout-started'), release = join(root, 'checkout-release'), driver = join(root, 'checkout-hook.mjs')
+  await writeFile(driver, [
+    "import { access, writeFile } from 'node:fs/promises'",
+    "import { setTimeout as sleep } from 'node:timers/promises'",
+    'await writeFile(' + JSON.stringify(started) + ', "started")',
+    'while (true) {',
+    '  try { await access(' + JSON.stringify(release) + '); break } catch {}',
+    '  await sleep(10)',
+    '}',
+  ].join('\n'))
+  // Git for Windows runs hooks through its shell too. Quote both absolute paths
+  // and use forward slashes so spaces in the Node installation remain safe.
+  const shellQuote = (path) => "'" + path.replace(/\\/g, '/').replace(/'/g, "'\\''") + "'"
+  await writeFile(join(q.cwd, '.git', 'hooks', 'post-checkout'),
+    '#!/bin/sh\nexec ' + shellQuote(process.execPath) + ' ' + shellQuote(driver) + '\n', { mode: 0o755 })
+  let launches = 0, timer
+  const co = new Coordinator({ autoCleanup: false, workerStopTimeoutMs: 40, notify: async () => true,
+    launch: async () => { launches++; return { result: Promise.resolve({ ok: false }), dispose: async () => {} } },
+  })
+  try {
+    await co.start({ ...q, manifest: plan(['A']) })
+    await until(async () => { try { return await readFile(started, 'utf8') } catch { return false } }, 'checkout hook entered')
+    const run = [...co.runs.values()][0], job = run.work.get('A'), original = run.db.get('A')
+    const stopped = await Promise.race([
+      co.stop({ ...q, id: 'A' }),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('stop waited for the blocked Git hook')), process.platform === 'win32' ? 6000 : 2000) }),
+    ])
+    clearTimeout(timer)
+    assert.equal(stopped.tickets[0].status, 'NEEDS_ATTENTION')
+    assert.equal(stopped.tickets[0].workerLifecycle.stoppedAt, null)
+    assert.match(stopped.tickets[0].workerLifecycle.stopError, /Git preparation.*cleanup.*retains its worker slot/)
+    assert.equal(run.db.get('A').lease, null, 'the lease was revoked before returning')
+    assert.equal(run.work.get('A'), job, 'the pending Git operation still owns its exact job')
+    assert.equal(co.activeCount, 1)
+    assert.equal(job.quiet, false)
+    assert.equal(run.safeChildren.has(original.childId), false)
+    await assert.rejects(co.retry({ ...q, id: 'A' }), /Prior runner has not released/)
+    await assert.rejects(co.retry({ ...q, id: 'A', isolated: true }), /Prior runner has not released/)
+    assert.equal(run.db.get('A').path, original.path)
+    assert.equal(launches, 0)
+    await writeFile(release, 'release')
+    await until(() => !run.work.has('A'), 'original Git job finished')
+    const settled = (await co.status(q)).tickets[0]
+    assert.equal(settled.status, 'NEEDS_ATTENTION')
+    assert.ok(settled.workerLifecycle.stoppedAt)
+    assert.equal(settled.workerLifecycle.stopError, null)
+    assert.equal(job.quiet, true)
+    assert.equal(co.activeCount, 0)
+    assert.equal(run.safeChildren.has(original.childId), true)
+    assert.equal(launches, 0, 'a checkout that finishes after revocation must never launch a worker')
+  } finally {
+    clearTimeout(timer)
+    await writeFile(release, 'release')
+    await co.close()
+  }
+})
 
 test('single-ticket stop revokes before dispose, settles a never-ending result, and lets other tickets run', async (t) => {
   const q = await fixture(t)

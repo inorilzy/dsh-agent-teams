@@ -1085,7 +1085,25 @@ export class Coordinator {
         job.interrupt()
       }
     })
-    if (job) await job.promise
+    if (job) {
+      let timer
+      try {
+        const finished = await Promise.race([
+          job.promise.then(() => true),
+          new Promise((resolve) => {
+            timer = setTimeout(() => resolve(false), this.workerStopTimeoutMs)
+          }),
+        ])
+        if (!finished) this._stopEvidence(run, job.row, {
+          confirmed: false,
+          error: 'Stop wait timed out; Git preparation, receipt checks or cleanup may still be running. The runner retains its worker slot and workspace until it exits; retry, including isolated retry, must wait.',
+        })
+        // The original job owns its finalizer, count and workspace. A timeout
+        // only returns control to the captain; it never releases those claims.
+      } finally {
+        clearTimeout(timer)
+      }
+    }
     this._wake(run)
     return this._snapshot(run)
   }
@@ -1702,6 +1720,7 @@ export class Coordinator {
       } finally {
         await this._disposeWorker(run, row, job, handle)
       }
+      job.ctrl.signal.throwIfAborted()
       requireValue(result?.ok, 'Worker ended without success: ' + String(result?.detail ?? 'unknown'))
       const sourceSha = await stampedSource(m, row)
       if (run.db.meta().mode === 'cancelled') throw new Error('Run cancelled')
