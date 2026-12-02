@@ -63,6 +63,7 @@ export const Config = z.object({
   maxAppendedTickets: z.natural().default(20).volatile(),
   maxWorkers: z.natural().min(1).max(32).default(16).volatile(),
   checkTimeoutMs: z.natural().min(1).max(2_147_483_647).default(120000).volatile(),
+  maxConcurrentChecks: z.natural().min(1).max(32).default(4).volatile(),
   // Soft diagnostics only; zero preserves existing profiles with no worker deadline.
   workerTimeoutMs: z.natural().max(2_147_483_647).default(0).volatile(),
   workerIdleTimeoutMs: z.natural().max(2_147_483_647).default(0).volatile(),
@@ -304,6 +305,7 @@ export function apply(ctx, config = {}, { importer = importTickets, reporter = w
     maxAppendedTickets: setting(config.maxAppendedTickets, 20),
     maxWorkers: setting(config.maxWorkers, 16),
     checkTimeoutMs: setting(config.checkTimeoutMs, 120000),
+    maxConcurrentChecks: setting(config.maxConcurrentChecks, 4),
     workerTimeoutMs: setting(config.workerTimeoutMs, 0),
     workerIdleTimeoutMs: setting(config.workerIdleTimeoutMs, 0),
     trackerWriteback: writebackMode(setting(config.trackerWriteback, 'off')),
