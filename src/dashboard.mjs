@@ -319,6 +319,7 @@ export class RunCatalog {
       if (detail)
         selected = {
           ...summaryRow,
+          ...(data.runReview ? { runReview: data.runReview } : {}),
           captain: route?.model ? { provider: route.provider ?? '', model: route.model } : null,
           // The plan review offers the current presets; approval resolves them on the host.
           // Every other mode only reads them to name each ticket's frozen agent.
