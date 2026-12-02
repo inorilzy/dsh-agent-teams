@@ -1265,6 +1265,9 @@ window.__ModuleLoader__.load({
         glyph = 'work'
         stage = worker.text
       } else if (worker) stage = stage ? stage + ' · ' + worker.text : worker.text
+      const reasons = { 'check-capacity': 'Waiting for check capacity', budget: 'Waiting for budget',
+        'unanswered-question': 'Question awaiting reply', 'stop-unconfirmed': 'Host has not confirmed stop' }
+      if (reasons[ticket.blocker]) stage = (stage ? stage + ' · ' : '') + reasons[ticket.blocker]
       const life = ticket.workerLifecycle
       if (ticket.status === 'NEEDS_ATTENTION' && life?.stopRequestedAt) {
         label = life.stoppedAt ? '已停止 · 可重试' : life.stopError ? '停止未确认' : '正在停止'
@@ -2907,10 +2910,11 @@ window.__ModuleLoader__.load({
       )
     }
 
-    const dashboardUrl = (key, sessionId) => {
+    const dashboardUrl = (key, sessionId, cursor) => {
       const query = new URLSearchParams()
       if (key) query.set('key', key)
       if (sessionId) query.set('parent', sessionId)
+      if (cursor) { query.set('after', String(cursor.seq)); query.set('anchor', cursor.id) }
       const text = query.toString()
       return 'api/agent-teams.dashboard' + (text ? '?' + text : '')
     }
@@ -2981,13 +2985,35 @@ window.__ModuleLoader__.load({
         let disposed = false,
           active = null,
           failures = 0,
-          settled = false
-        async function tick() {
+          settled = false,
+          staged = false,
+          cursor = null,
+          cursorKey = '',
+          initialized = 0,
+          eventPolling = true
+        async function tick(force = false) {
           active = new AbortController()
           const key = target.current
           const timeout = setTimeout(() => active?.abort(), 12000)
           try {
-            const response = await fetch(dashboardUrl(key, sessionId), { signal: active.signal, cache: 'no-store' })
+            const options = { signal: active.signal, cache: 'no-store' }
+            if (!force && eventPolling && !staged && key && key === cursorKey && cursor &&
+                Date.now() - initialized < 12000) {
+              const changes = await fetch(dashboardUrl(key, sessionId, cursor), options)
+              if (disposed) return null
+              if (changes.ok) {
+                const page = await changes.json()
+                if (disposed || key !== target.current) return tabPollMs
+                if (Array.isArray(page.events) && page.cursor && !page.reset && !page.more && !page.events.length) {
+                  cursor = page.cursor
+                  failures = 0
+                  setError('')
+                  return settled ? settledPollMs : tabPollMs
+                }
+              } else if (changes.status === 400 || changes.status === 404) eventPolling = false
+              // Any durable change (or incompatible cursor) refreshes the authoritative snapshot.
+            }
+            const response = await fetch(dashboardUrl(key, sessionId), options)
             if (disposed) return null
             if (response.status === 404 && key && !runKey && key === target.current) {
               target.current = ''
@@ -3015,6 +3041,10 @@ window.__ModuleLoader__.load({
             if (key !== target.current) return tabPollMs
             const selected = view.selected?.key ?? ''
             settled = Boolean(view.selected?.complete || view.selected?.mode === 'cancelled')
+            staged = view.selected?.mode === 'staged'
+            cursor = view.selected?.eventCursor ?? null
+            cursorKey = selected
+            initialized = Date.now()
             target.current = selected
             setSelectedKey(selected)
             // The local moment of this reading, which the elapsed time counts on from.
@@ -3038,8 +3068,9 @@ window.__ModuleLoader__.load({
             active = null
           }
         }
-        const polling = poller(tick)
-        refresh.current = polling.run
+        let force = false
+        const polling = poller(() => { const refreshNow = force; force = false; return tick(refreshNow) })
+        refresh.current = () => { force = true; return polling.run() }
         return () => {
           disposed = true
           polling.stop()

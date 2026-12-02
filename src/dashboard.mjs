@@ -260,6 +260,8 @@ export class RunCatalog {
     const runs = known.map((row) => {
       const { file, summary, summarySig, ...entry } = row
       const detail = entry.key === selectedKey
+      let cursor = null
+      if (detail && file) { try { cursor = readRunEvents(file, entry, null).cursor } catch {} }
       const attached = coordinator.runs.has(file)
       // A run that is now attached is live even if an earlier scan failed it.
       const recovery = attached ? null : failedById.get(entry.parentId + '\u0000' + entry.runId)
@@ -319,7 +321,12 @@ export class RunCatalog {
       if (detail)
         selected = {
           ...summaryRow,
+          ...(cursor ? { eventCursor: cursor } : {}),
           ...(data.runReview ? { runReview: data.runReview } : {}),
+          ...(data.specSnapshot ? { specSnapshot: data.specSnapshot } : {}),
+          ...(data.budget ? { budget: data.budget } : {}),
+          ...(data.checkPool ? { checkPool: data.checkPool } : {}),
+          ...(data.usage ? { usage: data.usage } : {}),
           captain: route?.model ? { provider: route.provider ?? '', model: route.model } : null,
           // The plan review offers the current presets; approval resolves them on the host.
           // Every other mode only reads them to name each ticket's frozen agent.
@@ -348,6 +355,8 @@ export class RunCatalog {
           now,
           tickets: data.tickets.map((t) => ({
             id: t.id,
+            blocker: ticketBlocker(t, data),
+            ...(t.contextInputAudit ? { contextInputAudit: t.contextInputAudit } : {}),
             title: t.title,
             status: t.status,
             agent: t.agent ?? null,
@@ -835,6 +844,45 @@ export function mountApproval(ctx, catalog, coordinator, getLlm = () => undefine
   })
 }
 
+function ticketBlocker(ticket, run) {
+  if (run.mode === 'staged') return 'plan-approval'
+  if (run.mode === 'paused') return 'run-paused'
+  if (ticket.livePhase?.queuedForCheck) return 'check-capacity'
+  if (ticket.status === 'PENDING') {
+    if ((ticket.dependsOn ?? []).some(id => run.tickets.find(t => t.id === id)?.status !== 'INTEGRATED'))
+      return 'dependencies'
+    if (run.budget?.blocked) return 'budget'
+  }
+  if (ticket.status === 'SUBMITTED' && !ticket.livePhase) return 'integration'
+  if (ticket.status === 'NEEDS_ATTENTION' && ticket.workerLifecycle?.stopRequestedAt && !ticket.workerLifecycle.stoppedAt)
+    return 'stop-unconfirmed'
+  if (ticket.status === 'RUNNING' && ticket.mailbox?.some(q =>
+    q.status === 'pending' && q.sender?.ticketId === ticket.id)) return 'unanswered-question'
+  return null
+}
+
+/** Read a bounded event page without constructing a full dashboard snapshot. */
+export function readRunEvents(file, entry, cursor, limit = 64) {
+  const db = new DatabaseSync(file, { readOnly: true })
+  try {
+    db.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; BEGIN')
+    if (!db.prepare('SELECT 1 FROM run WHERE singleton=1 AND runId=? AND parentId=?').get(entry.runId, entry.parentId))
+      throw new Error('Mismatched DAG ledger')
+    const end = db.prepare('SELECT rowid AS seq,id FROM events ORDER BY rowid DESC LIMIT 1').get()
+      ?? { seq: 0, id: '' }
+    if (!cursor) return { cursor: end, events: [], more: false, reset: false }
+    const anchor = cursor.seq ? db.prepare('SELECT id FROM events WHERE rowid=?').get(cursor.seq)?.id : ''
+    if (cursor.seq > end.seq || cursor.id !== anchor)
+      return { cursor: end, events: [], more: false, reset: true }
+    const rows = db.prepare('SELECT rowid AS seq,id,type,ticketId,attempt,createdAt FROM events WHERE rowid>? ORDER BY rowid LIMIT ?')
+      .all(cursor.seq, limit + 1)
+    const more = rows.length > limit
+    const events = rows.slice(0, limit)
+    const last = events.at(-1)
+    return { cursor: last ? { seq: last.seq, id: last.id } : cursor, events, more, reset: false }
+  } finally { db.close() }
+}
+
 // The managed Connection exact-route dispatcher rejects non-owner Peers before
 // invoking this handler, including in Desktop's transport. No public web route.
 export function mountDashboard(ctx, catalog, coordinator, captainOf) {
@@ -846,8 +894,13 @@ export function mountDashboard(ctx, catalog, coordinator, captainOf) {
       const query = new URL(request.url).searchParams
       const key = query.get('key')
       const parent = query.get('parent')
+      const after = query.get('after'), anchor = query.get('anchor')
       if (
-        [...query.keys()].some((k) => k !== 'key' && k !== 'parent') ||
+        [...query.keys()].some((k) => !['key', 'parent', 'after', 'anchor'].includes(k)) ||
+        query.getAll('after').length > 1 || query.getAll('anchor').length > 1 ||
+        ((after === null) !== (anchor === null)) ||
+        (after !== null && (!key || !/^\d{1,16}$/.test(after) || !Number.isSafeInteger(Number(after)) ||
+          (Number(after) === 0 ? anchor !== '' : !/^[a-f0-9-]{36}$/.test(anchor)))) ||
         query.getAll('key').length > 1 ||
         query.getAll('parent').length > 1 ||
         (key !== null && !/^[0-9a-f]{64}$/.test(key)) ||
@@ -856,6 +909,11 @@ export function mountDashboard(ctx, catalog, coordinator, captainOf) {
         return new Response('Invalid run key', { status: 400, headers: noStore })
       }
       try {
+        if (after !== null) {
+          const entry = catalog.entries(parent).find(row => row.key === key)
+          if (!entry) return new Response('Unknown run', { status: 404, headers: noStore })
+          return Response.json(readRunEvents(entry.file, entry, { seq: Number(after), id: anchor }), { headers: noStore })
+        }
         const view = catalog.read(coordinator, key, parent, captainOf)
         return view
           ? Response.json(view, { headers: noStore })
