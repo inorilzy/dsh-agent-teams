@@ -1395,6 +1395,15 @@ window.__ModuleLoader__.load({
       ]
     }
 
+    function DispatchEvidence({ ticket }) {
+      const d = ticket.dispatch
+      if (!d) return null
+      const phases = { claimed: '等待准备工作树', workspace_ready: '工作树已就绪', launch_requested: '已请求启动，等待确认', acknowledged: '宿主已确认启动' }
+      const outcomes = { not_started: '确认未启动，已安全重排', completion_adopted: '已恢复完成提交，仍须验收', uncertain: '启动结果待核对，未重复派工' }
+      return h('p', { className: 'dtd-hint', 'data-dag-dispatch': ticket.id, title: d.message || undefined },
+        '派工：' + (outcomes[d.outcome] || phases[d.phase] || '状态未知'))
+    }
+
     function Ticket({ ticket, view, open, captain, member, timing }) {
       const worker = view.worker
       const { id, title, status, dependsOn, attempt, retryAt, message } = ticket
@@ -1432,6 +1441,7 @@ window.__ModuleLoader__.load({
             worker.text,
           ),
         message && status === 'NEEDS_ATTENTION' && h('p', { className: 'dtd-alert' }, message),
+        h(DispatchEvidence, { ticket }),
         (info.length > 0 || (message && status !== 'NEEDS_ATTENTION')) &&
           h(
             'details',
@@ -2048,6 +2058,7 @@ window.__ModuleLoader__.load({
           h('span', { className: 'dtd-badge ' + view.tone }, view.label),
         ),
         h('p', null, upstream),
+        h(DispatchEvidence, { ticket }),
         ticket.agent &&
           h('p', { className: 'dtd-hint' }, memberTag(member), ' · ' +
             (ticket.effectiveRoute?.model ? routeLabelFor(ticket.effectiveRoute) : ticket.model || '宿主默认模型')),

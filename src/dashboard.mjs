@@ -8,6 +8,7 @@ import { approvedRouteOf, END_MODES, integrationOf, latestModelRoutes, latestUnd
 import { runTiming } from './timing.mjs'
 import { workerReportView } from './handoffs.mjs'
 import { publicWorkerLifecycle, readWorkerLifecycles } from './lifecycle.mjs'
+import { dispatchForTicket, latestDispatches } from './dispatch.mjs'
 
 const route = '/api/agent-teams.dashboard'
 const noStore = { 'cache-control': 'no-store' }
@@ -364,6 +365,7 @@ export class RunCatalog {
             retryAt: t.retryAt,
             message: displayDiagnostic(t.message),
             livePhase: t.livePhase ?? null,
+            dispatch: t.dispatch ?? null,
             // Worker modes: the latest worker-side check result of this ticket.
             workerVerify: t.workerVerify ?? null,
             workerReport: t.workerReport ?? null,
@@ -437,6 +439,9 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
 
       const reports = latestWorkerReports(db)
       const lifecycles = readWorkerLifecycles(db)
+      const dispatches = latestDispatches(db.prepare(
+        "SELECT type,ticketId,attempt,createdAt,message,details FROM events WHERE type IN ('claimed','dispatch_phase','dispatch_reconciled') ORDER BY rowid",
+      ).all().map((e) => ({ ...e, details: JSON.parse(e.details) })))
       result.tickets = db
         .prepare(
           `SELECT id,json_extract(definition,'$.title') AS title,
@@ -463,6 +468,7 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
           effectiveRoute: modelRoutes.get(row.id)?.effectiveRoute ?? null,
           routeHistory: modelRoutes.get(row.id)?.routeHistory ?? [],
           livePhase: null,
+          dispatch: dispatchForTicket(dispatches, row),
           workerVerify: workerResults.get(row.id) ?? null,
           workerLifecycle: publicWorkerLifecycle(lifecycles.get(row.id)),
           appended: appended.has(row.id),
