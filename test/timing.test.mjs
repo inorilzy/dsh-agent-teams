@@ -23,6 +23,18 @@ const rows = (list) =>
 const active = [0, 'run_started', null, { mode: 'active' }]
 const staged = [0, 'run_started', null, { mode: 'staged' }]
 
+test('soft warnings keep work time running; a single-ticket stop begins attention time', () => {
+  const timing = runTiming(rows([
+    active,
+    [100, 'claimed', 'A'],
+    [200, 'worker_soft_timeout', 'A'],
+    [400, 'worker_stop_requested', 'A'],
+    [500, 'worker_stopped', 'A'],
+  ]), 1000)
+  assert.equal(timing.tickets.A.workerMs, 300)
+  assert.equal(timing.tickets.A.attentionMs, 600)
+})
+
 // The shape of the gh1-fixes-02 ledger, plus the verification events. A fails
 // and is retried, B conflicts once, C arrives after the first completion.
 const gh1 = [

@@ -38,12 +38,13 @@ function harness(extra = {}, { commands, importer } = {}) {
     sections = []
   let cleanup, api
   const controller = {}
-  for (const action of ['start', 'attach', 'status', 'pause', 'resume', 'retry', 'cancel', 'cleanup', 'add', 'close']) {
+  for (const action of ['start', 'attach', 'status', 'pause', 'resume', 'retry', 'stop', 'cancel', 'cleanup', 'add', 'close']) {
     controller[action] = async (request) => {
       calls.push([action, request])
       return { action }
     }
   }
+  controller.workerActivity = async () => true
   globalThis[Symbol.for('dag-test-coordinator')] = (opts) => {
     api = opts
     return controller
@@ -127,7 +128,7 @@ function harness(extra = {}, { commands, importer } = {}) {
   }
 }
 
-test('ten tools register cleanly, captain tools bind identity and trusted checks, existing and new root sessions auto-attach', async () => {
+test('eleven tools register cleanly, captain tools bind identity and trusted checks, existing and new root sessions auto-attach', async () => {
   const h = harness()
   await afterPublication()
   assert.deepEqual(h.calls, [['attach', { cwd: '/repo', parentId: 'root' }]])
@@ -139,6 +140,7 @@ test('ten tools register cleanly, captain tools bind identity and trusted checks
       'dag_pause',
       'dag_resume',
       'dag_retry',
+      'dag_stop',
       'dag_cancel',
       'dag_cleanup',
       'dag_add',
@@ -367,6 +369,8 @@ test('DSH step and tool guards fence the retired child even after cd, ordinary D
   )
   let decision = 'authorized',
     count = 0
+  const activities = []
+  h.controller.workerActivity = async (identity, kind) => activities.push({ identity, kind })
   h.controller.childAuthorization = async ({ parentId, childId, cwd }) => {
     assert.deepEqual([parentId, childId, cwd], ['root', 'child', '/original-attempt'])
     return decision
@@ -382,17 +386,47 @@ test('DSH step and tool guards fence the retired child even after cd, ordinary D
       return { kind: 'allow' }
     })
   assert.equal((await step()).kind, 'enter')
+  assert.equal((await tool()).kind, 'allow')
+  assert.deepEqual(activities.map((a) => a.kind), ['model-step', 'tool'])
+  assert.equal(activities[0].identity.cwd, '/original-attempt')
   decision = 'retired'
   assert.equal((await tool()).kind, 'deny')
   assert.equal((await step()).kind, 'reject')
   assert.match(h.events.get('guard')({ agent: h.child }), /no longer owns/)
-  assert.equal(count, 1)
+  assert.equal(count, 2)
+  assert.equal(activities.length, 2, 'retired worker calls are not progress')
   const plain = { ...h.child, id: 'plain' }
   h.logs.set('plain', {
     inheritedEventCount: 0,
     events: [{ type: 'subagent/descriptor', data: { label: 'normal child' } }],
   })
   assert.equal(await h.events.get('agent/pre-step')({ agent: plain }, () => true), true)
+  await h.close()
+})
+
+test('missing telemetry does not revoke an authorized worker; a lease revoked during an activity callback is fenced', async () => {
+  for (const [event, accepted, rejected] of [['agent/pre-step', 'enter', 'reject'], ['tools/pre-execute', 'allow', 'deny']]) {
+    const h = harness()
+    h.logs.get('child').events.push({ type: 'subagent/descriptor', data: { label: 'dsh-agent-teams/r/A#1' } })
+    let authorization = 'authorized'
+    h.controller.childAuthorization = async () => authorization
+    h.controller.workerActivity = async () => false
+    const invoke = () => h.events.get(event)({ agent: h.child }, () => ({ kind: accepted }))
+    assert.equal((await invoke()).kind, accepted)
+    h.controller.workerActivity = async () => { authorization = 'retired'; return false }
+    assert.equal((await invoke()).kind, rejected)
+    await h.close()
+  }
+})
+
+test('dag_stop is captain-only and ignores forged execution identity; worker warning defaults are disabled', async () => {
+  const h = harness()
+  assert.equal(h.api.workerTimeoutMs, 0)
+  assert.equal(h.api.workerIdleTimeoutMs, 0)
+  assert.deepEqual(Object.keys(h.tools.get('dag_stop').parameters), ['runId', 'id'])
+  await h.invoke('dag_stop', { runId: 'r', id: 'A', parentId: 'forged', cwd: '/etc' })
+  assert.deepEqual(h.calls.at(-1), ['stop', { cwd: '/repo', parentId: 'root', runId: 'r', id: 'A' }])
+  await assert.rejects(h.invoke('dag_stop', { runId: 'r', id: 'A' }, h.child), /top-level/)
   await h.close()
 })
 

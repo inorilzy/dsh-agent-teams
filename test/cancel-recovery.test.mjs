@@ -126,7 +126,7 @@ async function failedPublication(t) {
   assert.match(stopped.reconcileError, /Unrecognized target tip/)
   assert.match(stopped.diagnostic, /Unrecognized target tip/)
   assert.equal(workers.get('B').job.signal.aborted, true)
-  assert.equal(workers.get('B').disposed > 0, true)
+  assert.equal(workers.get('B').disposed, 1, 'the exact worker handle is disposed only once')
   assert.deepEqual(
     stopped.tickets.map((x) => x.status),
     ['PUBLISHING', 'CANCELLED', 'CANCELLED'],

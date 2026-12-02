@@ -313,6 +313,8 @@ window.__ModuleLoader__.load({
         selectChecksByFiles: value.selectChecksByFiles !== false,
         trainSize: String(value.trainSize ?? 4),
         checkTimeoutMs: String(value.checkTimeoutMs ?? 120000),
+        workerTimeoutMs: String(value.workerTimeoutMs ?? 0),
+        workerIdleTimeoutMs: String(value.workerIdleTimeoutMs ?? 0),
         rules: Object.entries(value.checks ?? {}).map(([id, commands]) => ({ id, commands })),
         agents: Object.entries(value.agents ?? builtinAgents).map(([id, preset]) => agentRow(id, preset)),
       }
@@ -352,10 +354,10 @@ window.__ModuleLoader__.load({
       return agents
     }
 
-    function numberField(raw, max, label) {
+    function numberField(raw, max, label, min = 1) {
       const value = Number(raw)
-      if (!/^\d+$/.test(raw) || !Number.isSafeInteger(value) || value < 1 || value > max) {
-        throw new Error(label + '须为 1 到 ' + max + ' 之间的整数。')
+      if (!/^\d+$/.test(raw) || !Number.isSafeInteger(value) || value < min || value > max) {
+        throw new Error(label + '须为 ' + min + ' 到 ' + max + ' 之间的整数。')
       }
       return value
     }
@@ -389,6 +391,10 @@ window.__ModuleLoader__.load({
         const value = numberField(draft[field], max, label)
         if (value !== Number(base[field])) changed.push({ op: 'set', path: [field], value })
       }
+      for (const [field, label] of [['workerTimeoutMs', '工单总时长提醒'], ['workerIdleTimeoutMs', '工单无活动提醒']]) {
+        const value = numberField(draft[field] ?? '0', 2_147_483_647, label, 0)
+        if (value !== Number(base[field] ?? 0)) changed.push({ op: 'set', path: [field], value })
+      }
       if (base.requireApproval !== draft.requireApproval) {
         changed.push({ op: 'set', path: ['requireApproval'], value: draft.requireApproval })
       }
@@ -418,7 +424,7 @@ window.__ModuleLoader__.load({
       return h('button', { type: 'button', onClick, ...extra }, title)
     }
 
-    function numeric(label, value, change, hint, max) {
+    function numeric(label, value, change, hint, max, min = 1) {
       return h(
         'label',
         null,
@@ -426,7 +432,7 @@ window.__ModuleLoader__.load({
         h('input', {
           'aria-label': label,
           type: 'number',
-          min: 1,
+          min,
           max,
           step: 1,
           value,
@@ -871,6 +877,12 @@ window.__ModuleLoader__.load({
               '每条验收命令各自计时。120000 毫秒等于 2 分钟。',
               2_147_483_647,
             ),
+            !agentsOnly && numeric('工单总时长提醒（毫秒）', draft.workerTimeoutMs,
+              (v) => change((d) => { d.workerTimeoutMs = v }),
+              '0 关闭。超过阈值只提醒一次，不自动停止或重派工单。', 2_147_483_647, 0),
+            !agentsOnly && numeric('工单无活动提醒（毫秒）', draft.workerIdleTimeoutMs,
+              (v) => change((d) => { d.workerIdleTimeoutMs = v }),
+              '0 关闭。按真实模型步骤和工具调用计时；长时间思考或工具运行也可能触发提醒。', 2_147_483_647, 0),
           ),
           h(
             'label',
@@ -1246,6 +1258,13 @@ window.__ModuleLoader__.load({
         glyph = 'work'
         stage = worker.text
       } else if (worker) stage = stage ? stage + ' · ' + worker.text : worker.text
+      const life = ticket.workerLifecycle
+      if (ticket.status === 'NEEDS_ATTENTION' && life?.stopRequestedAt) {
+        label = life.stoppedAt ? '已停止 · 可重试' : life.stopError ? '停止未确认' : '正在停止'
+        stage = life.stoppedAt ? '已保留工作现场' : '原目录复用需要停止证明'
+      } else if (ticket.status === 'RUNNING' && life?.softTimeoutAt) {
+        stage = (stage ? stage + ' · ' : '') + '已超过提醒阈值'
+      }
       return { label, tone, glyph, stage, missing, worker }
     }
 
@@ -2093,6 +2112,13 @@ window.__ModuleLoader__.load({
               ),
             ),
           ),
+        ticket.workerLifecycle && h('p', { className: 'dtd-hint', 'data-dag-lifecycle': ticket.id },
+          '最近活动：' + new Date(ticket.workerLifecycle.lastActivityAt).toLocaleString() +
+          ' · ' + ({ 'model-step': '模型步骤', tool: '工具调用' }[ticket.workerLifecycle.lastActivityKind] ?? '等待首个活动')),
+        ticket.status === 'RUNNING' && ticket.workerLifecycle?.softTimeoutAt &&
+          h('p', { className: 'dtd-alert', 'data-dag-soft-timeout': ticket.id },
+            (ticket.workerLifecycle.softTimeoutReason === 'inactivity' ? '一段时间未观察到新的模型步骤或工具调用。' : '本次执行已超过总时长提醒阈值。') +
+            '工单仍在运行；可让队长检查进展，或用 dag_stop 停止这一张工单。'),
         ticket.undeclaredFiles?.files?.length > 0 &&
           h(
             'p',
