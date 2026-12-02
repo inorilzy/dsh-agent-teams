@@ -644,6 +644,26 @@ test('ticket detail shows a stage stepper and node tooltips name the live stage'
   assert.equal(node.props.title, 'A · Greeting · 执行中 · 候选工作树试合并')
 })
 
+test('only active execution shows the double sweep', () => {
+  const life = { startedAt: 1, softTimeoutAt: 50, softTimeoutReason: 'inactivity', lastActivityAt: 10 }
+  const state = (ticket) => {
+    const root = boardFor([{ id: 'A', status: 'RUNNING', livePhase: { stage: 'agent' }, ...ticket }])
+    const step = find(root, (n) => n.props['data-dag-step'] === 'agent')
+    return [step.props['data-agent-motion'], step.props['aria-current'],
+      step.children.some((n) => n?.props?.className === 'dtd-agent-sweep')]
+  }
+  assert.deepEqual(state({}), ['active', 'step', true])
+  assert.deepEqual(state({ workerLifecycle: life }), ['static', 'step', true])
+  assert.deepEqual(state({ workerLifecycle: { ...life, lastActivityAt: 60 } }), ['active', 'step', true])
+  assert.deepEqual(state({ workerLifecycle: { ...life, softTimeoutReason: 'duration' } }), ['active', 'step', true])
+  assert.deepEqual(state({ blocker: 'unanswered-question' }), ['static', 'step', true])
+  assert.deepEqual(state({ workerLifecycle: { stopRequestedAt: 10 } }), ['static', 'step', true])
+  for (const ticket of [{ status: 'PENDING' }, { status: 'NEEDS_ATTENTION' }, { status: 'INTEGRATED' },
+    { livePhase: { stage: 'verify' } }]) {
+    assert.deepEqual(state(ticket), [undefined, undefined, false])
+  }
+})
+
 test('integrated and waiting tickets show a fully done or untouched stepper', () => {
   const states = (status) => {
     const root = boardFor([{ id: 'A', status, dependsOn: [] }])

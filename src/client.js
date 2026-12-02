@@ -225,6 +225,17 @@ window.__ModuleLoader__.load({
 .dtd-steps [data-state=done] {border-color:var(--dtd-done);opacity:1}
 .dtd-steps [data-state=current] {border-color:var(--dtd-work);opacity:1;font-weight:600}
 .dtd-steps [data-state=current] {border-top-color:transparent;background:linear-gradient(90deg,transparent,rgba(255,255,255,.7),transparent) -70% 0/40% 3px no-repeat border-box,linear-gradient(var(--dtd-work),var(--dtd-work)) 0 0/100% 3px no-repeat border-box;animation:dtd-sweep 1.4s linear infinite}
+.dtd-steps [data-dag-step=agent][data-state=current] {position:relative;border-top:0;padding-top:calc(.3rem + 3px);background:none;animation:none}
+.dtd-agent-sweep {position:absolute;inset:0 0 auto;height:6px;overflow:hidden;border-radius:3px;background:#18718f;pointer-events:none}
+.dtd-steps [data-agent-motion=active] .dtd-agent-sweep {background:#104663}
+.dtd-steps [data-agent-motion=active] .dtd-agent-sweep::before,.dtd-steps [data-agent-motion=active] .dtd-agent-sweep::after {content:"";position:absolute;inset:0;animation:dtd-agent-dash .8s linear infinite}
+.dtd-agent-sweep::before {background:linear-gradient(90deg,transparent 24%,#38dfff 55%,#e4fdff 77%,transparent 88%)}
+.dtd-steps [data-agent-motion=active] .dtd-agent-sweep::after {background:linear-gradient(90deg,transparent 62%,#27bbff 71%,#bdffff 82%,transparent 90%);animation-delay:-.29s}
+@keyframes dtd-agent-dash {from {transform:translateX(-93%)} to {transform:translateX(78%)}}
+@media (prefers-reduced-motion:reduce) {
+  .dtd-steps [data-agent-motion=active] .dtd-agent-sweep {background:#18718f}
+  .dtd-steps [data-agent-motion=active] .dtd-agent-sweep::before,.dtd-steps [data-agent-motion=active] .dtd-agent-sweep::after {animation:none;content:none}
+}
 .dtd-spin {flex:none;width:.8rem;height:.8rem;fill:none;stroke-width:1.8;stroke-linecap:round;animation:dtd-rotate .8s linear infinite}
 .dtd-spin-track {fill:none;stroke:color-mix(in srgb,var(--dtd-work) 25%,transparent);stroke-width:1.8}
 .dtd-spin-arc {fill:none;stroke:var(--dtd-work);stroke-width:1.8;stroke-linecap:round}
@@ -2097,6 +2108,11 @@ window.__ModuleLoader__.load({
     function TicketDetail({ ticket, view, tickets, open, member }) {
       const downstream = tickets.filter((t) => t.dependsOn.includes(ticket.id)).map((t) => t.id)
       const chat = chatButton(ticket, open)
+      const life = ticket.workerLifecycle
+      const inactive = life?.softTimeoutReason === 'inactivity' && life.softTimeoutAt != null &&
+        (life.lastActivityAt == null || life.lastActivityAt <= life.softTimeoutAt)
+      const executionActive = ticket.status === 'RUNNING' && !inactive && life?.stopRequestedAt == null &&
+        ticket.blocker !== 'unanswered-question' && ticket.blocker !== 'stop-unconfirmed'
       const upstream = ticket.dependsOn.length
         ? '上游 ' +
           ticket.dependsOn.join('、') +
@@ -2143,12 +2159,17 @@ window.__ModuleLoader__.load({
                 key: stage,
                 'data-dag-step': stage,
                 'data-state': state,
+                'data-agent-motion': stage === 'agent' && state === 'current'
+                  ? executionActive ? 'active' : 'static'
+                  : undefined,
                 'aria-current': state === 'current' ? 'step' : undefined,
                 title:
                   stage === 'cleanup' && state === 'skipped'
                     ? stages[stage] + ' · 已跳过：' + (ticket.cleanupReason || '未说明')
                     : stages[stage],
               },
+              stage === 'agent' && state === 'current' &&
+                h('span', { className: 'dtd-agent-sweep', 'aria-hidden': true }),
               stepLabels[stage],
             ),
           ),
