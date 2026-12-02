@@ -2075,6 +2075,24 @@ window.__ModuleLoader__.load({
             (ticket.attempt > 1 ? ' · 第 ' + ticket.attempt + ' 次尝试' : ''),
         ),
         ticket.message && ticket.status === 'NEEDS_ATTENTION' && h('p', { className: 'dtd-alert' }, ticket.message),
+        (ticket.workerReport || ticket.previousWorkerReports?.length > 0) &&
+          h(
+            'section',
+            { 'data-dag-worker-report': ticket.id, 'aria-label': '工单交接报告' },
+            h('p', { className: 'dtd-hint' }, '成员自述，仅供交接参考；提交和验收由插件独立核对。'),
+            ...[ticket.workerReport, ...(ticket.previousWorkerReports ?? [])].filter(Boolean).map((report) =>
+              h(
+                'details',
+                { key: report.childId + ':' + report.sourceSha },
+                h('summary', null,
+                  (report === ticket.workerReport ? '本次提交报告' : '历史尝试报告') + ' · 第 ' + report.attempt + ' 次尝试'),
+                h('p', { className: 'dtd-hint' }, '运行 ' + report.runId + ' · 工单 ' + report.ticketId +
+                  ' · 提交 ' + report.sourceSha + ' · 会话 ' + report.childId),
+                h('pre', { style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } }, report.text),
+                report.truncated && h('p', { className: 'dtd-hint' }, '报告超过长度限制，已截断。'),
+              ),
+            ),
+          ),
         ticket.undeclaredFiles?.files?.length > 0 &&
           h(
             'p',

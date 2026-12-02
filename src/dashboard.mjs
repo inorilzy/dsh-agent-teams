@@ -4,8 +4,9 @@ import { basename, dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { routeKey } from './agents.mjs'
 import { fileOverlaps } from './selection.mjs'
-import { approvedRouteOf, END_MODES, integrationOf, latestModelRoutes, latestUndeclared, latestWorkerResults, planRevision, readIntegrity } from './store.mjs'
+import { approvedRouteOf, END_MODES, integrationOf, latestModelRoutes, latestUndeclared, latestWorkerReports, latestWorkerResults, planRevision, readIntegrity } from './store.mjs'
 import { runTiming } from './timing.mjs'
+import { workerReportView } from './handoffs.mjs'
 
 const route = '/api/agent-teams.dashboard'
 const noStore = { 'cache-control': 'no-store' }
@@ -364,6 +365,8 @@ export class RunCatalog {
             livePhase: t.livePhase ?? null,
             // Worker modes: the latest worker-side check result of this ticket.
             workerVerify: t.workerVerify ?? null,
+            workerReport: t.workerReport ?? null,
+            previousWorkerReports: t.previousWorkerReports ?? [],
             cleanup: t.cleanup ?? null,
             cleanupReason: displayDiagnostic(t.cleanupReason),
             appended: t.appended ?? false,
@@ -429,6 +432,8 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
       const workerResults = latestWorkerResults(db)
       const undeclared = latestUndeclared(db)
       const modelRoutes = latestModelRoutes(db)
+
+      const reports = latestWorkerReports(db)
       result.tickets = db
         .prepare(
           `SELECT id,json_extract(definition,'$.title') AS title,
@@ -443,6 +448,7 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
         .all()
         .map(({ deps, checkIds, declared, provider, modelId, frozenRoute, ...row }) => ({
           ...row,
+          ...workerReportView(reports.get(row.id), row, entry.runId),
           dependsOn: JSON.parse(deps),
           verify: checkIds ? JSON.parse(checkIds) : [],
           files: declared ? JSON.parse(declared) : [],
