@@ -1619,6 +1619,9 @@ test('dag_retry submits a new stamped commit for the current attempt instead of 
             gateA.release()
           } else {
             await gateA.wait
+            // A commit alone is not an integration barrier: B may otherwise
+            // finish its receipt first and land, making A the conflicting ticket.
+            await until(async () => (await co.status(q)).tickets.find((row) => row.id === 'A').status === 'INTEGRATED', 'A integrated before B submits')
             await editShared(job, 'from B')
           }
           return { ok: true }

@@ -448,7 +448,7 @@ export function apply(ctx, config = {}, { importer = importTickets, reporter = w
               .map((block) => block.text)
               .join('\n')
           : value.stopReason + (value.diagnostic ? ' — ' + value.diagnostic : '')
-        return { ok, detail: detail.slice(0, detailLimit) }
+        return { ok, detail: detail.slice(0, detailLimit), ...(detail.length > detailLimit && { detailTruncated: true }) }
       })
       .finally(() => {
         live.delete(childId)

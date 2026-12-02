@@ -3,6 +3,7 @@ import { resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { normalizeFallbackModels } from './agents.mjs'
 import { globToRegExp } from './selection.mjs'
+import { decodeWorkerReport, normalizeWorkerReport } from './handoffs.mjs'
 
 /**
  * The raw ledger arrays that decide what a plan approves: the run row, every
@@ -400,6 +401,20 @@ export function latestModelRoutes(db) {
     } catch {
       // An unreadable diagnostic must not hide the rest of a run's dashboard.
     }
+  }
+  return out
+}
+
+/** Three recent durable reports per ticket: current submission plus bounded history. */
+export function latestWorkerReports(db) {
+  const out = new Map()
+  for (const event of db.prepare(`SELECT ticketId,attempt,createdAt,details FROM (
+    SELECT ticketId,attempt,createdAt,details,
+      row_number() OVER (PARTITION BY ticketId ORDER BY rowid DESC) AS recent
+    FROM events WHERE type='worker_report' AND ticketId IS NOT NULL
+  ) WHERE recent <= 3 ORDER BY ticketId,recent`).all()) {
+    const report = decodeWorkerReport(event)
+    if (report) out.set(event.ticketId, [...(out.get(event.ticketId) ?? []), report])
   }
   return out
 }
@@ -1115,6 +1130,29 @@ export class RunStore {
       )
       return true
     })
+  }
+
+  /** The caller must verify the Git completion receipt before entering this transaction. */
+  submitReceipt(id, lease, { attempt, childId, sourceSha, message, detail, detailTruncated }) {
+    text(sourceSha, 'submitted sourceSha')
+    text(message, 'submission message')
+    const report = normalizeWorkerReport(detail, detailTruncated)
+    return this.#transaction(() => {
+      const ticket = this.get(id), run = this.meta()
+      if (!ticket || run?.mode === 'cancelled' || ticket.status !== 'RUNNING' ||
+          ticket.lease !== lease || !lease || ticket.attempt !== attempt || ticket.childId !== childId) return false
+      this.#db.prepare("UPDATE tickets SET status='SUBMITTED',sourceSha=?,message=? WHERE id=?")
+        .run(sourceSha, message, id)
+      this.#event('submitted', ticket, message, { from: 'RUNNING', to: 'SUBMITTED', lease, sourceSha, message })
+      if (report) this.#event('worker_report', ticket, 'Worker handoff report recorded', {
+        ...report, runId: run.runId, ticketId: id, attempt, childId, lease, sourceSha,
+      })
+      return true
+    })
+  }
+
+  workerReports() {
+    return latestWorkerReports(this.#db)
   }
 
   #hasIntent(id) {

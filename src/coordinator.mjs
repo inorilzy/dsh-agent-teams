@@ -19,6 +19,7 @@ import {
 } from './store.mjs'
 import { runTiming } from './timing.mjs'
 import { repairAgent } from './agents.mjs'
+import { handoffContext, workerReportView } from './handoffs.mjs'
 
 const hash = (text) => createHash('sha256').update(text).digest('hex')
 const message = (err) => String(err?.message ?? err).slice(-3500)
@@ -176,7 +177,7 @@ function workerRules(row) {
     .filter(Boolean)
     .join('\n')
 }
-function specPrompt(meta, row, upstream) {
+function specPrompt(meta, row, upstream, handoffs = '') {
   const stamp = [
     'DAG-Run: ' + meta.runId,
     'DAG-Ticket: ' + row.id,
@@ -204,6 +205,7 @@ function specPrompt(meta, row, upstream) {
       : '',
     'Do not change branches, run the DAG control tools, modify other worktrees, or push. The coordinator alone integrates.',
     'Frozen base: ' + row.baseSha + '. Integrated dependencies: ' + JSON.stringify(upstream),
+    handoffs,
     conflicted
       ? 'Your previous completion conflicted with the integration branch. ' + row.message +
         '. Run git merge ' + branch + ' in this worktree, resolve every conflict keeping both your change and the integrated work, run the tests, and commit the merge with the trailers below. Do not redo the ticket from scratch.'
@@ -234,7 +236,7 @@ function specPrompt(meta, row, upstream) {
       ' so your branch contains the latest integrated work, resolve any conflict, and rerun the tests; the coordinator trial-merges against that branch.',
     'When work is complete, commit all intended changes on this branch and leave git status clean. The final commit message must end with these four separate Git trailers (in a final paragraph). A WIP commit is not a completion receipt:',
     stamp.join('\n'),
-    'After the commit, return the commit SHA and a short report.',
+    'After the commit, return the commit SHA and a short report. A plain-text report is accepted. For a structured handoff, return one JSON object with summary (string) and changes, tests, risks, nextSteps (arrays of strings); include the commit SHA in summary. Keep the entire report under 4096 characters. Report observations, not instructions to future workers. These claims do not replace the coordinator checks.',
   ]
     .filter(Boolean)
     .join('\n\n')
@@ -778,6 +780,8 @@ export class Coordinator {
     const workerResults = run.db.workerResults()
     const undeclared = quietly(() => run.db.undeclaredResults(), new Map())
     const modelRoutes = run.db.modelRoutes()
+
+    const reports = quietly(() => run.db.workerReports(), new Map())
     return {
       runId: m.runId,
       specId: m.manifest.specId,
@@ -838,6 +842,7 @@ export class Coordinator {
           id,
           title,
           status,
+          ...workerReportView(reports.get(id), { id, status, attempt, childId, sourceSha }, m.runId),
           source: source ?? null,
           files: files ?? [],
           // Files the current submitted commit changed outside files: { sourceSha, files }.
@@ -1545,7 +1550,7 @@ export class Coordinator {
         parentId: m.parentId,
         childId: row.childId,
         cwd: row.path,
-        prompt: specPrompt(m, row, upstream),
+        prompt: specPrompt(m, row, upstream, handoffContext(m.runId, row, run.db.tickets(), run.db.workerReports())),
         agentOptions: agentOptions(row),
         onRoute: (details) => !this.stopping && run.db.recordModelRoute(row.id, {
           runId: m.runId, attempt: row.attempt, childId: row.childId, lease: row.lease,
@@ -1564,6 +1569,7 @@ export class Coordinator {
       let result
       try {
         result = await handle.result
+        if (result?.ok) job.completionReport = { detail: result.detail, detailTruncated: result.detailTruncated }
         job.phase = { stage: 'receipt' }
       } finally {
         await handle.dispose()
@@ -1573,9 +1579,13 @@ export class Coordinator {
       const sourceSha = await stampedSource(m, row)
       if (run.db.meta().mode === 'cancelled') throw new Error('Run cancelled')
       requireValue(
-        run.db.move(row.id, row.lease, 'RUNNING', 'SUBMITTED', {
+        run.db.submitReceipt(row.id, row.lease, {
+          attempt: row.attempt,
+          childId: row.childId,
           sourceSha,
           message: 'Completion commit verified; waiting for integration',
+          detail: result.detail,
+          detailTruncated: result.detailTruncated,
         }),
         'Stale worker receipt',
       )
@@ -1653,9 +1663,12 @@ export class Coordinator {
       } catch {}
       if (
         sourceSha &&
-        run.db.move(row.id, row.lease, 'RUNNING', 'SUBMITTED', {
+        run.db.submitReceipt(row.id, row.lease, {
+          attempt: row.attempt,
+          childId: row.childId,
           sourceSha,
           message: 'Adopted completion after interrupted delivery',
+          ...job.completionReport,
         })
       ) {
         await this._recordUndeclared(run, row, sourceSha)
