@@ -18,6 +18,7 @@ import { ModelFallbackController } from './fallback.mjs'
 import { createMailboxDelivery } from './mailbox-delivery.mjs'
 import { UsageStream } from './usage-ledger.mjs'
 import { importTickets, mergeImportedManifest, writeback } from './tracker.mjs'
+import { draftWorkflow, parseTemplateCommand, templateNames, templateUsage } from './workflow-templates.mjs'
 
 export const name = 'dsh-agent-teams'
 export const inject = [
@@ -215,6 +216,7 @@ export function captainSection({
     'dsh-agent-teams is this profile’s Agent Teams plugin: it runs a coding goal as a DAG of tickets, one worker per ticket in its own git worktree, verified and merged into an integration branch.',
     'Worker duration and inactivity warnings are diagnostic only. Inspect the ticket before intervening. Use dag_stop(runId,id) to revoke and stop just one worker while other tickets continue. Pending Git or cleanup work retains its slot and workspace even after stop returns; wait for that runner to exit before any retry. Then retry in the retained worktree only after termination is confirmed; when it is unconfirmed, use dag_retry with isolated:true. A stopped attempt cannot submit a late completion.',
     'A user message that starts with /dag or contains "Agent Teams" (any case, also agent team or AgentTeams) always activates it, and the host then adds a directive for that step. Otherwise use it only when the user explicitly asks for it (teams, 工单团队, ticket DAG) and the work splits into two or more tickets; mentioning, discussing or declining it is not a request, and a single small change is done directly, without dag_run.',
+    'Workflow templates are opt-in. Only use dag_template when the user explicitly selects a template (feature, fix or refactor), for example with ' + templateUsage + '. It drafts ordinary tickets without dispatching. Keep its stages and dependency edges, add repository-specific checks, relevant paths and optional configured presets, then use the normal dag_run approval path if the user requested a run. Do not use a template to replace existing imported ticket dependencies.',
     'Default delegation rule: whenever delegating a fresh, self-contained sub-task (one or a few independent sub-tasks that do not need multi-ticket dependencies, isolated git worktrees, or automated integration checks), prefer dag_preset_subagent over the generic subagent tool so the child runs with a configured agent preset and its bound LLM route (completion notifications and send_message / list_agents work through the host subagent tree). Use subagent_fork only when the child genuinely needs this conversation’s completed turns as inherited context (fork always keeps the parent model and cannot switch presets). Use the generic subagent tool only when no configured preset fits or the user explicitly asks for an unpreset subagent. Reserve dag_run for multi-ticket DAG orchestration.' +
       (presetLines.length ? '\nCurrent agent presets:\n' + presetLines.join('\n') : ''),
     'As captain: read the code first, split the goal into tickets with id, title, a self-contained prompt, depends_on for genuine prerequisites, acceptance, verify and agent' +
@@ -241,12 +243,24 @@ export function captainSection({
 function invocation(messages) {
   const last = [...(messages ?? [])].reverse().find((m) => m?.source?.kind === 'user')
   const text = last?.content?.find((block) => block.type === 'text')?.text?.trim() ?? ''
-  if (commandPattern.test(text)) return { trigger: 'the /dag command', goal: text.slice(4).trim() }
+  if (commandPattern.test(text)) {
+    const goal = text.slice(4).trim()
+    return { trigger: 'the /dag command', goal, workflow: parseTemplateCommand(goal) }
+  }
   if (keywordPattern.test(text)) return { trigger: 'the Agent Teams keyword', goal: text }
   return undefined
 }
 
-function commandDirective({ trigger, goal }, checks) {
+function commandDirective({ trigger, goal, workflow }, checks) {
+  if (workflow?.error) return 'The workflow template command is invalid. Show this usage and do not start or stage a run: ' + workflow.error
+  if (workflow) return [
+    'The user explicitly selected the ' + workflow.template + ' workflow template. Use dag_template to draft the stages, not a new plan from scratch.',
+    'Inspect the repository first. If the goal references a spec or tracker, use dag_import to read it; if it already has tickets, do not replace them with the template without clarifying the choice. Use the repository’s intended base_ref, keep the draft stage and dependency order, and fill in project-specific checks and optional configured presets.',
+    workflow.template === 'refactor' ? 'Pass 1–8 concrete, ordered, behavior-preserving batch scopes as batches.' : '',
+    'Stage the manifest through dag_run. If it returns staged, direct the user to the right sidebar for approval and end the turn; do not approve it yourself.',
+    checkList(checks),
+    'Goal: ' + workflow.goal,
+  ].filter(Boolean).join('\n')
   return [
     'The user activated dsh-agent-teams, this profile’s Agent Teams plugin, with ' + trigger + '. Follow the dsh-agent-teams captain rules in your system instructions.',
     'Inspect the repository, split the goal into two or more tickets with genuine dependencies only, and call dag_run in this repository. If the goal names a spec or tickets on a tracker, call dag_import first and follow its dependencyMode. If it returns staged, ask the user to review the plan in the right sidebar and end the turn; do not approve it yourself.',
@@ -798,6 +812,25 @@ export function apply(ctx, config = {}, { importer = importTickets, reporter = w
       },
     }),
   )
+  ctx.tools.register(
+    defineTool({
+      name: 'dag_template',
+      description: 'Preview an explicitly selected workflow (' + templateNames + ') as a regular dag_run manifest. No filesystem writes, commands, or dispatch. Refactor requires 1–8 ordered batch scopes. Adapt to the repository, then use dag_run only when asked to run.',
+      parameters: {
+        template: { type: 'string', required: true, description: 'One of ' + templateNames + '.' },
+        spec_id: { type: 'string', required: true, description: 'Unique portable lowercase spec slug used to namespace stage records.' },
+        goal: { type: 'string', required: true, description: 'Overall goal for the stages (up to 8000 characters).' },
+        batches: { type: 'json', description: 'Refactor only: array of 1–8 ordered batch scope strings.' },
+      },
+      output,
+      async execute(args, { agent }) {
+        if (!topLevel(agent) || ctx.agents.get(agent.id) !== agent)
+          throw new Error('Only the live top-level captain can draft a DAG workflow')
+        if (closing) throw new Error('DAG plugin is stopping')
+        return draftWorkflow(args)
+      },
+    }),
+  )
   register('usage', 'Read host-observed per-request token usage for a DAG run. Missing usage or pricing is unknown, not zero.',
     { runId: { type: 'string', required: true }, id: { type: 'string' }, offset: { type: 'number' }, limit: { type: 'number' } })
   register('budget_settle', 'Settle one finished budget reservation using a verified actual cost. Never infer zero from missing usage or settle without the user-approved evidence.',
@@ -1073,14 +1106,18 @@ export function apply(ctx, config = {}, { importer = importTickets, reporter = w
         scope.commands.register({
           name: 'dag',
           description: 'run a goal as an Agent Teams ticket DAG (you become the captain)',
-          input: { hint: '<goal>' },
+          input: { hint: '<goal> | template <' + templateNames + '> <goal>' },
           handler(invocation) {
             const goal = invocation.rawInput.trim()
             if (!goal) return { kind: 'error', text: 'Usage: /dag <goal>' }
+            const workflow = parseTemplateCommand(goal)
+            if (workflow?.error) return { kind: 'error', text: workflow.error }
             invocation.agent.followup(
               createUserMessage({ content: [{ type: 'text', text: '/dag ' + goal }], source: { kind: 'user' } }),
             )
-            return { kind: 'success', text: 'Agent Teams activated: the captain will split the goal into tickets.' }
+            return { kind: 'success', text: workflow
+              ? 'Agent Teams activated: the captain will draft the ' + workflow.template + ' workflow.'
+              : 'Agent Teams activated: the captain will split the goal into tickets.' }
           },
         }),
       'dsh-agent-teams: /dag command',

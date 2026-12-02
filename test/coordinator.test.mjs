@@ -10,6 +10,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { Coordinator } from '../src/coordinator.mjs'
 import { captureSpecSnapshot } from '../src/spec-snapshot.mjs'
 import { RunCatalog, mountApproval, mountDashboard } from '../src/dashboard.mjs'
+import { draftWorkflow } from '../src/workflow-templates.mjs'
 
 const exec = promisify(execFile)
 const env = {
@@ -64,6 +65,53 @@ async function until(check, label, ms = 90000) {
   }
   throw Error('Timeout: ' + label)
 }
+
+test('workflow stages use ordinary approval, dependency blocking, retry and Git handoff', { timeout: limit(30000) }, async t => {
+  const cwd = await repo(t)
+  const q = { cwd, parentId: 'captain', runId: 'login-fix' }
+  const manifest = draftWorkflow({ template: 'fix', spec_id: 'login-fix', goal: 'Fix login after disconnect' })
+  const launched = []
+  const path = '.agent-teams/login-fix'
+  const co = new Coordinator({
+    requireApproval: true,
+    autoCleanup: false,
+    launch: async job => {
+      const { ticketId, attempt } = job
+      launched.push([ticketId, attempt])
+      return {
+        dispose: async () => {},
+        result: (async () => {
+          if (ticketId === 'reproduce' && attempt === 1) return { ok: false, message: 'Not reproduced' }
+          if (ticketId === 'fix')
+            assert.equal(await readFile(join(job.cwd, path, 'reproduce.md'), 'utf8'), 'reproduce evidence')
+          if (ticketId === 'regression')
+            assert.equal(await readFile(join(job.cwd, path, 'fix.md'), 'utf8'), 'fix evidence')
+          await mkdir(join(job.cwd, path), { recursive: true })
+          await writeFile(join(job.cwd, path, ticketId + '.md'), ticketId + ' evidence')
+          await git(job.cwd, 'add', '--', path)
+          await commit(job)
+          return { ok: true }
+        })(),
+      }
+    },
+  })
+  try {
+    const staged = await co.start({ ...q, manifest })
+    assert.equal(staged.mode, 'staged')
+    await assert.rejects(co.resume(q), /approv/)
+    assert.deepEqual(launched, [])
+    const [file] = co.runs.keys()
+    assert.equal((await co.approve(file, [], { revision: staged.revision })).mode, 'active')
+    await until(async () => (await co.status(q)).counts.NEEDS_ATTENTION === 1, 'blocked reproduction')
+    assert.deepEqual(launched, [['reproduce', 1]])
+    await co.retry({ ...q, id: 'reproduce' })
+    await until(async () => (await co.status(q)).complete, 'completed workflow')
+    assert.deepEqual(launched, [['reproduce', 1], ['reproduce', 2], ['fix', 1], ['regression', 1]])
+    assert.equal(await git(cwd, 'show', 'integration/login-fix:' + path + '/regression.md'), 'regression evidence')
+  } finally {
+    await co.close()
+  }
+})
 
 test(
   '16 concurrent worker turns; no wave barrier; accepted dependencies, stable ref and one completion wake',
