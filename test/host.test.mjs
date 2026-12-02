@@ -38,7 +38,7 @@ function harness(extra = {}, { commands, importer } = {}) {
     sections = []
   let cleanup, api
   const controller = {}
-  for (const action of ['start', 'attach', 'status', 'pause', 'resume', 'retry', 'stop', 'cancel', 'cleanup', 'add', 'close']) {
+  for (const action of ['start', 'attach', 'status', 'pause', 'resume', 'retry', 'stop', 'cancel', 'cleanup', 'add', 'ask', 'reply', 'mailbox', 'close']) {
     controller[action] = async (request) => {
       calls.push([action, request])
       return { action }
@@ -128,7 +128,7 @@ function harness(extra = {}, { commands, importer } = {}) {
   }
 }
 
-test('eleven tools register cleanly, captain tools bind identity and trusted checks, existing and new root sessions auto-attach', async () => {
+test('fourteen tools register cleanly, captain tools bind identity and trusted checks, existing and new root sessions auto-attach', async () => {
   const h = harness()
   await afterPublication()
   assert.deepEqual(h.calls, [['attach', { cwd: '/repo', parentId: 'root' }]])
@@ -145,6 +145,9 @@ test('eleven tools register cleanly, captain tools bind identity and trusted che
       'dag_cleanup',
       'dag_add',
       'dag_import',
+      'dag_ask',
+      'dag_reply',
+      'dag_mailbox',
       'dag_preset_subagent',
     ],
   )
@@ -472,6 +475,42 @@ test('dag_import is captain-only, reads in the captain cwd, and the captain is t
   const review = harness({ reviewOnComplete: true })
   assert.equal(review.api.reviewOnComplete, true)
   assert.match(review.sections.find((s) => s.name === 'tool:dsh-agent-teams').text(), /reviews each run once.*code-review/)
+  await h.close()
+})
+
+test('mailbox tools derive trusted caller identity and reject ordinary, retired and replaced workers', async () => {
+  const h = harness()
+  await afterPublication()
+  const args = { runId: 'r', to: 'A', requestKey: 'q', question: 'API shape?', cwd: '/forged', childId: 'forged', parentId: 'other', lease: 'forged' }
+  await h.invoke('dag_ask', args)
+  assert.deepEqual(h.calls.at(-1), ['ask', { cwd: '/repo', parentId: 'root', runId: 'r', to: 'A', requestKey: 'q', question: 'API shape?' }])
+  await assert.rejects(h.invoke('dag_mailbox', {}, h.child), /no longer owns/)
+  // The fixture was cached as an ordinary child; a different live DAG child is
+  // recognized from its original descriptor, not its current working directory.
+  const log = { inheritedEventCount: 0, events: [
+    { type: 'subagent/descriptor', data: { label: 'dsh-agent-teams/r/A#1' } },
+    { type: 'working-directory/change', data: { cwd: '/assigned-worktree' } },
+    { type: 'working-directory/change', data: { cwd: '/other-repository' } },
+  ] }
+  const worker = { id: 'worker', session: { header: { origin: 'subagent', delegationDepth: 1, parentSession: 'root', cwd: '/repo' } } }
+  h.roster.set(worker.id, worker)
+  h.logs.set(worker.id, log)
+  h.controller.childAuthorization = async (identity) => {
+    assert.equal(identity.cwd, '/assigned-worktree')
+    assert.equal(identity.childId, 'worker')
+    return 'authorized'
+  }
+  await h.invoke('dag_reply', { id: 'thread', answer: 'keep it', cwd: '/forged', childId: 'forged', parentId: 'other' }, worker)
+  assert.deepEqual(h.calls.at(-1), ['reply', { cwd: '/assigned-worktree', childId: 'worker', parentId: 'root', runId: undefined, id: 'thread', answer: 'keep it' }])
+  await h.invoke('dag_mailbox', { id: 'thread', limit: 1 }, worker)
+  assert.equal(h.calls.at(-1)[0], 'mailbox')
+  await assert.rejects(h.invoke('dag_ask', args, { ...worker }), /exact live caller/)
+  h.controller.childAuthorization = async () => 'retired'
+  await assert.rejects(h.invoke('dag_mailbox', {}, worker), /no longer owns/)
+  h.controller.childAuthorization = async () => { h.roster.delete(worker.id); return 'authorized' }
+  await assert.rejects(h.invoke('dag_mailbox', {}, worker), /no longer live/)
+  assert.match(h.tools.get('dag_ask').description, /does not pause.*release a worker slot/)
+  assert.match(h.sections.find((s) => s.name === 'tool:dsh-agent-teams').text(), /untrusted collaboration data/)
   await h.close()
 })
 

@@ -9,6 +9,7 @@ import { runTiming } from './timing.mjs'
 import { workerReportView } from './handoffs.mjs'
 import { publicWorkerLifecycle, readWorkerLifecycles } from './lifecycle.mjs'
 import { dispatchForTicket, latestDispatches } from './dispatch.mjs'
+import { mailboxSummaries, readMailbox } from './mailbox.mjs'
 
 const route = '/api/agent-teams.dashboard'
 const noStore = { 'cache-control': 'no-store' }
@@ -354,6 +355,7 @@ export class RunCatalog {
             verify: t.verify ?? [],
             files: t.files ?? [],
             undeclaredFiles: t.undeclaredFiles ?? null,
+            mailbox: t.mailbox ?? [],
             attempt: t.attempt,
             path: t.path,
             branch: t.branch,
@@ -442,6 +444,7 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
       const dispatches = latestDispatches(db.prepare(
         "SELECT type,ticketId,attempt,createdAt,message,details FROM events WHERE type IN ('claimed','dispatch_phase','dispatch_reconciled') ORDER BY rowid",
       ).all().map((e) => ({ ...e, details: JSON.parse(e.details) })))
+      const mailbox = mailboxSummaries(readMailbox(db, now))
       result.tickets = db
         .prepare(
           `SELECT id,json_extract(definition,'$.title') AS title,
@@ -462,6 +465,7 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
           files: declared ? JSON.parse(declared) : [],
           // As in Coordinator#_snapshot: only a note about the current submitted commit applies.
           undeclaredFiles: undeclared.get(row.id)?.sourceSha === row.sourceSha ? undeclared.get(row.id) : null,
+          mailbox: mailbox.filter((thread) => [thread.sender, thread.recipient].some((actor) => actor.ticketId === row.id)),
           model: modelId ? [provider, modelId].filter(Boolean).join('/') : null,
           route: approvedRouteOf(frozenRoute ? JSON.parse(frozenRoute) : undefined),
           approvedRoute: approvedRouteOf(frozenRoute ? JSON.parse(frozenRoute) : undefined),

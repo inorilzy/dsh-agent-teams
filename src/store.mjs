@@ -6,6 +6,7 @@ import { globToRegExp } from './selection.mjs'
 import { decodeWorkerReport, normalizeWorkerReport } from './handoffs.mjs'
 import { readWorkerLifecycles } from './lifecycle.mjs'
 import { dispatchForTicket, dispatchPhases, latestDispatches } from './dispatch.mjs'
+import { TicketMailbox } from './mailbox.mjs'
 
 function sameDispatch(run, ticket, identity) {
   return identity && identity.runId === run?.runId && identity.ticketId === ticket.id &&
@@ -686,6 +687,7 @@ export class RunStore {
         'PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;',
       )
       this.#db.exec(SCHEMA)
+      this.mailbox = new TicketMailbox(this.#db)
       // Ledgers from before worktree cleanup lack its columns: NULL reads as not cleaned.
       const columns = new Set(this.#db.prepare('PRAGMA table_info(tickets)').all().map((c) => c.name))
       if (!columns.has('cleanup'))

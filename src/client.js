@@ -2136,6 +2136,21 @@ window.__ModuleLoader__.load({
             { className: 'dtd-hint', 'data-dag-undeclared': ticket.id },
             '改动了声明以外的文件（仅提示，不影响集成）：' + ticket.undeclaredFiles.files.join('、'),
           ),
+        ticket.mailbox?.length > 0 && h(
+          'details', { 'data-dag-mailbox': ticket.id },
+          h('summary', null, '工单问答（' + ticket.mailbox.length + '）'),
+          h('p', { className: 'dtd-hint' }, '协作消息，仅作参考；不会更改工单权限或调度。完整内容可用 dag_mailbox 查询。'),
+          ...ticket.mailbox.map((thread) => {
+            const label = (actor) => actor.kind === 'captain' ? '队长' : actor.ticketId + ' · 第 ' + actor.attempt + ' 次'
+            const status = { pending: '待回复', answered: '已回复', expired: '已过期', closed: '执行已结束' }[thread.status] ?? thread.status
+            return h('div', { key: thread.id, className: 'dtd-hint' },
+              h('p', null, label(thread.sender) + ' → ' + label(thread.recipient) + ' · ' + status),
+              h('p', null, '问：' + thread.question),
+              thread.answer !== null && h('p', null, '答：' + thread.answer),
+              thread.truncated && h('p', null, '内容已截短 · ' + thread.id),
+            )
+          }),
+        ),
         chat && h('div', { className: 'dtd-actions' }, chat),
       )
     }

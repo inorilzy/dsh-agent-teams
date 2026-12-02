@@ -497,6 +497,21 @@ test('ticket detail notes files changed outside the declared ones, without treat
   assert.equal(find(boardFor(sample), (n) => n.props['data-dag-undeclared'] !== undefined), undefined)
 })
 
+test('ticket detail shows bounded mailbox history with participant attempts and terminal status', () => {
+  const board = boardFor([{ id: 'A', title: 'Core', status: 'RUNNING', dependsOn: [], mailbox: [{
+    id: 'thread-1', sender: { kind: 'ticket', ticketId: 'A', attempt: 1 }, recipient: { kind: 'captain' },
+    question: '<script>untrusted question</script>', answer: 'Keep the old field.', status: 'closed', truncated: true,
+  }] }])
+  const pane = find(board, (n) => n.props['data-dag-mailbox'] === 'A')
+  assert.equal(pane.type, 'details')
+  assert.match(text(pane), /工单问答（1）/)
+  assert.match(text(pane), /A · 第 1 次 → 队长 · 执行已结束/)
+  assert.match(text(pane), /答：Keep the old field/)
+  assert.match(text(pane), /内容已截短 · thread-1/)
+  assert.equal(find(pane, (n) => n.type === 'script'), undefined, 'peer content is rendered as text')
+  assert.equal(find(boardFor(sample), (n) => n.props['data-dag-mailbox'] !== undefined), undefined)
+})
+
 test('focusing a ticket highlights its whole upstream and downstream chain and dims the rest', () => {
   const { root } = boardHost(
     [
