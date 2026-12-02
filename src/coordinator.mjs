@@ -178,7 +178,7 @@ function workerRules(row) {
         '. Stay inside them; if the work truly needs another file, change it and name it with the reason in your report.'
       : '',
     '- A behavior change comes with a test that proves it. Put new tests in a new test file named for this ticket rather than appending to a large shared test file, so parallel tickets do not conflict.',
-    '- When a test fails, fix the cause in the code under test. Do not weaken assertions, skip tests or special-case the test. Remove temporary debug output before committing.',
+    '- When a test fails, fix the cause in the code under test only if that is within this ticket’s scope. Otherwise record the failure and report any blocker to the captain. Do not weaken assertions, skip tests or special-case the test. Remove temporary debug output before committing.',
     '- Report only results you ran and saw, with the command; never "should pass". After three failed attempts at the same problem, stop and report what you tried and where it is stuck.',
   ]
     .filter(Boolean)

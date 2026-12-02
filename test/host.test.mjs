@@ -128,7 +128,7 @@ function harness(extra = {}, { commands, importer } = {}) {
   }
 }
 
-test('seventeen tools register cleanly, captain tools bind identity and trusted checks, existing and new root sessions auto-attach', async () => {
+test('the expected tools register, bind captain identity and checks, and auto-attach root sessions', async () => {
   const h = harness()
   await afterPublication()
   assert.deepEqual(h.calls, [['attach', { cwd: '/repo', parentId: 'root' }]])
@@ -145,6 +145,7 @@ test('seventeen tools register cleanly, captain tools bind identity and trusted 
       'dag_cleanup',
       'dag_add',
       'dag_import',
+      'dag_template',
       'dag_usage',
       'dag_budget_settle',
       'dag_ask',
@@ -585,6 +586,40 @@ test('the /dag slash command is registered and replays the goal as a user messag
   assert.equal(sent[0].content[0].text, '/dag 重构登录模块')
   assert.equal(sent[0].source.kind, 'user')
   await h.close()
+})
+
+test('a template is opt-in, previews without starting, and hands its draft to ordinary dag_run', async () => {
+  const commands = []
+  const h = harness({}, { commands })
+  try {
+    const [cmd] = commands
+    for (const input of ['template', 'template typo 登录', 'template fix ']) {
+      assert.equal(cmd.handler({ rawInput: input, agent: h.root }).kind, 'error')
+    }
+    assert.equal(h.logs.get(h.root.id).events.length, 0)
+    assert.equal(cmd.handler({ rawInput: 'template fix 登录失败', agent: h.root }).kind, 'success')
+    const message = h.logs.get(h.root.id).events[0].data.inserted[0]
+    const step = h.events.get('agent/pre-step')
+    const enter = { kind: 'enter', messages: [] }
+    const route = messages => step({ agent: h.root, messages }, async () => enter)
+    const selected = (await route([message])).messages.at(-1).content[0].text
+    assert.match(selected, /selected the fix workflow template/)
+    assert.match(selected, /dag_template[\s\S]*dag_run[\s\S]*Goal: 登录失败/)
+    const plain = text => ({ source: { kind: 'user' }, content: [{ type: 'text', text }] })
+    assert.match((await route([plain('/dag template fix')])).messages[0].content[0].text, /do not start or stage/)
+    assert.doesNotMatch((await route([plain('/dag fix login')])).messages[0].content[0].text, /dag_template/)
+
+    const args = { template: 'fix', spec_id: 'login-fix', goal: '登录失败' }
+    await assert.rejects(async () => h.invoke('dag_template', args, h.child), /top-level captain/)
+    const before = h.calls.filter(([action]) => action === 'start').length
+    const manifest = await h.invoke('dag_template', args)
+    assert.deepEqual(manifest.tickets.map(t => t.id), ['reproduce', 'fix', 'regression'])
+    assert.equal(h.calls.filter(([action]) => action === 'start').length, before)
+    await h.invoke('dag_run', { manifest })
+    assert.deepEqual(h.calls.find(([action]) => action === 'start')[1].manifest, manifest)
+  } finally {
+    await h.close()
+  }
 })
 
 test('a user message starting with /dag adds a captain directive with the goal; other messages and workers are untouched', async () => {
