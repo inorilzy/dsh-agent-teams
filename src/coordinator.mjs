@@ -928,6 +928,7 @@ export class Coordinator {
       runId: m.runId,
       ...(artifacts.length ? { artifacts } : {}),
       specId: m.manifest.specId,
+      usage: run.db.usageSummary(),
       ...(m.manifest.specSnapshot ? { specSnapshot: specSnapshotSummary(m.manifest.specSnapshot) } : {}),
       mode: m.mode,
       // An end-mode run completes only once the final full check passed at its tip.
@@ -1055,6 +1056,15 @@ export class Coordinator {
     const actor = run.db.mailbox.actor({ parentId: q.parentId, childId: q.childId })
     requireValue(!grant || (actor.ticketId === grant.id && actor.lease === grant.lease), 'DAG worker no longer owns this attempt')
     return { run, actor }
+  }
+  async usage(q) {
+    const run = await this._open(q)
+    const offset = q.offset ?? 0, limit = q.limit ?? 50
+    requireValue(Number.isSafeInteger(offset) && offset >= 0 &&
+      Number.isInteger(limit) && limit >= 1 && limit <= 100, 'Invalid usage ledger page')
+    return { runId: q.runId, summary: run.db.usageSummary(), entries: run.db.usageLedger({
+      ticketId: q.id, offset, limit,
+    }) }
   }
   async artifact(q) {
     requireValue(typeof q.id === 'string' && /^[a-f0-9]{64}$/.test(q.id), 'Invalid artifact ID')
@@ -1845,6 +1855,7 @@ export class Coordinator {
         cwd: row.path,
         prompt: specPrompt(m, row, upstream, handoffs, evidence),
         agentOptions: agentOptions(row),
+        onUsage: (details) => !this.stopping && run.db.recordUsage(dispatch, details),
         onRoute: (details) => !this.stopping && run.db.recordModelRoute(row.id, {
           runId: m.runId, attempt: row.attempt, childId: row.childId, lease: row.lease,
         }, details),

@@ -10,6 +10,7 @@ import { TicketMailbox } from './mailbox.mjs'
 import { normalizeSpecSnapshot } from './spec-snapshot.mjs'
 import { artifactId, artifactRunLimit } from './artifacts.mjs'
 import { normalizeContextInputs } from './context-inputs.mjs'
+import { estimate, normalizePrices, normalizeUsage, usageSummary } from './usage-ledger.mjs'
 
 function sameDispatch(run, ticket, identity) {
   return identity && identity.runId === run?.runId && identity.ticketId === ticket.id &&
@@ -564,6 +565,7 @@ export function normalizeManifest(input, checkRegistry = {}, agentRegistry = {},
   const checks = planChecks(input.checks, checkRegistry)
   const tickets = normalizeTickets(input.tickets, { ...checkRegistry, ...checks }, agentRegistry)
   checkGraph(tickets, externalInputs)
+  const usagePrices = normalizePrices(input.usagePrices ?? input.usage_prices)
   const specSnapshot = normalizeSpecSnapshot(input.specSnapshot ?? input.spec_snapshot)
   const integration = normalizeIntegration(input.integration, defaults)
   const used = new Set(tickets.flatMap((t) => t.verify))
@@ -576,6 +578,7 @@ export function normalizeManifest(input, checkRegistry = {}, agentRegistry = {},
     maxWorkers,
     tickets,
     ...(specSnapshot ? { specSnapshot } : {}),
+    ...(usagePrices ? { usagePrices } : {}),
     ...(externalInputs.length ? { externalInputs } : {}),
     ...(Object.keys(checks).length ? { checks } : {}),
     ...(integration.mode !== 'each' || integration.selectChecksByFiles ? { integration } : {}),
@@ -650,6 +653,11 @@ const SCHEMA = `
     lastActivityKind TEXT, softTimeoutAt INTEGER, softTimeoutReason TEXT,
     stopRequestedAt INTEGER, stoppedAt INTEGER, stopError TEXT,
     PRIMARY KEY(ticketId, lease)
+  );
+  CREATE TABLE IF NOT EXISTS worker_usage (
+    childId TEXT NOT NULL, seq INTEGER NOT NULL, ticketId TEXT NOT NULL REFERENCES tickets(id),
+    attempt INTEGER NOT NULL, lease TEXT NOT NULL, observation TEXT NOT NULL, createdAt INTEGER NOT NULL,
+    PRIMARY KEY(childId,seq)
   );
   CREATE TABLE IF NOT EXISTS artifacts (
     artifactId TEXT PRIMARY KEY, ticketId TEXT NOT NULL REFERENCES tickets(id), attempt INTEGER NOT NULL,
@@ -1112,6 +1120,40 @@ export class RunStore {
       this.#event('worker_context', row, 'Prepared explicit worker context', { ...audit, ...identity })
       return true
     })
+  }
+
+  recordUsage(identity, details) {
+    if (!Number.isSafeInteger(details.seq) || details.seq < 0 ||
+        !['assistant/message', 'assistant/attempt'].includes(details.outcome)) return false
+    return this.#transaction(() => {
+      const run = this.meta()
+      if (run?.runId !== identity.runId || !this.#db.prepare(
+        'SELECT 1 FROM worker_lifecycle WHERE ticketId=? AND lease=? AND childId=? AND attempt=?',
+      ).get(identity.ticketId, identity.lease, identity.childId, identity.attempt)) return false
+      const clean = (value) => typeof value === 'string' && value.length <= 200 ? value : null
+      const observation = { provider: clean(details.provider), model: clean(details.model),
+        turn: details.turn, step: details.step, outcome: details.outcome, finish: clean(details.finish),
+        usage: normalizeUsage(details.usage) }
+      observation.cost = estimate(observation, run.manifest.usagePrices)
+      return this.#db.prepare(
+        'INSERT OR IGNORE INTO worker_usage VALUES (?,?,?,?,?,?,?)',
+      ).run(identity.childId, details.seq, identity.ticketId, identity.attempt, identity.lease,
+        JSON.stringify(observation), Date.now()).changes === 1
+    })
+  }
+
+  usageLedger({ ticketId, offset = 0, limit = 50 } = {}) {
+    const select = 'SELECT ticketId,attempt,childId,seq,observation,createdAt FROM worker_usage'
+    const ordered = ' ORDER BY rowid DESC LIMIT ? OFFSET ?'
+    const rows = ticketId
+      ? this.#db.prepare(select + ' WHERE ticketId=?' + ordered).all(ticketId, limit, offset)
+      : this.#db.prepare(select + ordered).all(limit, offset)
+    return rows.map(({ observation, ...row }) => ({ ...row, ...JSON.parse(observation) }))
+  }
+
+  usageSummary() {
+    return usageSummary(this.#db.prepare('SELECT observation FROM worker_usage').all()
+      .map(row => JSON.parse(row.observation)))
   }
 
   recordModelRoute(id, identity, details) {
