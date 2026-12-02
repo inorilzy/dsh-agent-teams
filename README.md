@@ -346,3 +346,7 @@ DSH_TEST_ROLLING=1 node --test test/dsh-e2e.mjs
 ## 第三方素材
 
 看板头像中的模型厂商图标（OpenAI/GPT、Claude、DeepSeek、Grok、Gemini、Qwen、Kimi、智谱 GLM）的路径数据内联在 `src/client.js` 中，来自 [lobehub/lobe-icons](https://github.com/lobehub/lobe-icons)（npm 包 `@lobehub/icons-static-svg@1.102.0`），按 MIT 许可使用。各厂商图标是其商标，归各自所有者所有。
+
+## 跨平台回归
+
+GitHub Actions 在 Windows 和 macOS 上使用真实 DSH `0.2.2-rc.5` SDK 和本地模拟模型，对当前提交打出的同一份插件包执行冒烟与失败路径检查。不调用外部模型。16 worker 负载仍需 `DSH_TEST_ROLLING=1`，原生桌面和 Web 浏览器 E2E 单独跑。
