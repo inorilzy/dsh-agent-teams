@@ -18,19 +18,34 @@ import { dirname, join, resolve } from 'node:path'
 import { createRequire } from 'node:module'
 import { setTimeout as delay } from 'node:timers/promises'
 import { once } from 'node:events'
+import { DatabaseSync } from 'node:sqlite'
 
 const binPath = process.env.DSH_TEST_BIN
 const project = resolve(import.meta.dirname, '..')
-const supportedHosts = JSON.parse(readFileSync(join(project, 'package.json'))).engines.dsh.split(/\s*\|\|\s*/)
-// One process checks one host. The supported-version matrix is the set of runs,
-// one per DSH_TEST_BIN; the preflight below records which version this process covers.
+const supportedHostRange = JSON.parse(readFileSync(join(project, 'package.json'))).engines.dsh
+// engines.dsh is a SemVer range, not a list of tested exact versions. Each run
+// validates compatibility and records only the installed host actually exercised.
 let hostVersion = '',
   preflightError = ''
 if (binPath) {
   try {
-    hostVersion = JSON.parse(readFileSync(join(dirname(realpathSync(binPath)), '..', 'package.json'))).version
+    const bin = realpathSync(binPath)
+    const packageDir = join(dirname(bin), '..')
+    const host = JSON.parse(readFileSync(join(packageDir, 'package.json')))
+    assert.equal(host.name, '@deepseek-ai/dsh', 'DSH_TEST_BIN must belong to the installed @deepseek-ai/dsh package')
+    assert.equal(bin, realpathSync(resolve(packageDir, host.bin.dsh)), 'DSH_TEST_BIN must be the package CLI entry')
+    const semver = createRequire(bin)('semver')
+    assert.ok(semver.valid(host.version), 'Installed DSH declares an invalid version')
+    assert.ok(typeof supportedHostRange === 'string' && supportedHostRange.trim() && semver.validRange(supportedHostRange),
+      'package.engines.dsh must declare a valid SemVer range')
+    hostVersion = host.version
+    // Match the host's dsh-app-boot plugin compatibility check, including RCs.
+    assert.ok(semver.satisfies(hostVersion, supportedHostRange, { includePrerelease: true }),
+      'DSH ' + hostVersion + ' does not satisfy package.engines.dsh ' + supportedHostRange)
+    assert.equal(execFileSync(process.execPath, [bin, '--version'], { encoding: 'utf8', timeout: 10000 }).trim(), hostVersion,
+      'DSH CLI version must agree with the installed package')
   } catch (error) {
-    preflightError = 'DSH_TEST_BIN does not point at an installed @deepseek-ai/dsh/lib/bin.js: ' + error.message
+    preflightError = 'DSH_TEST_BIN preflight failed: ' + error.message
   }
 }
 const notRun = preflightError
@@ -39,20 +54,11 @@ const notRun = preflightError
 const smokeId = 'dsh-fixture'
 const rollingTest = process.env.DSH_TEST_ROLLING === '1'
 
-test('SDK smoke preflight records DSH_TEST_BIN for each supported host version', (t) => {
-  for (const version of supportedHosts)
-    t.diagnostic(
-      'DSH ' +
-        version +
-        ': ' +
-        (preflightError
-          ? 'NOT RUN: ' + preflightError
-          : version === hostVersion
-            ? 'RUN with DSH_TEST_BIN=' + realpathSync(binPath)
-            : 'NOT RUN in this process; rerun with DSH_TEST_BIN of DSH ' + version),
-    )
+test('SDK smoke preflight validates installed DSH against package.engines.dsh', (t) => {
+  t.diagnostic('Declared DSH compatibility range: ' + supportedHostRange)
+  t.diagnostic(!binPath || preflightError ? notRun
+    : 'RUN with DSH ' + hostVersion + ' at ' + realpathSync(binPath) + '; other host versions are not tested by this process.')
   assert.equal(preflightError, '')
-  if (binPath) assert.ok(supportedHosts.includes(hostVersion), 'DSH ' + hostVersion + ' is not a supported host')
 })
 
 // The shipped headless profile, read when a real host is present (js-yaml comes with DSH).
@@ -80,13 +86,60 @@ function runManifest(workers) {
   return { specId: smokeId, baseRef: 'main', maxWorkers: workers, tickets }
 }
 
+function readFixtureLedger(repo, runId, read) {
+  const file = join(repo, '.git', 'dsh-agent-teams', 'runs', runId, 'state.sqlite')
+  assert.ok(existsSync(file), 'Expected the real host to persist its run ledger: ' + file)
+  const db = new DatabaseSync(file, { readOnly: true })
+  try { return read(db) } finally { db.close() }
+}
+
+// These facts must come from the real adapter and exact accepted attempt, not
+// from parsing a status string or trusting the worker's own completion report.
+function assertAttemptEvidence(repo, runId, ids) {
+  readFixtureLedger(repo, runId, (db) => {
+    for (const id of ids) {
+      const row = db.prepare('SELECT * FROM tickets WHERE id=?').get(id)
+      assert.equal(row.status, 'INTEGRATED', id)
+      assert.equal(row.attempt, 1, id)
+      const events = db.prepare('SELECT * FROM events WHERE ticketId=? ORDER BY rowid').all(id)
+        .map((event) => ({ ...event, details: JSON.parse(event.details) }))
+      const dispatch = events.filter((event) => event.type === 'dispatch_phase')
+      assert.deepEqual(dispatch.map((event) => event.details.phase), ['workspace_ready', 'launch_requested', 'acknowledged'], id)
+      const routes = events.filter((event) => event.type === 'model_route_selected')
+      assert.equal(routes.length, 1, id)
+      assert.equal(routes[0].details.phase, 'initial', id)
+      assert.equal(routes[0].details.route.provider, 'deepseek-official', id)
+      assert.equal(routes[0].details.route.model, 'deepseek-v4-pro', id)
+      const reports = events.filter((event) => event.type === 'worker_report')
+      assert.equal(reports.length, 1, id)
+      assert.equal(reports[0].details.runId, runId, id)
+      assert.equal(reports[0].details.ticketId, id, id)
+      assert.equal(reports[0].details.sourceSha, row.sourceSha, id)
+      assert.equal(reports[0].details.text, 'Fixture turn complete.', id)
+      for (const event of [...dispatch, ...routes, ...reports]) {
+        assert.equal(event.attempt, row.attempt, event.type + ' ' + id)
+        assert.equal(event.details.childId, row.childId, event.type + ' ' + id)
+        assert.equal(event.details.lease, row.lease, event.type + ' ' + id)
+      }
+      const life = db.prepare('SELECT * FROM worker_lifecycle WHERE ticketId=? AND attempt=?').get(id, row.attempt)
+      assert.equal(life.childId, row.childId, id)
+      assert.equal(life.lease, row.lease, id)
+      assert.ok(life.lastActivityAt >= life.startedAt, id)
+      assert.ok(['model-step', 'tool'].includes(life.lastActivityKind), id)
+    }
+  })
+}
+
+for (const action of ['cancel', 'stop'])
 test(
-  'real DSH ' + hostVersion + ' SDK: dag_cancel stops an in-flight worker',
-  { skip: binPath ? false : 'Set DSH_TEST_BIN to the locally installed @deepseek-ai/dsh/lib/bin.js', timeout: 180000 },
+  'real DSH ' + hostVersion + ' SDK: dag_' + action + ' stops an in-flight worker' +
+    (action === 'stop' ? ' while another ticket continues' : ''),
+  { skip: !binPath || preflightError ? notRun : false, timeout: 180000 },
   async (t) => {
     const bin = realpathSync(binPath)
-    const runId = 'dsh-cancel-fixture'
-    const root = mkdtempSync(join(tmpdir(), 'dsh-agent-teams-cancel-'))
+    const singleTicket = action === 'stop'
+    const runId = 'dsh-' + action + '-fixture'
+    const root = mkdtempSync(join(tmpdir(), 'dsh-agent-teams-' + action + '-'))
     t.after(() => rmSync(root, { recursive: true, force: true }))
     const repo = join(root, 'repo'),
       home = join(root, 'dsh')
@@ -100,13 +153,24 @@ test(
     git('commit', '-q', '--allow-empty', '-m', 'base')
     const main = git('rev-parse', 'main')
     let captainRequests = 0,
+      otherWorkerRequests = 0,
       childHeld = false,
+      heldIdentity,
       fixtureError
     const server = createServer(async (req, res) => {
       try {
         let raw = ''
         for await (const chunk of req) raw += chunk
-        if (!JSON.stringify(JSON.parse(raw).messages).includes('ROOT-DAG-CANCEL')) {
+        const messages = JSON.stringify(JSON.parse(raw).messages)
+        if (!messages.includes('ROOT-DAG-CONTROL')) {
+          if (singleTicket && messages.includes('CHILD-FIXTURE-B')) {
+            if (++otherWorkerRequests > 1) return reply(res)
+            return reply(res, 'bash', {
+              description: 'Commit the other ticket after A stopped',
+              command: 'printf fixture > B.txt && git add -- B.txt && git commit -m fixture -m ' +
+                "'DAG-Run: " + runId + "\nDAG-Ticket: B\nDAG-Attempt: 1\nDAG-Complete: yes'",
+            })
+          }
           // The worker's model turn stays open: only the host's abort can end it.
           childHeld = true
           return
@@ -118,12 +182,33 @@ test(
             manifest: {
               specId: runId,
               baseRef: 'main',
-              tickets: [{ id: 'A', title: 'Held worker', prompt: 'CHILD-FIXTURE-A' }],
+              maxWorkers: 1,
+              tickets: [{ id: 'A', title: 'Held worker', prompt: 'CHILD-FIXTURE-A' },
+                ...(singleTicket ? [{ id: 'B', title: 'Other worker', prompt: 'CHILD-FIXTURE-B' }] : [])],
             },
           })
         if (captainRequests === 2) {
           for (let i = 0; i < 600 && !childHeld; i++) await delay(50)
-          return reply(res, 'dag_cancel', { runId })
+          assert.ok(childHeld, 'The controlled worker must reach the real model endpoint')
+          heldIdentity = readFixtureLedger(repo, runId, (db) =>
+            db.prepare("SELECT attempt,childId,lease,status FROM tickets WHERE id='A'").get())
+          assert.equal(heldIdentity.status, 'RUNNING')
+          assert.ok(heldIdentity.childId && heldIdentity.lease, 'The held worker owns an exact attempt')
+          if (singleTicket) {
+            // The diagnostic cannot stop A or release its slot by itself.
+            let warned = false
+            for (let i = 0; i < 200 && !warned; i++) {
+              warned = readFixtureLedger(repo, runId, (db) =>
+                db.prepare("SELECT 1 FROM events WHERE type='worker_soft_timeout' AND ticketId='A'").get())
+              if (!warned) await delay(50)
+            }
+            assert.ok(warned, 'The real scheduler must durably record its configured diagnostic')
+            readFixtureLedger(repo, runId, (db) => {
+              assert.equal(db.prepare("SELECT status FROM tickets WHERE id='A'").get().status, 'RUNNING')
+              assert.equal(db.prepare("SELECT status FROM tickets WHERE id='B'").get().status, 'PENDING')
+            })
+          }
+          return reply(res, 'dag_' + action, { runId, ...(singleTicket && { id: 'A' }) })
         }
         reply(res)
       } catch (err) {
@@ -167,7 +252,7 @@ test(
     writeFileSync(
       join(home, 'profiles', 'sdk', 'cordis.patch.yml'),
       JSON.stringify([
-        { id: 'dsh-agent-teams', config: { requireApproval: false } },
+        { id: 'dsh-agent-teams', config: { requireApproval: false, ...(singleTicket && { workerIdleTimeoutMs: 100 }) } },
         { id: 'session-telemetry-otel', disabled: true },
       ]),
     )
@@ -206,6 +291,9 @@ test(
         pending.set(id, { resolve, reject })
         cp.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n')
       })
+    cp.once('exit', () => {
+      for (const slot of pending.values()) slot.reject(Error('DSH exited: ' + stderr))
+    })
     await ask('initialize', {
       cwd: repo,
       provider: 'deepseek-official',
@@ -215,19 +303,48 @@ test(
     })
     await ask('session/prompt', {
       sessionId: 'captain',
-      contentBlocks: [{ type: 'text', text: 'ROOT-DAG-CANCEL approved. Run and cancel the fixture.' }],
+      contentBlocks: [{ type: 'text', text: 'ROOT-DAG-CONTROL approved. Run and ' + action + ' the fixture.' }],
     })
-    for (let i = 0; i < 1200 && !(finished.length && captainRequests >= 3); i++) {
+    const settled = () => finished.length >= (singleTicket ? 2 : 1) && captainRequests >= 3 &&
+      (!singleTicket || readFixtureLedger(repo, runId, (db) =>
+        db.prepare("SELECT status FROM tickets WHERE id='B'").get()?.status === 'INTEGRATED'))
+    for (let i = 0; i < 1200 && !settled(); i++) {
       if (fixtureError) throw fixtureError
       if (cp.exitCode !== null) throw Error('DSH exited: ' + stderr)
       await delay(75)
     }
     const diagnostics = JSON.stringify({ captainRequests, childHeld, finished, results: results.slice(-4), stderr })
     assert.ok(childHeld, diagnostics)
-    assert.ok(results.some((r) => r.includes('cancelled')), diagnostics)
-    assert.equal(finished.length, 1, diagnostics)
-    assert.notEqual(finished[0].stopReason, 'completed', diagnostics)
-    assert.equal(git('rev-parse', 'integration/' + runId), main)
+    assert.ok(results.some((r) => r.includes(singleTicket ? 'NEEDS_ATTENTION' : 'cancelled')), diagnostics)
+    assert.equal(finished.length, singleTicket ? 2 : 1, diagnostics)
+    const stoppedChild = finished.find((event) => event.childSessionId === heldIdentity.childId)
+    assert.ok(stoppedChild, diagnostics)
+    assert.notEqual(stoppedChild.stopReason, 'completed', diagnostics)
+    if (singleTicket) {
+      assert.equal(git('show', 'integration/' + runId + ':B.txt'), 'fixture')
+      assert.equal(git('rev-parse', 'main'), main)
+      readFixtureLedger(repo, runId, (db) => {
+        assert.equal(db.prepare('SELECT mode FROM run').get().mode, 'active')
+        const row = db.prepare("SELECT * FROM tickets WHERE id='A'").get()
+        assert.equal(row.status, 'NEEDS_ATTENTION')
+        assert.equal(row.lease, null, 'stop revoked the attempt')
+        const life = db.prepare("SELECT * FROM worker_lifecycle WHERE ticketId='A'").get()
+        assert.equal(row.childId, heldIdentity.childId)
+        assert.equal(row.attempt, heldIdentity.attempt)
+        assert.equal(life.childId, row.childId)
+        assert.equal(life.attempt, row.attempt)
+        assert.equal(life.lease, heldIdentity.lease)
+        assert.ok(Number.isSafeInteger(life.stopRequestedAt) && life.stopRequestedAt > 0)
+        assert.ok(Number.isSafeInteger(life.stoppedAt) && life.stoppedAt >= life.stopRequestedAt,
+          'real disposal confirmed the exact activation stopped')
+        assert.equal(life.stopError, null)
+        assert.equal(db.prepare("SELECT COUNT(*) AS n FROM events WHERE type='worker_soft_timeout' AND ticketId='A'").get().n, 1)
+        assert.equal(db.prepare("SELECT COUNT(*) AS n FROM events WHERE type='submitted' AND ticketId='A'").get().n, 0)
+        const other = db.prepare("SELECT childId FROM tickets WHERE id='B'").get()
+        assert.equal(finished.find((event) => event.childSessionId === other.childId)?.stopReason, 'completed')
+      })
+      assertAttemptEvidence(repo, runId, ['B'])
+    } else assert.equal(git('rev-parse', 'integration/' + runId), main)
     await ask('shutdown', {})
   },
 )
@@ -258,10 +375,6 @@ for (const { workers, title, custom } of cases)
         active = 0,
         peak = 0
       const bin = realpathSync(binPath)
-      assert.ok(
-        supportedHosts.includes(hostVersion),
-        'Host version must be one of the package’s tested exact versions',
-      )
       const root = mkdtempSync(join(tmpdir(), 'dsh-agent-teams-smoke-'))
       t.after(() => rmSync(root, { recursive: true, force: true }))
       const repo = join(root, 'repo'),
@@ -311,8 +424,11 @@ for (const { workers, title, custom } of cases)
               !sentRevival
             ) {
               sentRevival = true
+              const properties = data.tools.find((tool) => tool.name === 'send_message')?.input_schema?.properties
+              const targetKey = properties?.agent ? 'agent' : properties?.agent_id ? 'agent_id' : null
+              assert.ok(targetKey, 'The host must advertise a supported send_message target parameter')
               return reply(res, 'send_message', {
-                agent_id: childSessionId,
+                [targetKey]: childSessionId,
                 message: 'Try to continue the old task.',
               })
             }
@@ -549,6 +665,7 @@ for (const { workers, title, custom } of cases)
         assert.equal(existsSync(join(repo, id + '.txt')), false)
       }
       assert.equal(git('rev-parse', 'main'), main)
+      assertAttemptEvidence(repo, smokeId, ids)
       if (workers === 1) {
         const before = childRequests
         await ask('session/prompt', {

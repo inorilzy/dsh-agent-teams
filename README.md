@@ -286,7 +286,7 @@ DSH_TEST_BIN=/absolute/path/to/node_modules/@deepseek-ai/dsh/lib/bin.js \
 DSH_TEST_ROLLING=1 node --test test/dsh-e2e.mjs
 ```
 
-该测试在临时 `DSH_HOME` 中安装打包产物，使用隔离的 sdk profile 和本机回环 SSE 模型夹具，不读取生产凭据，实际运行 DSH SDK、子会话、Bash、Git、SQLite 和队长通知。未设置 `DSH_TEST_BIN`，或它不是本机已安装的 `@deepseek-ai/dsh/lib/bin.js` 时，预检把每个 `engines.dsh` 版本记为 NOT RUN，smoke 跳过；这不算通过。一次进程只覆盖该二进制对应的一个宿主版本，其余版本换 `DSH_TEST_BIN` 再跑。支持的版本矩阵由发布验收执行。可信 profile 命令的用例沿用 `examples/profile.patch.yml` 的 `requireApproval: false`，并检查派工、集成和队长通知；另有一个用例在同一设置下提交清单自带命令，确认运行停在待确认且命令没有执行。大用例是 18 张票、16 并发、慢任务未结束先补位，最后的依赖票会检查上游文件。测试用的无交互授权仅用于可销毁的本地 fixture。本版尚未验证 Windows 上的端到端流程、桌面安装或真实的商业模型供应商。
+该测试在临时 `DSH_HOME` 中安装打包产物，使用隔离的 sdk profile 和本机回环 SSE 模型夹具，不读取生产凭据，实际运行 DSH SDK、子会话、Bash、Git、SQLite 和队长通知。预检核对安装包身份、CLI 版本及 `engines.dsh` 的 SemVer 范围，沿用宿主对预发布版本的兼容性语义。未设置 `DSH_TEST_BIN` 时 smoke 标为 NOT RUN；指定入口无效或版本不兼容时预检失败，smoke 不执行，均不算宿主验证通过。一次进程只覆盖该二进制对应的一个宿主版本，其余版本换 `DSH_TEST_BIN` 再跑；声明兼容范围不代表已测试整个范围。支持的版本矩阵由发布验收执行。可信 profile 命令的用例沿用 `examples/profile.patch.yml` 的 `requireApproval: false`，并检查派工、集成和队长通知；另有一个用例在同一设置下提交清单自带命令，确认运行停在待确认且命令没有执行。大用例是 18 张票、16 并发、慢任务未结束先补位，最后的依赖票会检查上游文件。测试用的无交互授权仅用于可销毁的本地 fixture。本版尚未验证 Windows 上的端到端流程、桌面安装或真实的商业模型供应商。
 
 真实 Web 面板验收使用 Chromium 和 Puppeteer Core。在上面的 `DSH_TEST_BIN` 之外，设置 `DSH_TEST_CHROME` 为 Chromium 的可执行文件路径，`DSH_TEST_PUPPETEER` 为本机已安装的 puppeteer-core 的 JS 入口，然后运行 `node --test test/web-panel.mjs`。可选 `DSH_TEST_TARBALL` 用于指定实际安装的归档。该测试启动临时 DSH Web，经过真实浏览器验收配置保存、重新打开、启动两张有依赖的工单及看板自动刷新。
 
