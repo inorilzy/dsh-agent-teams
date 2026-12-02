@@ -168,7 +168,13 @@ worker 的完成回复会在 Git 完成提交通过核对后，与 `SUBMITTED` �
 
 | 来源 | spec | 工单 | 依赖 |
 | --- | --- | --- | --- |
-| GitHub | 父 issue（`#1`、`1` 或 issue URL，可用 `repo` 指定 `owner/name`） | 父 issue 的 sub-issues；仓库不支持 sub-issues 时，取正文以 `Part of #1` 开头的 issue | GitHub 原生依赖（blocked-by），以及正文中的 `Blocked by: #n` 行或 `## Blocked by` 段落 |
+| GitHub | 父 issue（`#1`、`1` 或 issue URL，可用 `repo` 指定 `owner/name`） | 父 issue 的 sub-issues；仓库不支持 sub-issues 时，取正文以 `Part of #1` 开头的 issue | GitHub 原生依赖（blocked-by），以及正文中的 `Blocked by: #n` 行或 `### 已验证的工单产物
+
+工单如果声明了 `produces`，可以把证据文件写入 worker 提示提供的当前 attempt 收件目录，并在结构化完成报告中加上 `artifacts: [{name, file}]`。名称必须在 `produces` 中；文件名必须是单层文件名，每次最多 4 个文件，每个不超过 1 MiB，支持 Markdown、纯文本、JSON、PNG 和 JPEG。不要登记秘密或凭据。
+
+协调器核对 Git 完成提交后才读取文件，将内容和 SHA-256 随同该次提交记录持久化。只有当前已经集成的尝试可供读取。队长可用 `dag_artifact` 取得校验后的本地文件路径；worker 只能取得直接依赖中由自身 `consumes` 声明的产物。审核证据不代替验收命令，且不随 worktree 清理丢失。
+
+## Blocked by` 段落 |
 | 本地 | `.scratch/<slug>/spec.md` | `.scratch/<slug>/issues/NN-*.md` | 文件中的 `Blocked by: 01, 02` 行 |
 
 本地来源可以传 `.scratch/<slug>` 目录、其中的 `spec.md`，或 `issues` 目录。读取 GitHub 需要本机已安装并登录 `gh`。
