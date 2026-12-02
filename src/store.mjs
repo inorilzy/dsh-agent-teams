@@ -9,6 +9,7 @@ import { dispatchForTicket, dispatchPhases, latestDispatches } from './dispatch.
 import { TicketMailbox } from './mailbox.mjs'
 import { normalizeSpecSnapshot } from './spec-snapshot.mjs'
 import { artifactId, artifactRunLimit } from './artifacts.mjs'
+import { normalizeContextInputs } from './context-inputs.mjs'
 
 function sameDispatch(run, ticket, identity) {
   return identity && identity.runId === run?.runId && identity.ticketId === ticket.id &&
@@ -274,6 +275,8 @@ function normalizeTickets(list, checkRegistry, agentRegistry) {
     if (files.length) ticket.files = files
     if (raw.produces !== undefined) ticket.produces = strings(raw.produces, id + '.produces')
     if (raw.consumes !== undefined) ticket.consumes = strings(raw.consumes, id + '.consumes')
+    const contextInputs = normalizeContextInputs(raw.contextInputs ?? raw.context_inputs, ticket)
+    if (contextInputs) ticket.contextInputs = contextInputs
     if (raw.agent !== undefined) {
       ticket.agent = safeId(raw.agent, id + '.agent')
       ticket.agentSpec = agentSpec(agentRegistry, ticket.agent)
@@ -293,6 +296,10 @@ function checkGraph(tickets, externalInputs) {
     for (const dep of ticket.dependsOn) {
       if (!byId.has(dep)) throw new TypeError(ticket.id + ': unknown dependency ' + dep)
       downstream.get(dep).push(ticket.id)
+    }
+    for (const input of ticket.contextInputs?.inputs ?? []) {
+      if (input.kind === 'artifact' && !byId.get(input.ticketId)?.produces?.includes(input.name))
+        throw new TypeError(ticket.id + ': artifact is not declared by the selected dependency: ' + input.name)
     }
   }
   // A topological walk also carries the transitive set of declared artifacts.
@@ -1097,6 +1104,16 @@ export class RunStore {
   }
 
   /** Record a host-observed selection only while this exact worker owns the attempt. */
+  recordContextInputs(id, identity, audit) {
+    return this.#transaction(() => {
+      const row = this.get(id), run = this.meta()
+      if (!row || run?.mode === 'cancelled' || row.status !== 'RUNNING' || !sameDispatch(run, row, identity))
+        return false
+      this.#event('worker_context', row, 'Prepared explicit worker context', { ...audit, ...identity })
+      return true
+    })
+  }
+
   recordModelRoute(id, identity, details) {
     return this.#transaction(() => {
       const run = this.meta(), ticket = this.get(id)

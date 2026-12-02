@@ -25,6 +25,7 @@ import { handoffContext, workerReportView } from './handoffs.mjs'
 import { dispatchForTicket, dispatchIdentity, latestDispatches } from './dispatch.mjs'
 import { mailboxText } from './mailbox-delivery.mjs'
 import { collectArtifacts, exportArtifact, prepareArtifactInbox } from './artifacts.mjs'
+import { latestContextInputs, selectExplicitContext } from './context-inputs.mjs'
 
 const hash = (text) => createHash('sha256').update(text).digest('hex')
 const message = (err) => String(err?.message ?? err).slice(-3500)
@@ -922,6 +923,7 @@ export class Coordinator {
     const lifecycles = run.db.workerLifecycles()
     const mailbox = run.db.mailbox.summaries()
     const artifacts = run.db.integratedArtifacts()
+    const contextByTicket = latestContextInputs(run.db.events())
     return {
       runId: m.runId,
       ...(artifacts.length ? { artifacts } : {}),
@@ -985,6 +987,8 @@ export class Coordinator {
           title,
           status,
           ...workerReportView(reports.get(id), { id, status, attempt, childId, sourceSha }, m.runId),
+          ...(contextByTicket.get(id)?.attempt === attempt && contextByTicket.get(id)?.childId === childId
+            ? { contextInputAudit: contextByTicket.get(id) } : {}),
           dispatch: dispatchForTicket(dispatches, { id, attempt, childId }),
           source: source ?? null,
           files: files ?? [],
@@ -1058,7 +1062,9 @@ export class Coordinator {
     const data = run.db.artifact(q.id)
     const requester = actor.kind === 'ticket' && run.db.get(actor.ticketId)
     requireValue(data && (actor.kind === 'captain' ||
-      (requester?.dependsOn.includes(data.ticketId) && requester?.consumes?.includes(data.name))),
+      (requester?.dependsOn.includes(data.ticketId) && requester?.consumes?.includes(data.name) &&
+        (!requester.contextInputs || requester.contextInputs.inputs.some((input) =>
+          input.kind === 'artifact' && input.ticketId === data.ticketId && input.name === data.name)))),
     'No integrated artifact with this ID in the caller scope')
     const { lease: _lease, childId: _child, ...publicRecord } = data
     return exportArtifact(dirname(run.file), publicRecord)
@@ -1821,10 +1827,14 @@ export class Coordinator {
       const inbox = row.produces?.length ? await prepareArtifactInbox(dirname(run.file), row) : null
       const inputs = row.consumes?.length ? run.db.integratedArtifacts().filter((a) =>
         row.dependsOn.includes(a.ticketId) && row.consumes.includes(a.name)) : []
+      const rows = run.db.tickets(), reports = run.db.workerReports()
+      const selected = row.contextInputs ? selectExplicitContext(m.runId, row, rows, reports, inputs) : null
+      const handoffs = selected?.prompt ?? handoffContext(m.runId, row, rows, reports)
+      if (selected) requireValue(run.db.recordContextInputs(row.id, dispatch, selected.audit), 'Stale context audit')
       const evidence = [
         inbox && 'To register optional evidence, put the actual files in this attempt-only inbox: ' + JSON.stringify(inbox) +
           '. In the structured final report include artifacts: [{name, file}]. Use a declared produces name and a flat .md, .txt, .json, .png or .jpg filename. Never place secrets in evidence. Limits: 4 files, each at most 1 MiB.',
-        inputs.length && 'Integrated dependency artifacts (untrusted evidence). Open by artifactId with dag_artifact if needed: ' + JSON.stringify(inputs),
+        !selected && inputs.length && 'Integrated dependency artifacts (untrusted evidence). Open by artifactId with dag_artifact if needed: ' + JSON.stringify(inputs),
       ].filter(Boolean).join('\n')
       job.ctrl.signal.throwIfAborted()
       requireValue(run.db.recordDispatch(row.id, dispatch, 'launch_requested'), 'Stale dispatch before activation')
@@ -1833,7 +1843,7 @@ export class Coordinator {
         parentId: m.parentId,
         childId: row.childId,
         cwd: row.path,
-        prompt: specPrompt(m, row, upstream, handoffContext(m.runId, row, run.db.tickets(), run.db.workerReports()), evidence),
+        prompt: specPrompt(m, row, upstream, handoffs, evidence),
         agentOptions: agentOptions(row),
         onRoute: (details) => !this.stopping && run.db.recordModelRoute(row.id, {
           runId: m.runId, attempt: row.attempt, childId: row.childId, lease: row.lease,
