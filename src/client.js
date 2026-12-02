@@ -306,6 +306,7 @@ window.__ModuleLoader__.load({
     function draftFor(value) {
       return {
         maxWorkers: String(value.maxWorkers ?? 16),
+        maxConcurrentChecks: String(value.maxConcurrentChecks ?? 4),
         requireApproval: value.requireApproval ?? true,
         trackerWriteback: ['comment', 'close'].includes(value.trackerWriteback) ? value.trackerWriteback : 'off',
         reviewOnComplete: value.reviewOnComplete === true,
@@ -391,6 +392,9 @@ window.__ModuleLoader__.load({
         const value = numberField(draft[field], max, label)
         if (value !== Number(base[field])) changed.push({ op: 'set', path: [field], value })
       }
+      const checkLimit = numberField(draft.maxConcurrentChecks ?? '4', 32, 'Concurrent check limit')
+      if (checkLimit !== Number(base.maxConcurrentChecks ?? 4))
+        changed.push({ op: 'set', path: ['maxConcurrentChecks'], value: checkLimit })
       for (const [field, label] of [['workerTimeoutMs', '工单总时长提醒'], ['workerIdleTimeoutMs', '工单无活动提醒']]) {
         const value = numberField(draft[field] ?? '0', 2_147_483_647, label, 0)
         if (value !== Number(base[field] ?? 0)) changed.push({ op: 'set', path: [field], value })
@@ -866,6 +870,9 @@ window.__ModuleLoader__.load({
                 : '可设 1–32。实际并发还受 DSH 子智能体上限限制。',
               32,
             ),
+            !agentsOnly && numeric('Global concurrent checks', draft.maxConcurrentChecks,
+              (v) => change((d) => { d.maxConcurrentChecks = v }),
+              'Independent of the worker limit. Applies to automated checks in every run.', 32),
             !agentsOnly &&
             numeric(
               '验收超时（毫秒）',

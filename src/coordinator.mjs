@@ -26,6 +26,7 @@ import { dispatchForTicket, dispatchIdentity, latestDispatches } from './dispatc
 import { mailboxText } from './mailbox-delivery.mjs'
 import { collectArtifacts, exportArtifact, prepareArtifactInbox } from './artifacts.mjs'
 import { latestContextInputs, selectExplicitContext } from './context-inputs.mjs'
+import { CheckPool } from './check-pool.mjs'
 
 const hash = (text) => createHash('sha256').update(text).digest('hex')
 const message = (err) => String(err?.message ?? err).slice(-3500)
@@ -329,6 +330,7 @@ export class Coordinator {
     maxAppendedTickets = 20,
     maxWorkers = 16,
     checkTimeoutMs = 120000,
+    maxConcurrentChecks = 4,
     workerTimeoutMs = 0,
     workerIdleTimeoutMs = 0,
     workerStopTimeoutMs = 5000,
@@ -388,6 +390,7 @@ export class Coordinator {
     this.runs = new Map()
     this.opening = new Map()
     this.activeCount = 0
+    this.checkPool = new CheckPool(maxConcurrentChecks)
     // Running workers per agent preset ID, across every run this coordinator owns.
     this.activeByAgent = new Map()
     this.stopping = false
@@ -408,6 +411,7 @@ export class Coordinator {
     maxAppendedTickets = this.maxAppendedTickets,
     maxWorkers,
     checkTimeoutMs,
+    maxConcurrentChecks = this.checkPool.snapshot().limit,
     workerTimeoutMs = this.workerTimeoutMs,
     workerIdleTimeoutMs = this.workerIdleTimeoutMs,
     finalVerifyNoticeDelayMs = this.finalVerifyNoticeDelayMs,
@@ -453,6 +457,7 @@ export class Coordinator {
       maxFinalRepairs,
       trainSize,
     })
+    this.checkPool.setLimit(maxConcurrentChecks)
     for (const run of this.runs.values()) this._wake(run)
   }
 
@@ -931,6 +936,7 @@ export class Coordinator {
       ...(runReview ? { runReview } : {}),
       specId: m.manifest.specId,
       usage: run.db.usageSummary(),
+      checkPool: this.checkPool.snapshot(),
       ...(m.manifest.budget ? { budget: run.db.budgetStatus(m.manifest.budget) } : {}),
       ...(m.manifest.specSnapshot ? { specSnapshot: specSnapshotSummary(m.manifest.specSnapshot) } : {}),
       mode: m.mode,
@@ -2132,13 +2138,13 @@ export class Coordinator {
     run.db.recordVerifyStart(row.id, runIds)
     for (const [index, { id, argv }] of commands.entries()) {
       job.phase = { stage: 'verify', checkId: id, index: index + 1, total: commands.length }
-      const began = Date.now()
+      let began
       let ok = false
       try {
-        await git.runChecks(candidatePath, [argv], options)
+        await this._runChecks(job, candidatePath, [argv], options, () => { began = Date.now() })
         ok = true
       } finally {
-        run.db.recordCheck(row.id, { checkId: id, ms: Date.now() - began, ok, aborted: !ok && job.ctrl.signal.aborted })
+        run.db.recordCheck(row.id, { checkId: id, ms: began === undefined ? 0 : Date.now() - began, ok, aborted: !ok && job.ctrl.signal.aborted })
       }
     }
     job.phase = { stage: 'publish' }
@@ -2208,21 +2214,35 @@ export class Coordinator {
     }
   }
 
+  _runChecks(job, path, commands, options, onStart) {
+    return this.checkPool.run(() => git.runChecks(path, commands, options), {
+      signal: options.signal,
+      onQueue: () => { job.phase.queuedForCheck = true },
+      onStart: () => {
+        delete job.phase.queuedForCheck
+        onStart()
+      },
+    })
+  }
+
   // Run checkIds in an existing checkout, one check_finished per ID; a failure is collected, an abort thrown.
   async _checksIn(run, job, path, checkIds, stage, phase = {}, ticketId = null) {
     const failed = [],
       output = {}
     for (const [index, id] of checkIds.entries()) {
-      const began = Date.now()
+      let began
       job.phase = { stage, checkId: id, index: index + 1, total: checkIds.length, ...phase }
       if (stage === 'final' || stage === 'bisect') {
-        job.phase.startedAt = began
+        delete job.phase.startedAt
         job.phase.checkTimeoutMs = this.checkTimeoutMs
         if (stage === 'final') job.phase.failed = [...failed]
       }
       let ok = false
       try {
-        await git.runChecks(path, run.checks[id], { signal: job.ctrl.signal, timeoutMs: this.checkTimeoutMs })
+        await this._runChecks(job, path, run.checks[id], { signal: job.ctrl.signal, timeoutMs: this.checkTimeoutMs }, () => {
+          began = Date.now()
+          if (stage === 'final' || stage === 'bisect') job.phase.startedAt = began
+        })
         ok = true
       } catch (err) {
         if (job.ctrl.signal.aborted) throw err
@@ -2230,7 +2250,7 @@ export class Coordinator {
         if (stage === 'final') job.phase = { ...job.phase, failed: [...failed] }
         output[id] = message(err).slice(-3000)
       } finally {
-        run.db.recordCheck(ticketId, { checkId: id, ms: Date.now() - began, ok, aborted: !ok && job.ctrl.signal.aborted, stage })
+        run.db.recordCheck(ticketId, { checkId: id, ms: began === undefined ? 0 : Date.now() - began, ok, aborted: !ok && job.ctrl.signal.aborted, stage })
       }
     }
     return { failed, output }
