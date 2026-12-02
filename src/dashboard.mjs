@@ -11,6 +11,8 @@ import { publicWorkerLifecycle, readWorkerLifecycles } from './lifecycle.mjs'
 import { dispatchForTicket, latestDispatches } from './dispatch.mjs'
 import { mailboxSummaries, readMailbox } from './mailbox.mjs'
 
+import { specSnapshotSummary } from './spec-snapshot.mjs'
+
 const route = '/api/agent-teams.dashboard'
 const noStore = { 'cache-control': 'no-store' }
 const unreadableDiagnostic = '无法读取这轮任务的 SQLite 记录。请确认原仓库及运行记录仍然可用。'
@@ -115,6 +117,7 @@ export class RunCatalog {
       parentId: meta.parentId,
       repoName: basename(meta.repo.root),
       specId: meta.manifest.specId,
+      ...(meta.manifest.specSnapshot ? { specSnapshot: specSnapshotSummary(meta.manifest.specSnapshot) } : {}),
       total: meta.manifest.tickets.length,
       createdAt,
     }

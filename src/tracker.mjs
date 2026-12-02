@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process'
 import { readdir, readFile, stat } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
+import { captureSpecSnapshot } from './spec-snapshot.mjs'
 
 // Reads the spec and tickets that /to-spec and /to-tickets publish, and turns
 // them into a dag_run manifest draft. GitHub: the spec is a parent issue, the
@@ -122,8 +123,8 @@ function promptFor(header, body) {
 
 function result({ source, spec, tickets, edges, skipped, warnings }) {
   const dependencyMode = !tickets.length ? 'no-tickets' : edges ? 'declared' : 'none'
-  // Omit the full spec body when tickets were already parsed: each ticket prompt
-  // points to spec.ref, and keeping the payload small avoids tool-output truncation.
+  const snapshot = spec.ref && spec.body !== undefined ? captureSpecSnapshot(spec.ref, spec.body) : undefined
+  // Keep the preview compact; the immutable run manifest receives the snapshot.
   const specOut =
     dependencyMode === 'no-tickets'
       ? spec
@@ -140,7 +141,7 @@ function result({ source, spec, tickets, edges, skipped, warnings }) {
           : 'No open tickets were found. Split the spec into tickets yourself, infer depends_on, and state the reason for each inferred edge in the dependent ticket prompt.',
     skipped,
     warnings,
-    manifest: { spec_id: spec.id, tickets },
+    manifest: { spec_id: spec.id, tickets, ...(snapshot ? { spec_snapshot: snapshot } : {}) },
   }
 }
 
@@ -216,6 +217,9 @@ export function mergeImportedManifest(imported, overrides = {}) {
     merged.spec_id = imported.manifest.spec_id
   }
   merged.tickets = tickets
+  delete merged.specSnapshot
+  delete merged.spec_snapshot
+  if (imported.manifest.spec_snapshot) merged.spec_snapshot = imported.manifest.spec_snapshot
   return merged
 }
 
@@ -224,6 +228,7 @@ async function githubImport(ref, { cwd, gh }) {
     ref.repo ?? (await gh(cwd, ['repo', 'view', '--json', 'nameWithOwner']))?.nameWithOwner
   if (typeof repo !== 'string' || !repoPattern.test(repo)) throw new Error('Cannot tell which GitHub repository to read; pass repo')
   const parent = await gh(cwd, ['api', 'repos/' + repo + '/issues/' + ref.number])
+  const parentRef = parent.html_url ?? 'https://github.com/' + repo + '/issues/' + ref.number
   const key = (repoUrl, number) => repoUrl.replace(/^https:\/\/api\.github\.com\/repos\//, '') + '#' + number
   const warnings = []
   let children = []
@@ -285,7 +290,7 @@ async function githubImport(ref, { cwd, gh }) {
       prompt: promptFor(
         [
           'Ticket: GitHub issue ' + url,
-          'Parent spec: ' + (parent.html_url ?? '#' + ref.number) + ' (read it with: gh issue view ' + ref.number + ' --repo ' + repo + ')',
+          'Parent spec: ' + parentRef,
         ],
         issue.body,
       ),
@@ -296,7 +301,7 @@ async function githubImport(ref, { cwd, gh }) {
   }
   return result({
     source: { kind: 'github', repo, number: ref.number, url: parent.html_url },
-    spec: { id: 'gh-' + ref.number, title: parent.title, ref: parent.html_url, body: parent.body ?? '' },
+    spec: { id: 'gh-' + ref.number, title: parent.title, ref: parentRef, body: parent.body ?? '' },
     tickets,
     edges,
     skipped,
@@ -325,7 +330,7 @@ async function localImport(ref, { cwd }) {
   if (info.isFile()) dir = dirname(dir)
   if (basename(dir) === 'issues' && !(await exists(join(dir, 'issues')))) dir = dirname(dir)
   const specFile = join(dir, 'spec.md')
-  const specBody = (await exists(specFile)) ? await readFile(specFile, 'utf8') : ''
+  const specBody = (await exists(specFile)) ? await readFile(specFile, 'utf8') : undefined
   const issuesDir = join(dir, 'issues')
   const files = (await exists(issuesDir))
     ? (await readdir(issuesDir)).filter((f) => /^\d+[-_].*\.md$|^\d+\.md$/i.test(f)).sort()
@@ -368,7 +373,7 @@ async function localImport(ref, { cwd }) {
       id: named[i].id,
       title: named[i].title,
       prompt: promptFor(
-        ['Ticket: ' + it.path, specBody ? 'Parent spec: ' + specFile : 'No spec.md next to the tickets.'],
+        ['Ticket: ' + it.path, specBody !== undefined ? 'Parent spec: ' + specFile : 'No spec.md next to the tickets.'],
         it.body,
       ),
       acceptance: acceptanceOf(it.body),
@@ -377,10 +382,10 @@ async function localImport(ref, { cwd }) {
     })
   }
   const slug = basename(dir).replace(/[^A-Za-z0-9_.-]+/g, '-').replace(/^[^A-Za-z0-9]+/, '').slice(0, 70) || 'spec'
-  const specTitle = /^#\s+(.+?)\s*$/m.exec(specBody)?.[1] ?? slug
+  const specTitle = /^#\s+(.+?)\s*$/m.exec(specBody ?? '')?.[1] ?? slug
   return result({
     source: { kind: 'local', path: dir },
-    spec: { id: slug, title: specTitle, ref: specBody ? specFile : dir, body: specBody },
+    spec: { id: slug, title: specTitle, ref: specBody !== undefined ? specFile : dir, body: specBody },
     tickets,
     edges,
     skipped,

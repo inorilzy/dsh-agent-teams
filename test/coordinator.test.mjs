@@ -8,6 +8,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { Coordinator } from '../src/coordinator.mjs'
+import { captureSpecSnapshot } from '../src/spec-snapshot.mjs'
 import { RunCatalog, mountApproval, mountDashboard } from '../src/dashboard.mjs'
 
 const exec = promisify(execFile)
@@ -215,11 +216,17 @@ test(
       ],
     }
     const launches = []
+    const specFile = join(cwd, 'spec.md')
+    const original = 'Original requirement from immutable spec'
+    await writeFile(specFile, original)
+    const snapshot = captureSpecSnapshot(specFile, original)
     const co = new Coordinator({
       checks,
       notify: async () => true,
       launch: async (job) => {
         launches.push(job.ticketId)
+        assert.match(job.prompt, /Original requirement from immutable spec/)
+        assert.doesNotMatch(job.prompt, /Changed requirement on disk/)
         return {
           dispose: async () => {},
           result: (async () => {
@@ -233,11 +240,14 @@ test(
     try {
       const s0 = await co.start({
         ...q,
-        manifest: { spec_id: 'repair', tickets: [ticket('A'), ticket('B', ['A'])] },
+        manifest: { spec_id: 'repair', spec_snapshot: snapshot, tickets: [ticket('A'), ticket('B', ['A'])] },
       })
       await until(async () => (await co.status(q)).counts.NEEDS_ATTENTION, 'rejected candidate')
       assert.deepEqual(launches, ['A'])
       assert.equal(await git(cwd, 'rev-parse', 'integration/repair'), s0.verifiedSha)
+      assert.equal(s0.specSnapshot.contentHash, snapshot.contentHash)
+      assert.equal(Object.hasOwn(s0.specSnapshot, 'body'), false)
+      await writeFile(specFile, 'Changed requirement on disk')
       await co.retry({ ...q, id: 'A' })
       await until(async () => {
         const s = await co.status(q)

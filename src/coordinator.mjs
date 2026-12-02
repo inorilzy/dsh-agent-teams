@@ -1,3 +1,4 @@
+import { manifestReplayKey, specSnapshotPrompt, specSnapshotSummary } from './spec-snapshot.mjs'
 import { createHash, randomUUID } from 'node:crypto'
 import { access, lstat, mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
@@ -219,6 +220,7 @@ function specPrompt(meta, row, upstream, handoffs = '') {
         : '',
     'Ticket: ' + row.id + ' — ' + row.title,
     row.agentSpec?.instructions ? 'Role (' + row.agent + '): ' + row.agentSpec.instructions : '',
+    specSnapshotPrompt(meta.manifest.specSnapshot),
     row.prompt,
     workerRules(row),
     'Acceptance: ' + JSON.stringify(row.acceptance) + '. ' +
@@ -470,7 +472,7 @@ export class Coordinator {
     const run = await this._open({ cwd, parentId, runId: id }, { manifest, checks, mode })
     const meta = run.db.meta()
     requireValue(
-      JSON.stringify(meta.manifest) === JSON.stringify(manifest),
+      manifestReplayKey(meta.manifest) === manifestReplayKey(manifest),
       'runId already has a different immutable manifest',
     )
     requireValue(
@@ -539,7 +541,7 @@ export class Coordinator {
       )
       if (seed) {
         requireValue(
-          JSON.stringify(seed.manifest) === JSON.stringify(meta.manifest),
+          manifestReplayKey(seed.manifest) === manifestReplayKey(meta.manifest),
           'runId already has a different immutable manifest',
         )
         requireValue(
@@ -920,6 +922,7 @@ export class Coordinator {
     return {
       runId: m.runId,
       specId: m.manifest.specId,
+      ...(m.manifest.specSnapshot ? { specSnapshot: specSnapshotSummary(m.manifest.specSnapshot) } : {}),
       mode: m.mode,
       // An end-mode run completes only once the final full check passed at its tip.
       complete:
