@@ -344,6 +344,66 @@ export function latestUndeclared(db) {
   return out
 }
 
+/** The route frozen in the ticket definition, never rewritten by runtime fallback. */
+export function approvedRouteOf(spec = {}) {
+  return {
+    provider: spec?.provider ?? '',
+    model: spec?.model ?? '',
+    reasoningEffort: spec?.reasoningEffort ?? '',
+    ...(spec?.fallbackModels?.length && { fallbackModels: spec.fallbackModels }),
+  }
+}
+
+function executionRoute(value) {
+  record(value, 'model route')
+  const route = {}
+  for (const key of ['provider', 'model', 'reasoningEffort']) {
+    if (value[key] !== undefined && typeof value[key] !== 'string')
+      throw new TypeError('model route.' + key + ' must be a string')
+    route[key] = (value[key] ?? '').trim()
+  }
+  text(route.model, 'model route.model')
+  return route
+}
+
+/**
+ * The current attempt's actual model routes. Historical attempts remain in the
+ * ledger, but cannot become the effective route of a replacement worker. Shared
+ * by the coordinator and read-only dashboard, including after a host restart.
+ */
+export function latestModelRoutes(db) {
+  const out = new Map()
+  const rows = db.prepare(
+    `SELECT e.id,e.ticketId,e.attempt,e.createdAt,e.details,t.childId,t.lease
+     FROM events e JOIN tickets t ON t.id=e.ticketId AND t.attempt=e.attempt
+     WHERE e.type='model_route_selected' ORDER BY e.rowid`,
+  ).all()
+  for (const row of rows) {
+    try {
+      const details = JSON.parse(row.details)
+      if (details.childId !== row.childId || (row.lease !== null && details.lease !== row.lease)) continue
+      const route = executionRoute(details.route)
+      const entry = {
+        eventId: row.id,
+        attempt: row.attempt,
+        childId: row.childId,
+        createdAt: row.createdAt,
+        phase: details.phase,
+        route,
+        from: details.from ?? null,
+        reason: details.reason ?? '',
+        skipped: details.skipped ?? [],
+      }
+      const history = out.get(row.ticketId)?.routeHistory ?? []
+      history.push(entry)
+      out.set(row.ticketId, { effectiveRoute: route, routeHistory: history })
+    } catch {
+      // An unreadable diagnostic must not hide the rest of a run's dashboard.
+    }
+  }
+  return out
+}
+
 /** Every integration mode the profile and manifest accept; the set is fixed so configs stay valid across builds. */
 export const INTEGRATION_MODES = Object.freeze(['each', 'end', 'worker', 'worker-end', 'train'])
 /** The modes this build can run; the rest are refused at dag_run instead of silently running as each. */
@@ -984,6 +1044,35 @@ export class RunStore {
       this.#event('claimed', ticket, 'Ticket claimed', { lease, baseSha, childId, path, branch })
       return ticket
     })
+  }
+
+  /** Record a host-observed selection only while this exact worker owns the attempt. */
+  recordModelRoute(id, identity, details) {
+    return this.#transaction(() => {
+      const run = this.meta(), ticket = this.get(id)
+      if (!run || run.mode === 'cancelled' || run.runId !== identity?.runId ||
+          !ticket || ticket.status !== 'RUNNING' || ticket.attempt !== identity.attempt ||
+          ticket.childId !== identity.childId || !ticket.lease || ticket.lease !== identity.lease) return false
+      record(details, 'model route event')
+      if (!['initial', 'fallback'].includes(details.phase)) throw new TypeError('invalid model route phase')
+      const route = executionRoute(details.route)
+      // A host-default route can be unresolved until the first fallback. Its
+      // empty inherited placeholder must not discard the known target route.
+      const from = typeof details.from?.model === 'string' && details.from.model.trim()
+        ? executionRoute(details.from) : null
+      const reason = String(details.reason ?? '').slice(0, 600)
+      const skipped = (Array.isArray(details.skipped) ? details.skipped : []).map((item) => ({
+        ...executionRoute(item), reason: String(item.reason ?? '').slice(0, 300),
+      }))
+      this.#event('model_route_selected', ticket, id + ' selected ' + [route.provider, route.model].filter(Boolean).join('/'), {
+        childId: ticket.childId, lease: ticket.lease, phase: details.phase, route, from, reason, skipped,
+      })
+      return true
+    })
+  }
+
+  modelRoutes() {
+    return latestModelRoutes(this.#db)
   }
 
   move(id, lease, from, to, patch = {}) {

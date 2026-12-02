@@ -334,12 +334,13 @@ export function apply(ctx, config = {}, { importer = importTickets, reporter = w
     return agent
   }
 
-  async function launch({ parentId, childId, cwd, prompt, agentOptions, fallbackModels, signal, runId, ticketId, attempt }) {
+  async function launch({ parentId, childId, cwd, prompt, agentOptions, fallbackModels, signal, runId, ticketId, attempt, onRoute }) {
     if (!isAbsolute(cwd)) throw new Error('Worker worktree path must be absolute')
     const parent = await captain(parentId)
     signal.throwIfAborted()
     let launchOptions = agentOptions
     let runtimeRoutes = []
+    let skippedRoutes = []
     if (Array.isArray(fallbackModels) && fallbackModels.length) {
       const spec = {
         provider: agentOptions?.provider ?? '',
@@ -354,6 +355,7 @@ export function apply(ctx, config = {}, { importer = importTickets, reporter = w
           inheritedPrimary: parent.options,
         })
         runtimeRoutes = resolved.routes
+        skippedRoutes = resolved.skipped
         const first = runtimeRoutes[0]
         launchOptions =
           first && !first.inherited && first.model
@@ -374,8 +376,26 @@ export function apply(ctx, config = {}, { importer = importTickets, reporter = w
       }
     }
     const label = childLabel + runId + '/' + ticketId + '#' + attempt
+    const recordRoute = (details) => {
+      if (!details.route?.model || typeof onRoute !== 'function') return
+      try {
+        onRoute(details)
+      } catch (error) {
+        ctx.logger?.warn?.('DAG model route could not be recorded: ' + String(error).slice(0, 300))
+      }
+    }
+    // A very fast model failure can switch during startActivation. Keep those
+    // callbacks until the original selection is recorded, preserving order.
+    let pendingRoutes = []
     if (runtimeRoutes.length > 1) {
-      fallbacks.register(childId, { routes: runtimeRoutes, initialPromptText: prompt, label })
+      fallbacks.register(childId, {
+        routes: runtimeRoutes, initialPromptText: prompt, label,
+        onSwitch: ({ from, to, reason }) => {
+          const event = { phase: 'fallback', route: to, from, reason }
+          if (pendingRoutes) pendingRoutes.push(event)
+          else recordRoute(event)
+        },
+      })
     }
     let activation
     try {
@@ -399,6 +419,23 @@ export function apply(ctx, config = {}, { importer = importTickets, reporter = w
       await activation.dispose()
       throw new Error('Harness returned an unexpected child ID')
     }
+    const observedRoute = (agent) => {
+      try {
+        return agent?.model?.current?.()
+      } catch {
+        return undefined
+      }
+    }
+    const observed = observedRoute(ctx.agents.get(childId))
+    const originalRoute = pendingRoutes[0]?.from ??
+      (observed?.model ? observed : launchOptions ?? observedRoute(parent) ?? parent.options)
+    recordRoute({
+      phase: 'initial', route: originalRoute,
+      reason: skippedRoutes.length ? 'Skipped unavailable routes at startup' : '',
+      skipped: skippedRoutes,
+    })
+    for (const event of pendingRoutes) recordRoute(event)
+    pendingRoutes = null
     let disposal
     const dispose = () => (disposal ??= Promise.resolve().then(() => activation.dispose()))
     live.set(childId, dispose)

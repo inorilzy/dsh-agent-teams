@@ -6,6 +6,7 @@ import * as git from './git.mjs'
 import { fileOverlaps, selectChecks, undeclaredFiles } from './selection.mjs'
 import {
   agentSpec,
+  approvedRouteOf,
   END_MODES,
   integrationOf,
   ledgerSnapshot,
@@ -776,6 +777,7 @@ export class Coordinator {
     for (const t of tickets) counts[t.status] = (counts[t.status] ?? 0) + 1
     const workerResults = run.db.workerResults()
     const undeclared = quietly(() => run.db.undeclaredResults(), new Map())
+    const modelRoutes = run.db.modelRoutes()
     return {
       runId: m.runId,
       specId: m.manifest.specId,
@@ -843,12 +845,10 @@ export class Coordinator {
           undeclaredFiles: undeclared.get(id)?.sourceSha === sourceSha ? undeclared.get(id) : null,
           agent: agent ?? null,
           model: modelRoute({ agentSpec }),
-          route: {
-            provider: agentSpec?.provider ?? '',
-            model: agentSpec?.model ?? '',
-            reasoningEffort: agentSpec?.reasoningEffort ?? '',
-            ...(agentSpec?.fallbackModels?.length && { fallbackModels: agentSpec.fallbackModels }),
-          },
+          route: approvedRouteOf(agentSpec),
+          approvedRoute: approvedRouteOf(agentSpec),
+          effectiveRoute: modelRoutes.get(id)?.effectiveRoute ?? null,
+          routeHistory: modelRoutes.get(id)?.routeHistory ?? [],
           livePhase:
             status === 'RUNNING'
               ? (run.work.get(id)?.phase ?? null)
@@ -1547,6 +1547,9 @@ export class Coordinator {
         cwd: row.path,
         prompt: specPrompt(m, row, upstream),
         agentOptions: agentOptions(row),
+        onRoute: (details) => !this.stopping && run.db.recordModelRoute(row.id, {
+          runId: m.runId, attempt: row.attempt, childId: row.childId, lease: row.lease,
+        }, details),
         ...(row.agentSpec?.fallbackModels?.length && { fallbackModels: row.agentSpec.fallbackModels }),
         signal: job.ctrl.signal,
         runId: m.runId,

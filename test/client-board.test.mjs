@@ -665,6 +665,31 @@ test('nodes and the detail card name the ticket member and its model', () => {
   assert.doesNotMatch(text(find(root, (n) => n.props['data-dag-node'] === 'B')), /默认/)
 })
 
+test('ticket detail distinguishes approved and effective routes and explains current-attempt fallback history', () => {
+  const approvedRoute = { provider: 'primary', model: 'claude-a', reasoningEffort: 'high' }
+  const effectiveRoute = { provider: 'backup', model: 'gemini-b', reasoningEffort: 'low' }
+  const ticket = {
+    id: 'A', status: 'RUNNING', attempt: 2, agent: 'implementer',
+    model: 'primary/claude-a', route: approvedRoute, approvedRoute, effectiveRoute,
+    routeHistory: [
+      { eventId: 'start', phase: 'initial', route: approvedRoute, skipped: [{ provider: 'down', model: 'old', reason: 'offline' }] },
+      { eventId: 'fallback', phase: 'fallback', from: approvedRoute, route: effectiveRoute, reason: 'RATE_LIMIT: retry exhausted' },
+    ],
+  }
+  const root = boardFor([ticket])
+  const detail = find(root, (n) => n.props['data-dag-detail'] === 'A')
+  assert.match(find(root, (n) => n.props['data-dag-node'] === 'A').props.title, /backup\/gemini-b/)
+  assert.match(text(find(detail, (n) => n.props['data-dag-approved-route'] === 'A')), /批准模型：primary\/claude-a · high/)
+  assert.match(text(find(detail, (n) => n.props['data-dag-effective-route'] === 'A')), /实际执行：backup\/gemini-b · low/)
+  const history = text(find(detail, (n) => n.props['data-dag-route-history'] === 'A'))
+  assert.match(history, /第 2 次尝试/)
+  assert.match(history, /RATE_LIMIT: retry exhausted/)
+  assert.match(history, /启动时跳过：down\/old（offline）/)
+  assert.deepEqual(ticket.route, approvedRoute, 'rendering does not replace the approved route')
+  const pending = boardFor([{ id: 'P', status: 'PENDING', approvedRoute, effectiveRoute: null, routeHistory: [] }])
+  assert.equal(find(pending, (n) => n.props['data-dag-effective-route'] === 'P'), undefined)
+})
+
 test('the progress board names members everywhere instead of preset IDs, in review-style blocks', () => {
   const selected = {
     key: 'k'.repeat(64),

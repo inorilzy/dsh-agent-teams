@@ -274,6 +274,7 @@ test('apply() wires fallback switching for dag_preset_subagent and DAG worker la
   const tools = new Map()
   const listeners = new Map()
   const started = []
+  let failDuringStart = false
   let capturedLaunch = null
   const controller = {}
   for (const action of ['start', 'attach', 'status', 'pause', 'resume', 'retry', 'cancel', 'cleanup', 'add', 'close', 'updateSettings']) {
@@ -349,6 +350,11 @@ test('apply() wires fallback switching for dag_preset_subagent and DAG worker la
           followup: (msg) => followups.push(msg),
         }
         roster.set(childId, child)
+        if (failDuringStart) {
+          for (const fn of listeners.get('agent/error') ?? [])
+            fn({ agent: child, turn: 1, step: 1, error: Object.assign(new Error('early timeout'), { code: 'TIMEOUT' }) })
+          for (const fn of listeners.get('agent/status') ?? []) fn({ agent: child, status: 'idle' })
+        }
         return {
           childId,
           name: spec.name ?? 'agent-' + started.length,
@@ -422,6 +428,7 @@ test('apply() wires fallback switching for dag_preset_subagent and DAG worker la
 
   // 4) DAG worker launch also supports runtime fallback.
   const workerId = 'worker-child-1'
+  const routeEvents = []
   await capturedLaunch({
     parentId: 'root',
     childId: workerId,
@@ -433,6 +440,7 @@ test('apply() wires fallback switching for dag_preset_subagent and DAG worker la
     runId: 'run-1',
     ticketId: 'T1',
     attempt: 1,
+    onRoute: (event) => routeEvents.push(event),
   })
   const workerChild = roster.get(workerId)
   for (const fn of listeners.get('agent/error') ?? []) {
@@ -443,4 +451,45 @@ test('apply() wires fallback switching for dag_preset_subagent and DAG worker la
   }
   assert.deepEqual(workerChild.selected, [{ provider: 'p2', model: 'm2', reasoningEffort: 'low' }])
   assert.equal(workerChild.followups.length, 1)
+  assert.deepEqual(routeEvents.map((e) => e.phase), ['initial', 'fallback'])
+  assert.equal(routeEvents[0].route.model, 'm1')
+  assert.equal(routeEvents[1].route.model, 'm2')
+  assert.match(routeEvents[1].reason, /TIMEOUT/)
+
+  // 5) The initial event records the selected backup and why the primary was skipped.
+  const startupEvents = []
+  await capturedLaunch({
+    parentId: 'root', childId: 'startup-worker', cwd: '/tmp/worktree', prompt: 'Recover',
+    agentOptions: { provider: 'down', model: 'dead' },
+    fallbackModels: [{ provider: 'p2', model: 'm2', reasoningEffort: 'high' }],
+    signal: new AbortController().signal, runId: 'run-1', ticketId: 'T2', attempt: 1,
+    onRoute: (event) => startupEvents.push(event),
+  })
+  assert.equal(startupEvents.length, 1)
+  assert.equal(startupEvents[0].route.model, 'm2')
+  assert.equal(startupEvents[0].skipped[0].model, 'dead')
+  assert.ok(startupEvents[0].skipped[0].reason)
+
+  // 6) A fallback during activation must not be overwritten by a late initial event.
+  const earlyEvents = []
+  failDuringStart = true
+  await capturedLaunch({
+    parentId: 'root', childId: 'early-worker', cwd: '/tmp/worktree', prompt: 'Start quickly',
+    agentOptions: { provider: 'p1', model: 'm1' },
+    fallbackModels: [{ provider: 'p2', model: 'm2' }],
+    signal: new AbortController().signal, runId: 'run-1', ticketId: 'T3', attempt: 1,
+    onRoute: (event) => earlyEvents.push(event),
+  })
+  assert.deepEqual(earlyEvents.map((e) => [e.phase, e.route.model]), [['initial', 'm1'], ['fallback', 'm2']])
+  failDuringStart = false
+
+  // 7) Host-default tickets capture the resolved child's inherited route.
+  const inheritedEvents = []
+  await capturedLaunch({
+    parentId: 'root', childId: 'inherited-worker', cwd: '/tmp/worktree', prompt: 'Inherit',
+    signal: new AbortController().signal, runId: 'run-1', ticketId: 'T4', attempt: 1,
+    onRoute: (event) => inheritedEvents.push(event),
+  })
+  assert.equal(inheritedEvents[0].route.model, 'm-root')
+  assert.equal(inheritedEvents[0].route.provider, 'p-root')
 })

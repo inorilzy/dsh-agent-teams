@@ -4,7 +4,7 @@ import { basename, dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { routeKey } from './agents.mjs'
 import { fileOverlaps } from './selection.mjs'
-import { END_MODES, integrationOf, latestUndeclared, latestWorkerResults, planRevision, readIntegrity } from './store.mjs'
+import { approvedRouteOf, END_MODES, integrationOf, latestModelRoutes, latestUndeclared, latestWorkerResults, planRevision, readIntegrity } from './store.mjs'
 import { runTiming } from './timing.mjs'
 
 const route = '/api/agent-teams.dashboard'
@@ -344,6 +344,9 @@ export class RunCatalog {
             agent: t.agent ?? null,
             model: t.model ?? null,
             route: t.route ?? null,
+            approvedRoute: t.approvedRoute ?? t.route ?? null,
+            effectiveRoute: t.effectiveRoute ?? null,
+            routeHistory: t.routeHistory ?? [],
             dependsOn: t.dependsOn,
             verify: t.verify ?? [],
             files: t.files ?? [],
@@ -425,6 +428,7 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
       const appended = new Map(integrity.appended.map((r) => [r.ticketId, r.createdAt]))
       const workerResults = latestWorkerResults(db)
       const undeclared = latestUndeclared(db)
+      const modelRoutes = latestModelRoutes(db)
       result.tickets = db
         .prepare(
           `SELECT id,json_extract(definition,'$.title') AS title,
@@ -433,10 +437,11 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
         status,attempt,baseSha,sourceSha,landedSha,
         path,branch,childId,message,autoRetries,retryAt,${cleanup},json_extract(definition,'$.agent') AS agent,
         json_extract(definition,'$.agentSpec.provider') AS provider,
-        json_extract(definition,'$.agentSpec.model') AS modelId FROM tickets ORDER BY position`,
+        json_extract(definition,'$.agentSpec.model') AS modelId,
+        json_extract(definition,'$.agentSpec') AS frozenRoute FROM tickets ORDER BY position`,
         )
         .all()
-        .map(({ deps, checkIds, declared, provider, modelId, ...row }) => ({
+        .map(({ deps, checkIds, declared, provider, modelId, frozenRoute, ...row }) => ({
           ...row,
           dependsOn: JSON.parse(deps),
           verify: checkIds ? JSON.parse(checkIds) : [],
@@ -444,6 +449,10 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
           // As in Coordinator#_snapshot: only a note about the current submitted commit applies.
           undeclaredFiles: undeclared.get(row.id)?.sourceSha === row.sourceSha ? undeclared.get(row.id) : null,
           model: modelId ? [provider, modelId].filter(Boolean).join('/') : null,
+          route: approvedRouteOf(frozenRoute ? JSON.parse(frozenRoute) : undefined),
+          approvedRoute: approvedRouteOf(frozenRoute ? JSON.parse(frozenRoute) : undefined),
+          effectiveRoute: modelRoutes.get(row.id)?.effectiveRoute ?? null,
+          routeHistory: modelRoutes.get(row.id)?.routeHistory ?? [],
           livePhase: null,
           workerVerify: workerResults.get(row.id) ?? null,
           appended: appended.has(row.id),

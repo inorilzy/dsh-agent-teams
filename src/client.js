@@ -1266,6 +1266,7 @@ window.__ModuleLoader__.load({
     // A ticket row carries its route, and its model as "provider/model"; a row
     // without the route splits that string at the first slash.
     const ticketRoute = (ticket, captain) => {
+      if (ticket.effectiveRoute?.model) return ticket.effectiveRoute
       if (ticket.route?.model) return ticket.route
       if (!ticket.model) return captain
       const slash = ticket.model.indexOf('/')
@@ -1856,7 +1857,8 @@ window.__ModuleLoader__.load({
                 ticket.title !== ticket.id && ticket.title,
                 view.label,
                 view.stage,
-                ticket.agent && [owner.name, ticket.model].filter(Boolean).join(' / '),
+                ticket.agent && [owner.name, ticket.effectiveRoute?.model
+                  ? routeLabelFor(ticket.effectiveRoute) : ticket.model].filter(Boolean).join(' / '),
               ]
                 .filter(Boolean)
                 .join(' · ')
@@ -2028,7 +2030,24 @@ window.__ModuleLoader__.load({
         ),
         h('p', null, upstream),
         ticket.agent &&
-          h('p', { className: 'dtd-hint' }, memberTag(member), ' · ' + (ticket.model || '宿主默认模型')),
+          h('p', { className: 'dtd-hint' }, memberTag(member), ' · ' +
+            (ticket.effectiveRoute?.model ? routeLabelFor(ticket.effectiveRoute) : ticket.model || '宿主默认模型')),
+        ticket.approvedRoute && h('p', { className: 'dtd-hint', 'data-dag-approved-route': ticket.id },
+          '批准模型：' + routeLabelFor(ticket.approvedRoute)),
+        ticket.effectiveRoute?.model && h('p', { className: 'dtd-hint', 'data-dag-effective-route': ticket.id },
+          '实际执行：' + routeLabelFor(ticket.effectiveRoute)),
+        ticket.routeHistory?.length > 0 && h(
+          'details', { 'data-dag-route-history': ticket.id },
+          h('summary', null, '模型执行记录 · 第 ' + ticket.attempt + ' 次尝试'),
+          h('ol', null, ...ticket.routeHistory.map((entry) => h(
+            'li', { key: entry.eventId },
+            (entry.phase === 'initial' ? '启动：' : '切换：') +
+              (entry.from?.model ? routeLabelFor(entry.from) + ' → ' : '') + routeLabelFor(entry.route),
+            entry.reason && h('p', { className: 'dtd-hint' }, '原因：' + entry.reason),
+            entry.skipped?.length > 0 && h('p', { className: 'dtd-hint' },
+              '启动时跳过：' + entry.skipped.map((item) => routeLabelFor(item) + '（' + item.reason + '）').join('；')),
+          ))),
+        ),
         h(
           'ol',
           { className: 'dtd-steps', 'aria-label': '工单阶段' },
