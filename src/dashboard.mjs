@@ -7,6 +7,7 @@ import { fileOverlaps } from './selection.mjs'
 import { approvedRouteOf, END_MODES, integrationOf, latestModelRoutes, latestUndeclared, latestWorkerReports, latestWorkerResults, planRevision, readIntegrity } from './store.mjs'
 import { runTiming } from './timing.mjs'
 import { workerReportView } from './handoffs.mjs'
+import { publicWorkerLifecycle, readWorkerLifecycles } from './lifecycle.mjs'
 
 const route = '/api/agent-teams.dashboard'
 const noStore = { 'cache-control': 'no-store' }
@@ -367,6 +368,7 @@ export class RunCatalog {
             workerVerify: t.workerVerify ?? null,
             workerReport: t.workerReport ?? null,
             previousWorkerReports: t.previousWorkerReports ?? [],
+            workerLifecycle: t.workerLifecycle ?? null,
             cleanup: t.cleanup ?? null,
             cleanupReason: displayDiagnostic(t.cleanupReason),
             appended: t.appended ?? false,
@@ -434,6 +436,7 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
       const modelRoutes = latestModelRoutes(db)
 
       const reports = latestWorkerReports(db)
+      const lifecycles = readWorkerLifecycles(db)
       result.tickets = db
         .prepare(
           `SELECT id,json_extract(definition,'$.title') AS title,
@@ -461,6 +464,7 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
           routeHistory: modelRoutes.get(row.id)?.routeHistory ?? [],
           livePhase: null,
           workerVerify: workerResults.get(row.id) ?? null,
+          workerLifecycle: publicWorkerLifecycle(lifecycles.get(row.id)),
           appended: appended.has(row.id),
           appendedAt: appended.get(row.id) ?? null,
         }))

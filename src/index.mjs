@@ -61,6 +61,9 @@ export const Config = z.object({
   maxAppendedTickets: z.natural().default(20).volatile(),
   maxWorkers: z.natural().min(1).max(32).default(16).volatile(),
   checkTimeoutMs: z.natural().min(1).max(2_147_483_647).default(120000).volatile(),
+  // Soft diagnostics only; zero preserves existing profiles with no worker deadline.
+  workerTimeoutMs: z.natural().max(2_147_483_647).default(0).volatile(),
+  workerIdleTimeoutMs: z.natural().max(2_147_483_647).default(0).volatile(),
   // What an integrated ticket imported from GitHub reports on its issue.
   trackerWriteback: z.union(['off', 'comment', 'close']).default('off').volatile(),
   // Ask the captain for one code-review round when a run first completes.
@@ -89,6 +92,7 @@ const runTools = [
   ['pause', 'Pause admission of new tickets in the selected run.'],
   ['resume', 'Reconcile the run and resume scheduling eligible tickets.'],
   ['retry', 'Retry a specific ticket after resolving its reported blocker.'],
+  ['stop', 'Revoke and stop one running ticket without cancelling the run. Returns after waiting at most five seconds for the runner. Pending Git or cleanup work retains its slot and workspace; all retries must wait for that runner to exit. After it exits, retry in place when termination is confirmed, or use isolated retry when termination cannot be proven.'],
   ['cancel', 'Cancel the run and stop its owned workers.'],
   [
     'cleanup',
@@ -206,6 +210,7 @@ export function captainSection({
     ' A trial-merge conflict is sent back to the ticket worker automatically; you are notified only if it keeps conflicting. Then merge the integration branch into that ticket branch in its worktree, commit it with the ticket current DAG trailers, and call dag_retry, which submits that commit without starting a new worker; a ticket added with dag_add cannot change another ticket branch.'
   return [
     'dsh-agent-teams is this profile’s Agent Teams plugin: it runs a coding goal as a DAG of tickets, one worker per ticket in its own git worktree, verified and merged into an integration branch.',
+    'Worker duration and inactivity warnings are diagnostic only. Inspect the ticket before intervening. Use dag_stop(runId,id) to revoke and stop just one worker while other tickets continue. Pending Git or cleanup work retains its slot and workspace even after stop returns; wait for that runner to exit before any retry. Then retry in the retained worktree only after termination is confirmed; when it is unconfirmed, use dag_retry with isolated:true. A stopped attempt cannot submit a late completion.',
     'A user message that starts with /dag or contains "Agent Teams" (any case, also agent team or AgentTeams) always activates it, and the host then adds a directive for that step. Otherwise use it only when the user explicitly asks for it (teams, 工单团队, ticket DAG) and the work splits into two or more tickets; mentioning, discussing or declining it is not a request, and a single small change is done directly, without dag_run.',
     'Default delegation rule: whenever delegating a fresh, self-contained sub-task (one or a few independent sub-tasks that do not need multi-ticket dependencies, isolated git worktrees, or automated integration checks), prefer dag_preset_subagent over the generic subagent tool so the child runs with a configured agent preset and its bound LLM route (completion notifications and send_message / list_agents work through the host subagent tree). Use subagent_fork only when the child genuinely needs this conversation’s completed turns as inherited context (fork always keeps the parent model and cannot switch presets). Use the generic subagent tool only when no configured preset fits or the user explicitly asks for an unpreset subagent. Reserve dag_run for multi-ticket DAG orchestration.' +
       (presetLines.length ? '\nCurrent agent presets:\n' + presetLines.join('\n') : ''),
@@ -296,6 +301,8 @@ export function apply(ctx, config = {}, { importer = importTickets, reporter = w
     maxAppendedTickets: setting(config.maxAppendedTickets, 20),
     maxWorkers: setting(config.maxWorkers, 16),
     checkTimeoutMs: setting(config.checkTimeoutMs, 120000),
+    workerTimeoutMs: setting(config.workerTimeoutMs, 0),
+    workerIdleTimeoutMs: setting(config.workerIdleTimeoutMs, 0),
     trackerWriteback: writebackMode(setting(config.trackerWriteback, 'off')),
     reviewOnComplete: setting(config.reviewOnComplete, false) === true,
     integrationMode: setting(config.integrationMode, 'end'),
@@ -566,7 +573,15 @@ export function apply(ctx, config = {}, { importer = importTickets, reporter = w
   ctx.on('agent/pre-step', async ({ agent, messages }, next) => {
     if (!(await mayRun(agent))) return { kind: 'reject' }
     const decision = await next()
-    if (decision?.kind !== 'enter' || !topLevel(agent)) return decision
+    if (decision?.kind !== 'enter') return decision
+    if (!topLevel(agent)) {
+      const identity = await childIdentity(agent)
+      // A legacy ledger may have no telemetry. Authorization still comes from
+      // its lease; recheck if recording lost a race with revocation.
+      if (identity.tagged && !(await coordinator.workerActivity(identity, 'model-step')) && !(await mayRun(agent)))
+        return { kind: 'reject' }
+      return decision
+    }
     const invoked = invocation(messages)
     if (invoked === undefined) return decision
     return {
@@ -580,9 +595,16 @@ export function apply(ctx, config = {}, { importer = importTickets, reporter = w
       ],
     }
   })
-  ctx.on('tools/pre-execute', async (exec, next) =>
-    (await mayRun(exec.agent)) ? next() : { kind: 'deny', reason },
-  )
+  ctx.on('tools/pre-execute', async (exec, next) => {
+    if (!(await mayRun(exec.agent))) return { kind: 'deny', reason }
+    const decision = await next()
+    if (decision?.kind !== 'deny' && exec.agent && !topLevel(exec.agent)) {
+      const identity = await childIdentity(exec.agent)
+      if (identity.tagged && !(await coordinator.workerActivity(identity, 'tool')) && !(await mayRun(exec.agent)))
+        return { kind: 'deny', reason }
+    }
+    return decision
+  })
   ctx.tools.guard((exec) => (exec.agent && denied.has(exec.agent) ? reason : undefined))
 
   const attaching = new Set()
@@ -664,7 +686,7 @@ export function apply(ctx, config = {}, { importer = importTickets, reporter = w
           }
           if (method === 'add')
             request.tickets = typeof args.tickets === 'string' ? JSON.parse(args.tickets) : args.tickets
-          if (method === 'retry') {
+          if (method === 'retry' || method === 'stop') {
             request.id = args.id
             if (args.isolated !== undefined) request.isolated = args.isolated
           }
@@ -704,7 +726,9 @@ export function apply(ctx, config = {}, { importer = importTickets, reporter = w
                 'Start a replacement in a new worktree from the frozen base and retain the old worktree for inspection.',
             },
           }
-        : { runId },
+        : method === 'stop'
+          ? { runId, id: { type: 'string', required: true, description: 'The running ticket ID to stop.' } }
+          : { runId },
     )
   }
   register(

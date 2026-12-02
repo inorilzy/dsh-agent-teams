@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { normalizeFallbackModels } from './agents.mjs'
 import { globToRegExp } from './selection.mjs'
 import { decodeWorkerReport, normalizeWorkerReport } from './handoffs.mjs'
+import { readWorkerLifecycles } from './lifecycle.mjs'
 
 /**
  * The raw ledger arrays that decide what a plan approves: the run row, every
@@ -624,6 +625,13 @@ const SCHEMA = `
     kind TEXT NOT NULL CHECK(kind IN ('path','branch','childId')), value TEXT NOT NULL,
     PRIMARY KEY (kind,value)
   );
+  CREATE TABLE IF NOT EXISTS worker_lifecycle (
+    ticketId TEXT NOT NULL REFERENCES tickets(id), lease TEXT NOT NULL, attempt INTEGER NOT NULL,
+    childId TEXT NOT NULL, startedAt INTEGER NOT NULL, lastActivityAt INTEGER NOT NULL,
+    lastActivityKind TEXT, softTimeoutAt INTEGER, softTimeoutReason TEXT,
+    stopRequestedAt INTEGER, stoppedAt INTEGER, stopError TEXT,
+    PRIMARY KEY(ticketId, lease)
+  );
   CREATE TABLE IF NOT EXISTS intents (
     ticketId TEXT PRIMARY KEY REFERENCES tickets(id), lease TEXT NOT NULL, oldTip TEXT NOT NULL,
     sourceSha TEXT NOT NULL, candidateSha TEXT NOT NULL
@@ -1056,6 +1064,10 @@ export class RunStore {
         .run(lease, baseSha, childId, path, branch, id, Date.now(), path, branch, childId)
       if (changed.changes !== 1) return null
       const ticket = this.get(id)
+      const now = Date.now()
+      this.#db.prepare(`INSERT INTO worker_lifecycle
+        (ticketId,lease,attempt,childId,startedAt,lastActivityAt) VALUES (?,?,?,?,?,?)`)
+        .run(id, lease, ticket.attempt, childId, now, now)
       this.#event('claimed', ticket, 'Ticket claimed', { lease, baseSha, childId, path, branch })
       return ticket
     })
@@ -1088,6 +1100,72 @@ export class RunStore {
 
   modelRoutes() {
     return latestModelRoutes(this.#db)
+  }
+
+  workerLifecycles() {
+    return readWorkerLifecycles(this.#db)
+  }
+
+  recordWorkerActivity(id, lease, childId, kind, at = Date.now()) {
+    if (!['model-step', 'tool'].includes(kind)) throw new TypeError('Unknown worker activity')
+    if (!Number.isSafeInteger(at) || at < 0) throw new TypeError('Invalid activity time')
+    return this.#transaction(() => {
+      const t = this.get(id)
+      if (this.meta()?.mode === 'cancelled' || t?.status !== 'RUNNING' || t.lease !== lease || t.childId !== childId)
+        return false
+      return this.#db.prepare(`UPDATE worker_lifecycle SET lastActivityAt=MAX(lastActivityAt,?),lastActivityKind=?
+        WHERE ticketId=? AND lease=? AND childId=? AND stopRequestedAt IS NULL`)
+        .run(at, kind, id, lease, childId).changes === 1
+    })
+  }
+
+  warnWorker(id, lease, reason, at = Date.now()) {
+    return this.#transaction(() => {
+      const t = this.get(id)
+      if (t?.status !== 'RUNNING' || t.lease !== lease || this.meta()?.mode === 'cancelled') return false
+      const changed = this.#db.prepare(`UPDATE worker_lifecycle SET softTimeoutAt=?,softTimeoutReason=?
+        WHERE ticketId=? AND lease=? AND softTimeoutAt IS NULL AND stopRequestedAt IS NULL`)
+        .run(at, reason, id, lease).changes
+      if (!changed) return false
+      this.#event('worker_soft_timeout', t,
+        'Worker ' + reason + ' threshold reached; diagnostic only. Inspect progress or use dag_stop for this ticket.',
+        { lease, reason, at }, true)
+      return true
+    })
+  }
+
+  // Revocation and its durable receipt commit before the adapter receives stop.
+  stopWorker(id, lease) {
+    return this.#transaction(() => {
+      const t = this.get(id)
+      if (t?.status !== 'RUNNING' || t.lease !== lease || this.#hasIntent(id)) return false
+      const now = Date.now()
+      this.#db.prepare(`UPDATE worker_lifecycle SET stopRequestedAt=? WHERE ticketId=? AND lease=?`)
+        .run(now, id, lease)
+      this.#db.prepare("UPDATE tickets SET status='NEEDS_ATTENTION',lease=NULL,message=? WHERE id=? AND lease=?")
+        .run('Stop requested; worker authorization revoked. Waiting for termination confirmation.', id, lease)
+      this.#event('worker_stop_requested', t, 'Worker stop requested; execution lease revoked', { lease, at: now })
+      return true
+    })
+  }
+
+  recordWorkerStop(id, lease, { confirmed, error = null }) {
+    return this.#transaction(() => {
+      const life = this.#db.prepare('SELECT * FROM worker_lifecycle WHERE ticketId=? AND lease=?').get(id, lease)
+      if (!life?.stopRequestedAt || life.stoppedAt || (!confirmed && life.stopError)) return false
+      const now = Date.now()
+      const note = confirmed
+        ? 'Worker stopped. The retained worktree can be resumed with dag_retry.'
+        : 'Worker stop is unconfirmed; the old worktree must not be reused without proof of termination. Wait for any pending Git or cleanup work to finish before retrying; use isolated retry when termination remains unconfirmed. ' + String(error ?? '')
+      this.#db.prepare('UPDATE worker_lifecycle SET stoppedAt=?,stopError=? WHERE ticketId=? AND lease=?')
+        .run(confirmed ? now : null, confirmed ? null : String(error ?? 'No termination confirmation'), id, lease)
+      const t = this.get(id)
+      if (t?.attempt === life.attempt && t.childId === life.childId && t.status === 'NEEDS_ATTENTION' && t.lease === null)
+        this.#db.prepare('UPDATE tickets SET message=? WHERE id=?').run(note, id)
+      this.#event(confirmed ? 'worker_stopped' : 'worker_stop_unconfirmed',
+        { id, attempt: life.attempt }, note, { lease, at: now }, true)
+      return true
+    })
   }
 
   move(id, lease, from, to, patch = {}) {

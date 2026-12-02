@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { access, lstat, mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { publicWorkerLifecycle } from './lifecycle.mjs'
 import * as git from './git.mjs'
 import { fileOverlaps, selectChecks, undeclaredFiles } from './selection.mjs'
 import {
@@ -304,6 +305,8 @@ function ledgerOwner(file) {
   }
 }
 
+const workerStopped = Symbol('worker-stopped')
+
 export class Coordinator {
   constructor({
     launch,
@@ -317,6 +320,9 @@ export class Coordinator {
     maxAppendedTickets = 20,
     maxWorkers = 16,
     checkTimeoutMs = 120000,
+    workerTimeoutMs = 0,
+    workerIdleTimeoutMs = 0,
+    workerStopTimeoutMs = 5000,
     finalVerifyNoticeDelayMs = 30000,
     retryDelayMs = 1500,
     maxAutoRetries = 2,
@@ -337,6 +343,9 @@ export class Coordinator {
       'Host maxWorkers must be 1..32',
     )
     requireValue(Number.isFinite(finalVerifyNoticeDelayMs), 'Invalid final verification notice delay')
+    for (const value of [workerTimeoutMs, workerIdleTimeoutMs, workerStopTimeoutMs])
+      requireValue(Number.isInteger(value) && value >= 0 && value <= 2_147_483_647, 'Invalid worker timeout')
+    requireValue(workerStopTimeoutMs > 0, 'Worker stop timeout must be positive')
     Object.assign(this, {
       launch,
       notify,
@@ -349,6 +358,9 @@ export class Coordinator {
       maxAppendedTickets,
       maxWorkers,
       checkTimeoutMs,
+      workerTimeoutMs,
+      workerIdleTimeoutMs,
+      workerStopTimeoutMs,
       finalVerifyNoticeDelayMs,
       retryDelayMs,
       maxAutoRetries,
@@ -386,6 +398,8 @@ export class Coordinator {
     maxAppendedTickets = this.maxAppendedTickets,
     maxWorkers,
     checkTimeoutMs,
+    workerTimeoutMs = this.workerTimeoutMs,
+    workerIdleTimeoutMs = this.workerIdleTimeoutMs,
     finalVerifyNoticeDelayMs = this.finalVerifyNoticeDelayMs,
     trackerWriteback = this.trackerWriteback,
     reviewOnComplete = this.reviewOnComplete,
@@ -404,6 +418,8 @@ export class Coordinator {
       'Invalid check timeout',
     )
     requireValue(Number.isFinite(finalVerifyNoticeDelayMs), 'Invalid final verification notice delay')
+    for (const value of [workerTimeoutMs, workerIdleTimeoutMs])
+      requireValue(Number.isInteger(value) && value >= 0 && value <= 2_147_483_647, 'Invalid worker timeout')
     requireValue(Number.isInteger(maxAppendedTickets) && maxAppendedTickets >= 0, 'Invalid maxAppendedTickets')
     // Already-open runs retain their immutable verification command and agent
     // preset snapshots, and the integration settings frozen in their manifest.
@@ -416,6 +432,8 @@ export class Coordinator {
       maxAppendedTickets,
       maxWorkers,
       checkTimeoutMs,
+      workerTimeoutMs,
+      workerIdleTimeoutMs,
       finalVerifyNoticeDelayMs,
       trackerWriteback,
       reviewOnComplete,
@@ -679,6 +697,73 @@ export class Coordinator {
     }
   }
 
+  /** Only actual host model/tool callbacks call this; dashboard reads never do. */
+  async workerActivity({ cwd, childId, parentId }, kind) {
+    if (this.stopping) return false
+    for (const run of this.runs.values()) {
+      if (run.db.meta().parentId !== parentId) continue
+      const job = [...run.work.values()].find((j) => j.row?.childId === childId && j.row.path === cwd)
+      if (!job || job.stopRequested) continue
+      const row = job.row
+      const recorded = await serial(run, () => run.db.recordWorkerActivity(row.id, row.lease, childId, kind))
+      if (recorded) this._wake(run)
+      return recorded
+    }
+    return false
+  }
+
+  _watchWorkers(run) {
+    if (!this.workerTimeoutMs && !this.workerIdleTimeoutMs) return
+    const now = Date.now()
+    for (const [id, life] of run.db.workerLifecycles()) {
+      const row = run.db.get(id)
+      if (row.status !== 'RUNNING' || row.lease !== life.lease || life.softTimeoutAt || life.stopRequestedAt) continue
+      const deadlines = [
+        ...(this.workerTimeoutMs ? [[life.startedAt + this.workerTimeoutMs, 'total-duration']] : []),
+        ...(this.workerIdleTimeoutMs ? [[life.lastActivityAt + this.workerIdleTimeoutMs, 'inactivity']] : []),
+      ].sort((a, b) => a[0] - b[0])
+      const [at, reason] = deadlines[0]
+      if (at <= now) run.db.warnWorker(id, life.lease, reason, now)
+      else this._later(run, at)
+    }
+  }
+
+  _stopEvidence(run, row, result) {
+    if (run.closed) return
+    run.db.recordWorkerStop(row.id, row.lease, result)
+    this._wake(run)
+  }
+
+  async _disposeWorker(run, row, job, handle) {
+    job.disposal ??= Promise.resolve().then(() => handle.dispose()).then(() => {
+      job.quiet = true
+      run.safeChildren.add(row.childId)
+      if (job.stopRequested) this._stopEvidence(run, row, { confirmed: true })
+    }, (err) => {
+      if (job.stopRequested) this._stopEvidence(run, row, { confirmed: false, error: message(err) })
+      throw err
+    })
+    // A stop can arrive while ordinary disposal is already waiting.
+    if (!job.stopRequested) {
+      const result = await Promise.race([job.disposal.then(() => true), job.interrupted])
+      if (result !== workerStopped) return
+    }
+    let timer
+    try {
+      await Promise.race([
+        job.disposal,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error('Worker disposal did not confirm termination in time')), this.workerStopTimeoutMs)
+        }),
+      ])
+    } catch (err) {
+      this._stopEvidence(run, row, { confirmed: false, error: message(err) })
+      throw err
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
   _checkPolicy(run) {
     const m = run.db.meta()
     requireValue(
@@ -782,6 +867,7 @@ export class Coordinator {
     const modelRoutes = run.db.modelRoutes()
 
     const reports = quietly(() => run.db.workerReports(), new Map())
+    const lifecycles = run.db.workerLifecycles()
     return {
       runId: m.runId,
       specId: m.manifest.specId,
@@ -863,6 +949,7 @@ export class Coordinator {
                 : status === 'SUBMITTED'
                   ? (run.verifying.get(id)?.phase ?? null)
                   : null,
+          workerLifecycle: publicWorkerLifecycle(lifecycles.get(id)),
           // Worker modes: the latest worker-side result { sourceSha, coveredTip, ok, failed }.
           workerVerify: workerResults.get(id) ?? null,
           attempt,
@@ -942,7 +1029,7 @@ export class Coordinator {
         return
       }
       requireValue(
-        run.safeChildren.has(t.childId) ||
+        run.safeChildren.has(t.childId) || run.db.workerLifecycles().get(t.id)?.stoppedAt ||
           (await this.canRetry({
             parentId: m.parentId,
             childId: t.childId,
@@ -955,7 +1042,7 @@ export class Coordinator {
       // A stamped commit for the current attempt that is not the one already
       // tried (for example the captain's conflict merge) is submitted directly.
       let adopt
-      if (t.path) {
+      if (t.path && t.lease !== null) {
         try {
           const head = await stampedSource(m, t)
           if (head !== t.sourceSha) adopt = head
@@ -977,6 +1064,49 @@ export class Coordinator {
     this._wake(run)
     return this._snapshot(run)
   }
+
+  /** Revoke one attempt before asking its adapter to stop; other tickets keep running. */
+  async stop(q) {
+    const run = await this._open(q)
+    let job
+    await serial(run, () => {
+      this._checkLedger(run)
+      const t = run.db.get(q.id)
+      requireValue(run.db.meta().mode !== 'cancelled' && t, 'A live run and existing ticket are required')
+      const prior = run.db.workerLifecycles().get(t.id)
+      requireValue(t.status === 'RUNNING' || (t.status === 'NEEDS_ATTENTION' && prior?.stopRequestedAt),
+        'Only a running worker or an unconfirmed stop can be stopped')
+      if (t.status === 'RUNNING') requireValue(run.db.stopWorker(t.id, t.lease), 'Worker changed before stop')
+      job = run.work.get(t.id)
+      if (job) {
+        job.stopRequested = true
+        job.phase = { stage: 'stopping' }
+        job.ctrl.abort()
+        job.interrupt()
+      }
+    })
+    if (job) {
+      let timer
+      try {
+        const finished = await Promise.race([
+          job.promise.then(() => true),
+          new Promise((resolve) => {
+            timer = setTimeout(() => resolve(false), this.workerStopTimeoutMs)
+          }),
+        ])
+        if (!finished) this._stopEvidence(run, job.row, {
+          confirmed: false,
+          error: 'Stop wait timed out; Git preparation, receipt checks or cleanup may still be running. The runner retains its worker slot and workspace until it exits; retry, including isolated retry, must wait.',
+        })
+        // The original job owns its finalizer, count and workspace. A timeout
+        // only returns control to the captain; it never releases those claims.
+      } finally {
+        clearTimeout(timer)
+      }
+    }
+    this._wake(run)
+    return this._snapshot(run)
+  }
   /**
    * The captain's dag_cancel. Once the ledger says cancelled, workers and checks
    * stop whether or not Git can be reconciled. Repeating it sends the stop again
@@ -990,7 +1120,7 @@ export class Coordinator {
     const jobs = [...run.work.values(), ...run.verifying.values(), run.integration].filter(Boolean)
     for (const j of jobs) {
       j.ctrl.abort()
-      if (j.handle) Promise.resolve().then(() => j.handle.dispose()).catch(() => {})
+      if (j.handle) void this._disposeWorker(run, j.row, j, j.handle).catch(() => {})
     }
     const reconcileError = await serial(run, async () => {
       try {
@@ -1282,6 +1412,7 @@ export class Coordinator {
   }
   async _pump(run) {
     if (this.stopping) return
+    this._watchWorkers(run)
     this._drainOutbox(run)
     this._checkLedger(run)
     const m = run.db.meta()
@@ -1495,7 +1626,10 @@ export class Coordinator {
         branch: old.branch ?? 'ticket/' + m.runId + '/' + key,
       })
       if (!row) continue
-      const job = { ctrl: new AbortController(), handle: null, quiet: false, phase: { stage: 'worktree' } }
+      let interrupt
+      const interrupted = new Promise((resolve) => { interrupt = () => resolve(workerStopped) })
+      const job = { row, interrupt, interrupted, ctrl: new AbortController(), handle: null, quiet: false, phase: { stage: 'worktree' } }
+      job.ctrl.signal.addEventListener('abort', interrupt, { once: true })
       run.work.set(row.id, job)
       this.activeCount++
       if (row.agent) this.activeByAgent.set(row.agent, (this.activeByAgent.get(row.agent) ?? 0) + 1)
@@ -1509,6 +1643,7 @@ export class Coordinator {
         })
         .catch((err) => this._holdQuietly(run, err))
     }
+    this._watchWorkers(run)
   }
 
   async _execute(run, row, job) {
@@ -1546,7 +1681,7 @@ export class Coordinator {
       job.ctrl.signal.throwIfAborted()
       launching = true
       job.phase = { stage: 'launch' }
-      const handle = await this.launch({
+      const launchingTask = Promise.resolve().then(() => this.launch({
         parentId: m.parentId,
         childId: row.childId,
         cwd: row.path,
@@ -1562,19 +1697,30 @@ export class Coordinator {
         attempt: row.attempt,
         baseSha: row.baseSha,
         branch: row.branch,
+      })).then((handle) => {
+        // Stop/shutdown may already have won the launch race. Observe this
+        // detached completion too; the normal path still awaits its rejection.
+        void Promise.resolve(handle.result).catch(() => {})
+        job.handle = handle
+        // A launch acknowledgement may arrive after stop returned. Its lease is
+        // already revoked; dispose this exact activation, never a replacement.
+        if (job.ctrl.signal.aborted) void this._disposeWorker(run, row, job, handle).catch(() => {})
+        return handle
       })
-      job.handle = handle
+      const handle = await Promise.race([launchingTask, job.interrupted])
+      if (handle === workerStopped) throw new Error('Worker stopped during launch; termination not yet confirmed')
       job.phase = { stage: 'agent' }
-      if (job.ctrl.signal.aborted) await handle.dispose()
+      if (job.ctrl.signal.aborted) await this._disposeWorker(run, row, job, handle)
       let result
       try {
-        result = await handle.result
+        result = await Promise.race([handle.result, job.interrupted])
+        if (result === workerStopped) throw new Error('Worker stopped by its captain')
         if (result?.ok) job.completionReport = { detail: result.detail, detailTruncated: result.detailTruncated }
         job.phase = { stage: 'receipt' }
       } finally {
-        await handle.dispose()
-        job.quiet = true
+        await this._disposeWorker(run, row, job, handle)
       }
+      job.ctrl.signal.throwIfAborted()
       requireValue(result?.ok, 'Worker ended without success: ' + String(result?.detail ?? 'unknown'))
       const sourceSha = await stampedSource(m, row)
       if (run.db.meta().mode === 'cancelled') throw new Error('Run cancelled')
@@ -1596,6 +1742,7 @@ export class Coordinator {
       throw err
     } finally {
       if (job.quiet) run.safeChildren.add(row.childId)
+      if (job.stopRequested && job.quiet) this._stopEvidence(run, row, { confirmed: true })
     }
   }
 
@@ -1645,6 +1792,10 @@ export class Coordinator {
     const note = message(err),
       m = run.db.meta(),
       patch = { message: note }
+    if (job.stopRequested) {
+      if (!job.quiet) this._stopEvidence(run, row, { confirmed: false, error: note })
+      return
+    }
     if (m.mode === 'cancelled') {
       run.db.move(row.id, row.lease, 'RUNNING', job.quiet ? 'CANCELLED' : 'NEEDS_ATTENTION', patch)
       return
@@ -2285,7 +2436,7 @@ export class Coordinator {
         for (const j of r.verifying.values()) j.ctrl.abort()
         for (const j of r.work.values()) {
           j.ctrl.abort()
-          if (j.handle) Promise.resolve().then(() => j.handle.dispose()).catch(() => {})
+          if (j.handle) void this._disposeWorker(r, j.row, j, j.handle).catch(() => {})
         }
       } catch (err) {
         errors.push(err)
@@ -2303,6 +2454,7 @@ export class Coordinator {
       } catch (err) {
         errors.push(err)
       } finally {
+        r.closed = true
         for (const release of [() => r.db.close(), () => r.owner.close()]) {
           try {
             release()

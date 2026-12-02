@@ -26,6 +26,18 @@ function loadSlots(seeds) {
 }
 const loadBoard = (seeds) => loadHost(seeds).slots['sidebar.right.pane.tab'].component
 
+test('worker telemetry distinguishes a soft warning from a confirmed or unconfirmed stop', () => {
+  const life = { attempt: 1, startedAt: 1000, lastActivityAt: 2000, lastActivityKind: 'tool',
+    softTimeoutAt: 3000, softTimeoutReason: 'inactivity', stopRequestedAt: null, stoppedAt: null, stopError: null }
+  const running = boardFor([{ id: 'A', status: 'RUNNING', livePhase: { stage: 'agent' }, workerLifecycle: life }])
+  assert.match(text(running), /最近活动：/)
+  assert.match(text(running), /工单仍在运行/)
+  const stopped = boardFor([{ id: 'A', status: 'NEEDS_ATTENTION', workerLifecycle: { ...life, stopRequestedAt: 4000, stoppedAt: 5000 } }])
+  assert.match(text(stopped), /已停止 · 可重试/)
+  const uncertain = boardFor([{ id: 'A', status: 'NEEDS_ATTENTION', workerLifecycle: { ...life, stopRequestedAt: 4000, stopError: 'unconfirmed' } }])
+  assert.match(text(uncertain), /停止未确认/)
+})
+
 // Loads the entry with the conversation right-sidebar and settings services
 // present. Effects run immediately and fetch only records the URL it was asked for.
 // respond(url) may answer a GET; by default reads never settle. Timers are
