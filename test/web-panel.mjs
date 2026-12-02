@@ -328,7 +328,7 @@ test(
       { workspaceId: workspace.workspaceId, sessionId },
     )
     await third.reload()
-    await third.locator('[data-composer-input]').first().waitFor({ timeout: 30000 })
+    await third.waitForSelector('[data-composer-input]', { visible: true, timeout: 30000 })
 
     const dashboard = (parent) =>
       third.evaluate(async (parent) => {
@@ -485,7 +485,7 @@ test(
 
     // Reloading the page keeps the same completed run in its own sidebar tab.
     await third.reload()
-    await third.locator('[data-composer-input]').first().waitFor({ timeout: 30000 })
+    await third.waitForSelector('[data-composer-input]', { visible: true, timeout: 30000 })
     await third.waitForSelector('[data-dag-run-card="web-board"]', { visible: true })
     assert.match(await third.$eval('[data-dag-run-card="web-board"]', (el) => el.innerText), /已完成/)
     await third.locator(button('查看工单')).click()

@@ -36,6 +36,10 @@ jobs:
           $hostDir = Join-Path $env:RUNNER_TEMP 'dsh-host'
           $artifact = Join-Path $env:RUNNER_TEMP 'dsh-package'
           New-Item -ItemType Directory -Path $hostDir,$artifact | Out-Null
+          npm install --global --no-audit --no-fund 'pnpm@10.33.1'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm install --prefix $hostDir --no-audit --no-fund '@deepseek-ai/dsh@0.2.2-rc.5'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $pkg = npm pack --silent --ignore-scripts --pack-destination $artifact
