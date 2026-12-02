@@ -107,9 +107,6 @@ const sourceKind = 'dsh-agent-teams'
 const commandSource = 'dsh-agent-teams-command'
 // /dag alone or followed by whitespace; /dagger and mid-sentence mentions do not count.
 const commandPattern = /^\/dag(?=$|\s)/u
-// Agent Teams, agent team, AgentTeams, agent-teams in any case, also right next to Chinese text;
-// "agentteamsx" or "subagent team" do not count.
-const keywordPattern = /(?<![a-z0-9])agent[\s_-]*teams?(?![a-z0-9])/i
 
 // How the captain verifies tickets: verify is optional, profile checks are
 // listed by ID, and the manifest may carry its own commands for the user to approve.
@@ -215,7 +212,7 @@ export function captainSection({
   return [
     'dsh-agent-teams is this profile’s Agent Teams plugin: it runs a coding goal as a DAG of tickets, one worker per ticket in its own git worktree, verified and merged into an integration branch.',
     'Worker duration and inactivity warnings are diagnostic only. Inspect the ticket before intervening. Use dag_stop(runId,id) to revoke and stop just one worker while other tickets continue. Pending Git or cleanup work retains its slot and workspace even after stop returns; wait for that runner to exit before any retry. Then retry in the retained worktree only after termination is confirmed; when it is unconfirmed, use dag_retry with isolated:true. A stopped attempt cannot submit a late completion.',
-    'A user message that starts with /dag or contains "Agent Teams" (any case, also agent team or AgentTeams) always activates it, and the host then adds a directive for that step. Otherwise use it only when the user explicitly asks for it (teams, 工单团队, ticket DAG) and the work splits into two or more tickets; mentioning, discussing or declining it is not a request, and a single small change is done directly, without dag_run.',
+    'Only an explicit /dag command injects the captain directive. For natural language or a workflow skill such as /auto-dag, use dag_run only when the user explicitly asks to execute with Agent Teams and the work warrants two or more tickets in a DAG. A name or quoted command, a discussion, a refusal, and a request to preview only are not consent to run. Do a small independent change directly unless the user explicitly requests a DAG.',
     'Workflow templates are opt-in. Only use dag_template when the user explicitly selects a template (feature, fix or refactor), for example with ' + templateUsage + '. It drafts ordinary tickets without dispatching. Keep its stages and dependency edges, add repository-specific checks, relevant paths and optional configured presets, then use the normal dag_run approval path if the user requested a run. Do not use a template to replace existing imported ticket dependencies.',
     'Default delegation rule: whenever delegating a fresh, self-contained sub-task (one or a few independent sub-tasks that do not need multi-ticket dependencies, isolated git worktrees, or automated integration checks), prefer dag_preset_subagent over the generic subagent tool so the child runs with a configured agent preset and its bound LLM route (completion notifications and send_message / list_agents work through the host subagent tree). Use subagent_fork only when the child genuinely needs this conversation’s completed turns as inherited context (fork always keeps the parent model and cannot switch presets). Use the generic subagent tool only when no configured preset fits or the user explicitly asks for an unpreset subagent. Reserve dag_run for multi-ticket DAG orchestration.' +
       (presetLines.length ? '\nCurrent agent presets:\n' + presetLines.join('\n') : ''),
@@ -239,7 +236,7 @@ export function captainSection({
     .join('\n')
 }
 
-// The latest user message activates the plugin when it starts with /dag or names Agent Teams anywhere.
+// Only an explicit /dag command in the latest user message injects the captain directive.
 function invocation(messages) {
   const last = [...(messages ?? [])].reverse().find((m) => m?.source?.kind === 'user')
   const text = last?.content?.find((block) => block.type === 'text')?.text?.trim() ?? ''
@@ -247,7 +244,6 @@ function invocation(messages) {
     const goal = text.slice(4).trim()
     return { trigger: 'the /dag command', goal, workflow: parseTemplateCommand(goal) }
   }
-  if (keywordPattern.test(text)) return { trigger: 'the Agent Teams keyword', goal: text }
   return undefined
 }
 
