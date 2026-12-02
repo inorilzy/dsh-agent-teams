@@ -5,6 +5,13 @@ import { normalizeFallbackModels } from './agents.mjs'
 import { globToRegExp } from './selection.mjs'
 import { decodeWorkerReport, normalizeWorkerReport } from './handoffs.mjs'
 import { readWorkerLifecycles } from './lifecycle.mjs'
+import { dispatchForTicket, dispatchPhases, latestDispatches } from './dispatch.mjs'
+
+function sameDispatch(run, ticket, identity) {
+  return identity && identity.runId === run?.runId && identity.ticketId === ticket.id &&
+    identity.attempt === ticket.attempt && identity.childId === ticket.childId &&
+    identity.lease === ticket.lease && ticket.lease !== null
+}
 
 /**
  * The raw ledger arrays that decide what a plan approves: the run row, every
@@ -1032,8 +1039,9 @@ export class RunStore {
     return this.#db.prepare("SELECT createdAt FROM events WHERE type='run_started' ORDER BY rowid LIMIT 1").get().createdAt
   }
 
-  claim(id, { baseSha, childId, path, branch }) {
+  claim(id, { baseSha, childId, path, branch, dispatchVersion }) {
     for (const [field, value] of Object.entries({ baseSha, childId, path, branch })) text(value, field)
+    if (dispatchVersion !== undefined && dispatchVersion !== 1) throw new TypeError('unsupported dispatch version')
     return this.#transaction(() => {
       const run = this.meta()
       if (!run || run.mode !== 'active') return null
@@ -1068,7 +1076,10 @@ export class RunStore {
       this.#db.prepare(`INSERT INTO worker_lifecycle
         (ticketId,lease,attempt,childId,startedAt,lastActivityAt) VALUES (?,?,?,?,?,?)`)
         .run(id, lease, ticket.attempt, childId, now, now)
-      this.#event('claimed', ticket, 'Ticket claimed', { lease, baseSha, childId, path, branch })
+      this.#event('claimed', ticket, 'Ticket claimed', {
+        lease, baseSha, childId, path, branch,
+        ...(dispatchVersion === 1 && { dispatchVersion, runId: run.runId }),
+      })
       return ticket
     })
   }
@@ -1164,6 +1175,46 @@ export class RunStore {
         this.#db.prepare('UPDATE tickets SET message=? WHERE id=?').run(note, id)
       this.#event(confirmed ? 'worker_stopped' : 'worker_stop_unconfirmed',
         { id, attempt: life.attempt }, note, { lease, at: now }, true)
+      return true
+    })
+  }
+
+  // The launch boundary must be committed before calling the host. Missing
+  // acknowledgement then means "unknown", never "safe to launch again".
+  recordDispatch(id, identity, phase, messageId = null) {
+    if (!dispatchPhases.includes(phase) || phase === 'claimed') throw new TypeError('invalid dispatch phase')
+    if (messageId !== null) text(messageId, 'dispatch messageId')
+    return this.#transaction(() => {
+      const ticket = this.get(id), run = this.meta()
+      if (!ticket || run?.mode === 'cancelled' || ticket.status !== 'RUNNING' ||
+          !sameDispatch(run, ticket, identity)) return false
+      const prior = dispatchForTicket(latestDispatches(this.events()), ticket)
+      if (!prior || prior.lease !== ticket.lease) return false
+      const before = dispatchPhases.indexOf(prior.phase), after = dispatchPhases.indexOf(phase)
+      if (after === before) return true
+      if (after !== before + 1) return false
+      this.#event('dispatch_phase', ticket, 'Dispatch ' + phase, { ...identity, phase, messageId })
+      return true
+    })
+  }
+
+  reconcileDispatch(id, identity, { outcome, sourceSha = null, message }) {
+    const target = { not_started: 'PENDING', completion_adopted: 'SUBMITTED', uncertain: 'NEEDS_ATTENTION' }[outcome]
+    if (!target) throw new TypeError('invalid dispatch recovery outcome')
+    text(message, 'dispatch recovery message')
+    if (target === 'SUBMITTED') text(sourceSha, 'submitted sourceSha')
+    return this.#transaction(() => {
+      const ticket = this.get(id), run = this.meta()
+      if (!ticket || ticket.status !== 'RUNNING' || !sameDispatch(run, ticket, identity)) return false
+      if (run.mode === 'cancelled' && target !== 'NEEDS_ATTENTION') return false
+      const prior = dispatchForTicket(latestDispatches(this.events()), ticket)
+      if (!prior || prior.lease !== ticket.lease) return false
+      if (outcome === 'not_started' && !['claimed', 'workspace_ready'].includes(prior.phase)) return false
+      this.#db.prepare('UPDATE tickets SET status=?,lease=?,sourceSha=?,message=? WHERE id=? AND lease=?')
+        .run(target, target === 'PENDING' ? null : ticket.lease, sourceSha, message, id, ticket.lease)
+      this.#event('dispatch_reconciled', ticket, message, { ...identity, outcome, phase: prior.phase })
+      this.#event(target.toLowerCase(), ticket, message,
+        { from: 'RUNNING', to: target, lease: ticket.lease, sourceSha }, target === 'NEEDS_ATTENTION')
       return true
     })
   }

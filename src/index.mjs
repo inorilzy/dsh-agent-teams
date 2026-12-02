@@ -461,7 +461,7 @@ export function apply(ctx, config = {}, { importer = importTickets, reporter = w
         live.delete(childId)
         fallbacks.unregister(childId)
       })
-    return { childId, result, dispose }
+    return { childId, messageId: activation.messageId ?? null, result, dispose }
   }
 
   async function deliver({ parentId, eventId, text }) {

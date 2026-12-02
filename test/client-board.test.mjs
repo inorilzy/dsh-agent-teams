@@ -470,6 +470,16 @@ test('ticket detail defaults to the most urgent ticket and names its neighbours'
   assert.match(text(blocked), /1 张工单需要处理/)
 })
 
+test('dispatch recovery details distinguish uncertain activation from a safe replay', () => {
+  const ticket = { id: 'A', status: 'NEEDS_ATTENTION', dispatch: { phase: 'launch_requested', outcome: 'uncertain' } }
+  const uncertain = boardFor([ticket])
+  const detail = find(uncertain, (n) => n.props['data-dag-detail'] === 'A')
+  assert.match(text(detail), /启动结果待核对，未重复派工/)
+  assert.doesNotMatch(text(detail), /已安全重排/)
+  const safe = boardFor([{ ...ticket, status: 'PENDING', dispatch: { phase: 'workspace_ready', outcome: 'not_started' } }])
+  assert.match(text(safe), /确认未启动，已安全重排/)
+})
+
 test('ticket detail notes files changed outside the declared ones, without treating it as a failure', () => {
   const board = boardFor([
     {

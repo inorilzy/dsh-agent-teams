@@ -21,6 +21,7 @@ import {
 import { runTiming } from './timing.mjs'
 import { repairAgent } from './agents.mjs'
 import { handoffContext, workerReportView } from './handoffs.mjs'
+import { dispatchForTicket, dispatchIdentity, latestDispatches } from './dispatch.mjs'
 
 const hash = (text) => createHash('sha256').update(text).digest('hex')
 const message = (err) => String(err?.message ?? err).slice(-3500)
@@ -584,13 +585,6 @@ export class Coordinator {
         // cannot be detected, and a non-staged run counts as approved.
         trust: { ...ledgerDigest(db), approved: meta.mode !== 'staged' },
       }
-      for (const row of db.tickets()) {
-        if (row.status === 'RUNNING')
-          db.move(row.id, row.lease, 'RUNNING', 'NEEDS_ATTENTION', {
-            message:
-              'Coordinator restarted. Dag retry reconciles the recorded child, worktree and completion commit before takeover.',
-          })
-      }
       try {
         await this._reconcile(run, false)
         this._checkPolicy(run)
@@ -598,6 +592,7 @@ export class Coordinator {
       } catch (err) {
         this._hold(run, err)
       }
+      await this._recoverDispatch(run)
       this.runs.set(file, run)
       this.rememberRun?.(file, meta, db.startedAt())
       return run
@@ -605,6 +600,53 @@ export class Coordinator {
       db?.close()
       owner.close()
       throw err
+    }
+  }
+
+  async _recoverDispatch(run) {
+    const meta = run.db.meta(), states = latestDispatches(run.db.events())
+    for (const row of run.db.tickets().filter((t) => t.status === 'RUNNING')) {
+      const dispatch = dispatchForTicket(states, row), identity = dispatchIdentity(meta.runId, row)
+      if (!dispatch || run.haltError || meta.mode === 'cancelled') {
+        run.db.move(row.id, row.lease, 'RUNNING', 'NEEDS_ATTENTION', {
+          message: 'Coordinator restarted without safe dispatch evidence. Dag retry must reconcile the recorded child before takeover.',
+        })
+        continue
+      }
+      if (['claimed', 'workspace_ready'].includes(dispatch.phase)) {
+        if (run.db.reconcileDispatch(row.id, identity, {
+          outcome: 'not_started',
+          message: 'Recovered a dispatch that never requested activation; queued safely on its frozen base.',
+        })) run.safeChildren.add(row.childId)
+        continue
+      }
+      // A missing session or a missing launch acknowledgement is not evidence
+      // of quiescence. The host adapter must positively confirm a terminal child.
+      let timer, quiet = false
+      try {
+        quiet = await Promise.race([
+          Promise.resolve(this.canRetry({ parentId: meta.parentId, childId: row.childId, cwd: row.path })),
+          new Promise((resolve) => { timer = setTimeout(() => resolve(false), 5000) }),
+        ]) === true
+      } catch {} finally { clearTimeout(timer) }
+      let sourceSha
+      if (quiet) {
+        run.safeChildren.add(row.childId)
+        try { sourceSha = await stampedSource(meta, row) } catch {}
+      }
+      if (sourceSha && run.db.reconcileDispatch(row.id, identity, {
+        outcome: 'completion_adopted', sourceSha,
+        message: 'Recovered the verified completion commit of a confirmed stopped child; waiting for independent integration checks.',
+      })) {
+        await this._recordUndeclared(run, row, sourceSha)
+        continue
+      }
+      run.db.reconcileDispatch(row.id, identity, {
+        outcome: 'uncertain',
+        message: quiet
+          ? 'The previous child is stopped but has no valid completion commit. Inspect the worktree and request dag_retry.'
+          : 'Activation may have started; its stopped state is unconfirmed. No duplicate worker was launched. Reconcile the child or request an isolated retry.',
+      })
     }
   }
 
@@ -863,6 +905,7 @@ export class Coordinator {
     const counts = Object.create(null)
     for (const t of tickets) counts[t.status] = (counts[t.status] ?? 0) + 1
     const workerResults = run.db.workerResults()
+    const dispatches = latestDispatches(run.db.events())
     const undeclared = quietly(() => run.db.undeclaredResults(), new Map())
     const modelRoutes = run.db.modelRoutes()
 
@@ -929,6 +972,7 @@ export class Coordinator {
           title,
           status,
           ...workerReportView(reports.get(id), { id, status, attempt, childId, sourceSha }, m.runId),
+          dispatch: dispatchForTicket(dispatches, { id, attempt, childId }),
           source: source ?? null,
           files: files ?? [],
           // Files the current submitted commit changed outside files: { sourceSha, files }.
@@ -1620,6 +1664,7 @@ export class Coordinator {
       if (this.stopping || this.activeCount >= this.maxWorkers || run.work.size >= run.limit) break
       if (this._presetFull(old.agent)) continue
       const row = run.db.claim(old.id, {
+        dispatchVersion: 1,
         baseSha: base,
         childId,
         path: old.path ?? join(run.root, 'tickets', key),
@@ -1679,8 +1724,11 @@ export class Coordinator {
         { flag: 'wx', mode: 0o600 },
       )
       job.ctrl.signal.throwIfAborted()
-      launching = true
+      const dispatch = dispatchIdentity(m.runId, row)
+      requireValue(run.db.recordDispatch(row.id, dispatch, 'workspace_ready'), 'Stale dispatch before activation')
       job.phase = { stage: 'launch' }
+      requireValue(run.db.recordDispatch(row.id, dispatch, 'launch_requested'), 'Stale dispatch before activation')
+      launching = true
       const launchingTask = Promise.resolve().then(() => this.launch({
         parentId: m.parentId,
         childId: row.childId,
@@ -1709,11 +1757,16 @@ export class Coordinator {
       })
       const handle = await Promise.race([launchingTask, job.interrupted])
       if (handle === workerStopped) throw new Error('Worker stopped during launch; termination not yet confirmed')
-      job.phase = { stage: 'agent' }
-      if (job.ctrl.signal.aborted) await this._disposeWorker(run, row, job, handle)
       let result
       try {
-        result = await Promise.race([handle.result, job.interrupted])
+        const completion = Promise.resolve(handle.result)
+        // Acknowledgement persistence can fail before we await the result.
+        // Keep its rejection observed throughout exact-handle cleanup.
+        completion.catch(() => {})
+        run.db.recordDispatch(row.id, dispatch, 'acknowledged', handle.messageId ?? null)
+        job.phase = { stage: 'agent' }
+        if (job.ctrl.signal.aborted) await this._disposeWorker(run, row, job, handle)
+        result = await Promise.race([completion, job.interrupted])
         if (result === workerStopped) throw new Error('Worker stopped by its captain')
         if (result?.ok) job.completionReport = { detail: result.detail, detailTruncated: result.detailTruncated }
         job.phase = { stage: 'receipt' }
