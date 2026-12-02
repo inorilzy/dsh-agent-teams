@@ -128,7 +128,7 @@ function harness(extra = {}, { commands, importer } = {}) {
   }
 }
 
-test('sixteen tools register cleanly, captain tools bind identity and trusted checks, existing and new root sessions auto-attach', async () => {
+test('seventeen tools register cleanly, captain tools bind identity and trusted checks, existing and new root sessions auto-attach', async () => {
   const h = harness()
   await afterPublication()
   assert.deepEqual(h.calls, [['attach', { cwd: '/repo', parentId: 'root' }]])
@@ -146,6 +146,7 @@ test('sixteen tools register cleanly, captain tools bind identity and trusted ch
       'dag_add',
       'dag_import',
       'dag_usage',
+      'dag_budget_settle',
       'dag_ask',
       'dag_reply',
       'dag_artifact',

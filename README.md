@@ -168,7 +168,11 @@ worker 的完成回复会在 Git 完成提交通过核对后，与 `SUBMITTED` �
 
 | 来源 | spec | 工单 | 依赖 |
 | --- | --- | --- | --- |
-| GitHub | 父 issue（`#1`、`1` 或 issue URL，可用 `repo` 指定 `owner/name`） | 父 issue 的 sub-issues；仓库不支持 sub-issues 时，取正文以 `Part of #1` 开头的 issue | GitHub 原生依赖（blocked-by），以及正文中的 `Blocked by: #n` 行或 `##### Observed request usage
+| GitHub | 父 issue（`#1`、`1` 或 issue URL，可用 `repo` 指定 `owner/name`） | 父 issue 的 sub-issues；仓库不支持 sub-issues 时，取正文以 `Part of #1` 开头的 issue | GitHub 原生依赖（blocked-by），以及正文中的 `Blocked by: #n` 行或 `###### Optional budget admission
+
+Set `budget: {capMicros, perAttemptMicros}` on a run to reserve USD micros before claiming a worker and recheck before launch. This blocks new attempts, not verification or publishing already submitted work. Reservations survive restart. Missing cost never frees a reservation. Once an attempt has stopped and the captain has verified the actual charge, `dag_budget_settle({ runId, id, attempt, actualMicros, reason })` records it and releases any unused reservation. Later priced usage can still increase the observed total. This is admission control, not a guarantee that the provider invoice cannot exceed the cap.
+
+## Observed request usage
 
 `dag_usage({runId, id?, offset?, limit?})` reads the captain's host-observed per-request ledger. A settled DSH assistant-stream event is keyed by child session and durable event sequence, including failed attempts if the host reports them. The ledger records token buckets and the selected route at request start; missing observations remain unknown and cannot alter ticket state. It does not backfill old sessions and is not the provider bill.
 

@@ -545,6 +545,15 @@ function normalizeCheckMeta(raw, profile, used) {
  * defaults carries the profile's integrationMode, selectChecksByFiles and
  * checkMeta; the manifest's own integration / check_meta win over them.
  */
+function normalizeBudget(value) {
+  if (value === undefined) return undefined
+  const { capMicros, perAttemptMicros } = record(value, 'budget')
+  if (!Number.isSafeInteger(capMicros) || !Number.isSafeInteger(perAttemptMicros) ||
+      perAttemptMicros <= 0 || capMicros < perAttemptMicros || capMicros > 1_000_000_000_000)
+    throw new RangeError('budget requires 0 < perAttemptMicros <= capMicros <= 1000000000000')
+  return { capMicros, perAttemptMicros }
+}
+
 export function normalizeManifest(input, checkRegistry = {}, agentRegistry = {}, defaults = {}) {
   record(input, 'manifest')
   record(checkRegistry, 'checkRegistry')
@@ -565,6 +574,7 @@ export function normalizeManifest(input, checkRegistry = {}, agentRegistry = {},
   const checks = planChecks(input.checks, checkRegistry)
   const tickets = normalizeTickets(input.tickets, { ...checkRegistry, ...checks }, agentRegistry)
   checkGraph(tickets, externalInputs)
+  const budget = normalizeBudget(input.budget)
   const usagePrices = normalizePrices(input.usagePrices ?? input.usage_prices)
   const specSnapshot = normalizeSpecSnapshot(input.specSnapshot ?? input.spec_snapshot)
   const integration = normalizeIntegration(input.integration, defaults)
@@ -579,6 +589,7 @@ export function normalizeManifest(input, checkRegistry = {}, agentRegistry = {},
     tickets,
     ...(specSnapshot ? { specSnapshot } : {}),
     ...(usagePrices ? { usagePrices } : {}),
+    ...(budget ? { budget } : {}),
     ...(externalInputs.length ? { externalInputs } : {}),
     ...(Object.keys(checks).length ? { checks } : {}),
     ...(integration.mode !== 'each' || integration.selectChecksByFiles ? { integration } : {}),
@@ -653,6 +664,11 @@ const SCHEMA = `
     lastActivityKind TEXT, softTimeoutAt INTEGER, softTimeoutReason TEXT,
     stopRequestedAt INTEGER, stoppedAt INTEGER, stopError TEXT,
     PRIMARY KEY(ticketId, lease)
+  );
+  CREATE TABLE IF NOT EXISTS budget_reservations (
+    lease TEXT PRIMARY KEY, ticketId TEXT NOT NULL REFERENCES tickets(id), attempt INTEGER NOT NULL,
+    reserved INTEGER NOT NULL, actual INTEGER, reason TEXT, createdAt INTEGER NOT NULL, settledAt INTEGER,
+    UNIQUE(ticketId,attempt)
   );
   CREATE TABLE IF NOT EXISTS worker_usage (
     childId TEXT NOT NULL, seq INTEGER NOT NULL, ticketId TEXT NOT NULL REFERENCES tickets(id),
@@ -1085,6 +1101,8 @@ export class RunStore {
         return null
       const active = this.#db.prepare("SELECT COUNT(*) AS n FROM tickets WHERE status='RUNNING'").get().n
       if (active >= this.workerLimit()) return null
+      const budget = this.budgetStatus(run.manifest.budget)
+      if (budget?.blocked) return null
       const lease = randomUUID()
       const changed = this.#db
         .prepare(
@@ -1103,6 +1121,8 @@ export class RunStore {
       this.#db.prepare(`INSERT INTO worker_lifecycle
         (ticketId,lease,attempt,childId,startedAt,lastActivityAt) VALUES (?,?,?,?,?,?)`)
         .run(id, lease, ticket.attempt, childId, now, now)
+      if (budget) this.#db.prepare('INSERT INTO budget_reservations VALUES (?,?,?,?,NULL,NULL,?,NULL)')
+        .run(lease, id, ticket.attempt, budget.perAttemptMicros, now)
       this.#event('claimed', ticket, 'Ticket claimed', {
         lease, baseSha, childId, path, branch,
         ...(dispatchVersion === 1 && { dispatchVersion, runId: run.runId }),
@@ -1149,6 +1169,54 @@ export class RunStore {
       ? this.#db.prepare(select + ' WHERE ticketId=?' + ordered).all(ticketId, limit, offset)
       : this.#db.prepare(select + ordered).all(limit, offset)
     return rows.map(({ observation, ...row }) => ({ ...row, ...JSON.parse(observation) }))
+  }
+
+  budgetStatus(policy = this.meta()?.manifest.budget) {
+    if (!policy) return null
+    const usage = new Map()
+    for (const row of this.#db.prepare('SELECT lease,observation FROM worker_usage').all()) {
+      const entry = usage.get(row.lease) ?? { observed: 0, unknown: 0 }
+      const cost = JSON.parse(row.observation).cost
+      if (cost === null) entry.unknown++
+      else entry.observed += cost.micros
+      usage.set(row.lease, entry)
+    }
+    const reservations = this.#db.prepare('SELECT * FROM budget_reservations ORDER BY rowid').all().map(r => ({
+      ...r, ...(usage.get(r.lease) ?? { observed: 0, unknown: 0 }),
+    }))
+    let spentMicros = 0, reservedMicros = 0
+    for (const r of reservations) {
+      spentMicros += Math.max(r.actual ?? 0, r.observed)
+      if (r.actual === null) reservedMicros += Math.max(0, r.reserved - r.observed)
+    }
+    return { ...policy, spentMicros, reservedMicros, unsettled: reservations.filter(r => r.actual === null).length,
+      overcommitted: spentMicros + reservedMicros > policy.capMicros,
+      blocked: spentMicros + reservedMicros + policy.perAttemptMicros > policy.capMicros,
+      reservations: reservations.map(({ lease, ...r }) => r) }
+  }
+
+  settleBudget(ticketId, attempt, actualMicros, reason) {
+    if (!Number.isSafeInteger(attempt) || attempt < 1 ||
+        !Number.isSafeInteger(actualMicros) || actualMicros < 0 || actualMicros > 1_000_000_000_000 ||
+        typeof reason !== 'string' || !reason.trim() || reason.length > 500)
+      throw new TypeError('Budget settlement requires attempt, nonnegative actualMicros and a brief evidence reason')
+    return this.#transaction(() => {
+      const r = this.#db.prepare('SELECT * FROM budget_reservations WHERE ticketId=? AND attempt=?').get(ticketId, attempt)
+      if (!r) throw new Error('No reservation for that ticket attempt')
+      const t = this.get(ticketId)
+      if (t.attempt === attempt && t.status === 'RUNNING')
+        throw new Error('Cannot settle a running attempt')
+      const observed = this.#db.prepare('SELECT observation FROM worker_usage WHERE lease=?').all(r.lease)
+        .reduce((n, row) => n + (JSON.parse(row.observation).cost?.micros ?? 0), 0)
+      if (actualMicros < observed) throw new Error('Settlement cannot be below observed priced usage')
+      if (r.actual !== null) {
+        if (r.actual !== actualMicros || r.reason !== reason.trim()) throw new Error('Reservation already settled')
+        return this.budgetStatus()
+      }
+      this.#db.prepare('UPDATE budget_reservations SET actual=?,reason=?,settledAt=? WHERE lease=?')
+        .run(actualMicros, reason.trim(), Date.now(), r.lease)
+      return this.budgetStatus()
+    })
   }
 
   usageSummary() {
