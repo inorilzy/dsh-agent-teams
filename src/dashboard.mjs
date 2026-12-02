@@ -12,6 +12,7 @@ import { dispatchForTicket, latestDispatches } from './dispatch.mjs'
 import { mailboxSummaries, readMailbox } from './mailbox.mjs'
 
 import { specSnapshotSummary } from './spec-snapshot.mjs'
+import { reviewCandidate } from './review-gate.mjs'
 
 const route = '/api/agent-teams.dashboard'
 const noStore = { 'cache-control': 'no-store' }
@@ -318,6 +319,7 @@ export class RunCatalog {
       if (detail)
         selected = {
           ...summaryRow,
+          ...(data.runReview ? { runReview: data.runReview } : {}),
           captain: route?.model ? { provider: route.provider ?? '', model: route.model } : null,
           // The plan review offers the current presets; approval resolves them on the host.
           // Every other mode only reads them to name each ticket's frozen agent.
@@ -399,7 +401,7 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
       .prepare(
         `SELECT mode,diagnostic,ref AS integrationRef,tipSha AS verifiedSha,
         json_extract(manifest, '$.maxWorkers') AS maxWorkers,
-        json_extract(manifest, '$.integration.mode') AS integrationMode FROM run
+        json_extract(manifest, '$.integration.mode') AS integrationMode, CASE WHEN json_type(manifest,'$.reviewGate') IS NOT NULL THEN manifest END AS manifestJson, policyHash FROM run
         WHERE singleton=1 AND runId=? AND parentId=?`,
       )
       .get(entry.runId, entry.parentId)
@@ -412,20 +414,24 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
     )
     const total = Object.values(counts).reduce((sum, n) => sum + n, 0)
     // An end-mode run completes only once the final full check passed at its tip, as in Coordinator#_snapshot.
-    const { integrationMode, ...fields } = run
+    const { integrationMode, manifestJson, policyHash, ...fields } = run
     const finalPending =
       END_MODES.has(integrationMode) &&
       !db
         .prepare("SELECT 1 FROM events WHERE type='final_verified' AND json_extract(details,'$.tipSha')=? LIMIT 1")
         .get(run.verifiedSha)
+    const ready = total > 0 && counts.INTEGRATED === total && !finalPending
+    const runReview = manifestJson ? reviewCandidate(db, { runId: entry.runId, mode: run.mode,
+      tipSha: run.verifiedSha, manifest: JSON.parse(manifestJson), policyHash }, ready) : null
     const result = {
       ...fields,
+      ...(runReview ? { runReview } : {}),
       maxWorkers: Math.min(globalLimit, run.maxWorkers),
       // Kept raw so a later host-limit change re-applies without reopening the ledger.
       rawMaxWorkers: run.maxWorkers ?? null,
       total,
       counts,
-      complete: total > 0 && counts.INTEGRATED === total && !finalPending,
+      complete: ready && (!runReview || runReview.state === 'approved'),
     }
     if (detail) {
       // A ledger from before worktree cleanup has no cleanup columns: not cleaned.
@@ -774,11 +780,14 @@ export function mountApproval(ctx, catalog, coordinator, getLlm = () => undefine
       } catch {
         return new Response('Invalid approval request', { status: 400, headers: noStore })
       }
-      const { key, action, choices, maxWorkers, revision } = body ?? {}
+      const { key, action, choices, maxWorkers, revision, candidateKey, findings } = body ?? {}
+      const review = action === 'review_approve' || action === 'review_changes'
       if (
         typeof key !== 'string' ||
         !/^[0-9a-f]{64}$/.test(key) ||
-        !['approve', 'discard'].includes(action) ||
+        (!review && !['approve', 'discard'].includes(action)) ||
+        (review && (typeof candidateKey !== 'string' || !/^[0-9a-f]{64}$/.test(candidateKey) ||
+          typeof findings !== 'string' || findings.length > 2000)) ||
         (action === 'approve' && !Array.isArray(choices)) ||
         (maxWorkers !== undefined && (!Number.isInteger(maxWorkers) || maxWorkers < 1 || maxWorkers > 32)) ||
         // An old client sends no revision; the coordinator answers with a
@@ -807,7 +816,9 @@ export function mountApproval(ctx, catalog, coordinator, getLlm = () => undefine
                 ...(maxWorkers !== undefined && { maxWorkers }),
                 ...(revision !== undefined && { revision }),
               })
-            : await coordinator.discard(entry.file)
+            : review
+              ? await coordinator.review(entry.file, candidateKey, action === 'review_approve' ? 'approved' : 'changes_requested', findings)
+              : await coordinator.discard(entry.file)
         return Response.json(snapshot, { headers: noStore })
       } catch (error) {
         const message = displayDiagnostic(error?.message) || 'Approval failed'

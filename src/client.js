@@ -1461,6 +1461,51 @@ window.__ModuleLoader__.load({
       )
     }
 
+    function RunReviewGate({ run, refresh }) {
+      const [findings, setFindings] = useState('')
+      const [busy, setBusy] = useState(false)
+      const [error, setError] = useState('')
+      const review = run.runReview
+      async function decide(action) {
+        setBusy(true)
+        setError('')
+        try {
+          const r = await fetch('api/agent-teams.approve', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'x-dsh-agent-teams': '1' },
+            body: JSON.stringify({ key: run.key, action, candidateKey: review.key, findings }),
+          })
+          if (!r.ok) {
+            const raw = (await r.text()).trim()
+            let details = raw
+            try { details = JSON.parse(raw).message ?? raw } catch {}
+            if (r.status === 409) refresh()
+            throw new Error(details || 'HTTP ' + r.status)
+          }
+          refresh()
+        } catch (e) { setError(e.message) }
+        finally { setBusy(false) }
+      }
+      const blocked = busy || run.attached === false || run.mode !== 'active'
+      return h('section', { className: 'dtd-section', 'data-dag-final-review': '' },
+        h('h3', null, 'Final acceptance review'),
+        h('p', null, review.state === 'pending' ? 'Checks finished. Owner review is required.'
+          : review.state === 'approved' ? 'Accepted by the owner.'
+          : 'Changes requested. Submit fixes as new tickets.'),
+        h('p', null, 'Commit ', h('code', { title: review.commit }, review.commit.slice(0,12)),
+          ' · Requirements ', h('code', { title: review.specHash }, review.specHash.slice(0,12))),
+        review.state === 'pending' ?
+          h('div', null,
+            h('textarea', { 'aria-label': 'Review findings', maxLength: 2000, value: findings,
+              onChange: event => setFindings(event.target.value) }),
+            h('button', { type: 'button', disabled: blocked, onClick: () => decide('review_approve') }, 'Accept this commit'),
+            h('button', { type: 'button', disabled: blocked || !findings.trim(),
+              onClick: () => decide('review_changes') }, 'Request changes'))
+          : review.findings && h('p', null, review.findings),
+        error && h('p', { role: 'alert' }, error),
+      )
+    }
+
     function RunProgress({ run, compact, openChild }) {
       const [filter, setFilter] = useState('all')
       const byId = new Map(run.tickets.map((t) => [t.id, t]))
@@ -3037,6 +3082,8 @@ window.__ModuleLoader__.load({
           (selected.mode === 'staged'
             ? h(PlanReview, { run: selected, key: selected.key, refresh: () => void refresh.current?.() })
             : h(RunProgress, { run: selected, key: selected.key, compact: Boolean(sessionId), openChild })),
+        selected?.runReview?.key && h(RunReviewGate, { run: selected, key: selected.runReview.key,
+          refresh: () => void refresh.current?.() }),
         data?.runs.length > 0 && !selected && !error && h('p', { role: 'status' }, '正在读取所选运行…'),
       )
     }

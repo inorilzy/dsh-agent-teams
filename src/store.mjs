@@ -11,6 +11,7 @@ import { normalizeSpecSnapshot } from './spec-snapshot.mjs'
 import { artifactId, artifactRunLimit } from './artifacts.mjs'
 import { normalizeContextInputs } from './context-inputs.mjs'
 import { estimate, normalizePrices, normalizeUsage, usageSummary } from './usage-ledger.mjs'
+import { normalizeReviewGate, reviewCandidate } from './review-gate.mjs'
 
 function sameDispatch(run, ticket, identity) {
   return identity && identity.runId === run?.runId && identity.ticketId === ticket.id &&
@@ -575,6 +576,7 @@ export function normalizeManifest(input, checkRegistry = {}, agentRegistry = {},
   const tickets = normalizeTickets(input.tickets, { ...checkRegistry, ...checks }, agentRegistry)
   checkGraph(tickets, externalInputs)
   const budget = normalizeBudget(input.budget)
+  const reviewGate = normalizeReviewGate(input.reviewGate ?? input.review_gate)
   const usagePrices = normalizePrices(input.usagePrices ?? input.usage_prices)
   const specSnapshot = normalizeSpecSnapshot(input.specSnapshot ?? input.spec_snapshot)
   const integration = normalizeIntegration(input.integration, defaults)
@@ -590,6 +592,7 @@ export function normalizeManifest(input, checkRegistry = {}, agentRegistry = {},
     ...(specSnapshot ? { specSnapshot } : {}),
     ...(usagePrices ? { usagePrices } : {}),
     ...(budget ? { budget } : {}),
+    ...(reviewGate ? { reviewGate } : {}),
     ...(externalInputs.length ? { externalInputs } : {}),
     ...(Object.keys(checks).length ? { checks } : {}),
     ...(integration.mode !== 'each' || integration.selectChecksByFiles ? { integration } : {}),
@@ -664,6 +667,10 @@ const SCHEMA = `
     lastActivityKind TEXT, softTimeoutAt INTEGER, softTimeoutReason TEXT,
     stopRequestedAt INTEGER, stoppedAt INTEGER, stopError TEXT,
     PRIMARY KEY(ticketId, lease)
+  );
+  CREATE TABLE IF NOT EXISTS review_decisions (
+    candidateKey TEXT PRIMARY KEY, verdict TEXT NOT NULL, reviewer TEXT NOT NULL,
+    findings TEXT NOT NULL, createdAt INTEGER NOT NULL
   );
   CREATE TABLE IF NOT EXISTS budget_reservations (
     lease TEXT PRIMARY KEY, ticketId TEXT NOT NULL REFERENCES tickets(id), attempt INTEGER NOT NULL,
@@ -1537,7 +1544,7 @@ export class RunStore {
         run.mode !== 'cancelled' &&
         !this.#db.prepare("SELECT 1 FROM tickets WHERE status != 'INTEGRATED' LIMIT 1").get()
       ) {
-        this.#event('run_completed', null, 'All tickets integrated at ' + landedSha, { landedSha }, true)
+        this.#announceRunResult(landedSha, false)
       }
       return true
     })
@@ -1556,14 +1563,63 @@ export class RunStore {
       this.#event('final_verified', null, 'Final checks passed at ' + tipSha, { ...details, tipSha })
       if (run.tipSha !== tipSha || this.#db.prepare("SELECT 1 FROM tickets WHERE status != 'INTEGRATED' LIMIT 1").get())
         return false
-      this.#event(
-        'run_completed',
-        null,
-        'All tickets integrated and the final checks passed at ' + tipSha,
-        { landedSha: tipSha, finalVerified: true },
-        true,
-      )
+      this.#announceRunResult(tipSha, true)
       return true
+    })
+  }
+
+  #reviewReady(run) {
+    return !this.#db.prepare("SELECT 1 FROM tickets WHERE status != 'INTEGRATED' LIMIT 1").get() &&
+      (!END_MODES.has(integrationOf(run.manifest).mode) || this.finalVerified(run.tipSha))
+  }
+
+  reviewStatus() {
+    const run = this.meta()
+    return run?.manifest.reviewGate ? reviewCandidate(this.#db, run, this.#reviewReady(run)) : null
+  }
+
+  #announceRunResult(tipSha, finalVerified) {
+    const run = this.meta()
+    const review = this.reviewStatus()
+    if (run.manifest.reviewGate && review?.state !== 'approved') {
+      if (review?.state === 'pending' && !this.#db.prepare(
+        "SELECT 1 FROM events WHERE type='run_review_pending' AND json_extract(details,'$.key')=?",
+      ).get(review.key)) this.#event('run_review_pending', null,
+        'Checks finished; this run is waiting for the owner review of ' + tipSha + ' in the dashboard.', review, true)
+      return
+    }
+    if (review?.key && this.#db.prepare(
+      "SELECT 1 FROM events WHERE type='run_completed' AND json_extract(details,'$.reviewKey')=?",
+    ).get(review.key)) return
+    this.#event('run_completed', null, finalVerified
+      ? 'All tickets integrated and the final checks passed at ' + tipSha
+      : 'All tickets integrated at ' + tipSha, {
+        landedSha: tipSha, ...(finalVerified && { finalVerified: true }), ...(review?.key && { reviewKey: review.key }),
+      }, true)
+  }
+
+  recordRunReview(key, verdict, findings) {
+    if (typeof key !== 'string' || !/^[0-9a-f]{64}$/.test(key) ||
+        !['approved', 'changes_requested'].includes(verdict) || typeof findings !== 'string' ||
+        findings.length > 2000 || (verdict === 'changes_requested' && !findings.trim()))
+      throw new TypeError('Invalid run review decision')
+    return this.#transaction(() => {
+      const run = this.meta()
+      const candidate = this.reviewStatus()
+      if (run?.mode !== 'active' || candidate?.key !== key)
+        throw Object.assign(new Error('Review candidate changed; inspect the current commit and requirements'), { code: 'stale-review' })
+      if (candidate.state !== 'pending') {
+        if (candidate.state === verdict && candidate.findings === findings.trim()) return candidate
+        throw new Error('Candidate already reviewed; submit any fixes as new tickets')
+      }
+      this.#db.prepare('INSERT INTO review_decisions VALUES (?,?,?,?,?)')
+        .run(key, verdict, 'authenticated-owner', findings.trim(), Date.now())
+      const reviewed = this.reviewStatus()
+      this.#event('run_review_decided', null,
+        verdict === 'approved' ? 'Owner approved final run review' : 'Owner requested changes before final acceptance',
+        reviewed, verdict === 'changes_requested')
+      if (verdict === 'approved') this.#announceRunResult(run.tipSha, this.finalVerified(run.tipSha))
+      return reviewed
     })
   }
 

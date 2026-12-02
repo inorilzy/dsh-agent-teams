@@ -924,9 +924,11 @@ export class Coordinator {
     const mailbox = run.db.mailbox.summaries()
     const artifacts = run.db.integratedArtifacts()
     const contextByTicket = latestContextInputs(run.db.events())
+    const runReview = run.db.reviewStatus()
     return {
       runId: m.runId,
       ...(artifacts.length ? { artifacts } : {}),
+      ...(runReview ? { runReview } : {}),
       specId: m.manifest.specId,
       usage: run.db.usageSummary(),
       ...(m.manifest.budget ? { budget: run.db.budgetStatus(m.manifest.budget) } : {}),
@@ -934,7 +936,8 @@ export class Coordinator {
       mode: m.mode,
       // An end-mode run completes only once the final full check passed at its tip.
       complete:
-        tickets.every((t) => t.status === 'INTEGRATED') && (!endMode(m.manifest) || run.db.finalVerified(m.tipSha)),
+        tickets.every((t) => t.status === 'INTEGRATED') && (!endMode(m.manifest) || run.db.finalVerified(m.tipSha)) &&
+        (!runReview || runReview.state === 'approved'),
       // The settings frozen at dag_run, not the live profile.
       integration: integrationOf(m.manifest),
       // Live progress for the final full check or its bisection.
@@ -1479,6 +1482,19 @@ export class Coordinator {
    * @param file - the run ledger the board selected.
    * @returns the cancelled run snapshot.
    */
+  async review(file, candidateKey, verdict, findings) {
+    const run = this.runs.get(file)
+    requireValue(run, 'Open the captain conversation of this run first')
+    await serial(run, async () => {
+      this._checkLedger(run)
+      this._checkPolicy(run)
+      await this._trustedTip(run)
+      run.db.recordRunReview(candidateKey, verdict, findings)
+    })
+    this._wake(run)
+    return this._snapshot(run)
+  }
+
   async discard(file) {
     const run = this.runs.get(file)
     requireValue(run, 'Open the captain conversation of this run first')
@@ -1527,7 +1543,7 @@ export class Coordinator {
       for (const e of run.db.pendingNotifications()) {
         if (this.stopping) break
         let review = ''
-        if (e.type === 'run_completed' && this.reviewOnComplete) {
+        if (e.type === 'run_completed' && this.reviewOnComplete && !m.manifest.reviewGate) {
           const first = run.db.events().find((x) => x.type === 'run_completed')
           review = reviewText(m, first?.id === e.eventId)
         }

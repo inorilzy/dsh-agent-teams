@@ -168,7 +168,11 @@ worker 的完成回复会在 Git 完成提交通过核对后，与 `SUBMITTED` �
 
 | 来源 | spec | 工单 | 依赖 |
 | --- | --- | --- | --- |
-| GitHub | 父 issue（`#1`、`1` 或 issue URL，可用 `repo` 指定 `owner/name`） | 父 issue 的 sub-issues；仓库不支持 sub-issues 时，取正文以 `Part of #1` 开头的 issue | GitHub 原生依赖（blocked-by），以及正文中的 `Blocked by: #n` 行或 `###### Optional budget admission
+| GitHub | 父 issue（`#1`、`1` 或 issue URL，可用 `repo` 指定 `owner/name`） | 父 issue 的 sub-issues；仓库不支持 sub-issues 时，取正文以 `Part of #1` 开头的 issue | GitHub 原生依赖（blocked-by），以及正文中的 `Blocked by: #n` 行或 `####### Optional final acceptance review
+
+Set `review_gate: true` (or `{mode: 'owner'}`) on the run. After all integration and applicable checks pass, the dashboard displays the exact commit and requirement hash. The authenticated owner can accept that candidate or request changes with findings; worker/captain tools cannot submit the decision. Add fixes through the existing ticket path. A changed commit or plan requires a fresh review, and restarting does not clear the waiting state. This is a final owner gate, not an automatic AI reviewer or GitHub approval rule.
+
+## Optional budget admission
 
 Set `budget: {capMicros, perAttemptMicros}` on a run to reserve USD micros before claiming a worker and recheck before launch. This blocks new attempts, not verification or publishing already submitted work. Reservations survive restart. Missing cost never frees a reservation. Once an attempt has stopped and the captain has verified the actual charge, `dag_budget_settle({ runId, id, attempt, actualMicros, reason })` records it and releases any unused reservation. Later priced usage can still increase the observed total. This is admission control, not a guarantee that the provider invoice cannot exceed the cap.
 
