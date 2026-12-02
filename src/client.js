@@ -224,17 +224,16 @@ window.__ModuleLoader__.load({
 .dtd-steps li {flex:1;min-width:0;text-align:center;padding-top:.3rem;border-top:3px solid var(--dtd-idle);opacity:.7;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .dtd-steps [data-state=done] {border-color:var(--dtd-done);opacity:1}
 .dtd-steps [data-state=current] {border-color:var(--dtd-work);opacity:1;font-weight:600}
-.dtd-steps [data-state=current] {border-top-color:transparent;background:linear-gradient(90deg,transparent,rgba(255,255,255,.7),transparent) -70% 0/40% 3px no-repeat border-box,linear-gradient(var(--dtd-work),var(--dtd-work)) 0 0/100% 3px no-repeat border-box;animation:dtd-sweep 1.4s linear infinite}
-.dtd-steps [data-dag-step=agent][data-state=current] {position:relative;border-top:0;padding-top:calc(.3rem + 3px);background:none;animation:none}
-.dtd-agent-sweep {position:absolute;inset:0 0 auto;height:6px;overflow:hidden;border-radius:3px;background:#18718f;pointer-events:none}
-.dtd-steps [data-agent-motion=active] .dtd-agent-sweep {background:#104663}
-.dtd-steps [data-agent-motion=active] .dtd-agent-sweep::before,.dtd-steps [data-agent-motion=active] .dtd-agent-sweep::after {content:"";position:absolute;inset:0;animation:dtd-agent-dash .8s linear infinite}
-.dtd-agent-sweep::before {background:linear-gradient(90deg,transparent 24%,#38dfff 55%,#e4fdff 77%,transparent 88%)}
-.dtd-steps [data-agent-motion=active] .dtd-agent-sweep::after {background:linear-gradient(90deg,transparent 62%,#27bbff 71%,#bdffff 82%,transparent 90%);animation-delay:-.29s}
-@keyframes dtd-agent-dash {from {transform:translateX(-93%)} to {transform:translateX(78%)}}
+.dtd-steps [data-state=current][data-stage-motion] {position:relative;border-top:0;padding-top:calc(.3rem + 3px);background:none;animation:none}
+.dtd-stage-sweep {position:absolute;inset:0 0 auto;height:6px;overflow:hidden;border-radius:3px;background:#18718f;pointer-events:none}
+.dtd-steps [data-stage-motion=active] .dtd-stage-sweep {background:#104663}
+.dtd-steps [data-stage-motion=active] .dtd-stage-sweep::before,.dtd-steps [data-stage-motion=active] .dtd-stage-sweep::after {content:"";position:absolute;inset:0;animation:dtd-stage-dash .8s linear infinite}
+.dtd-stage-sweep::before {background:linear-gradient(90deg,transparent 24%,#38dfff 55%,#e4fdff 77%,transparent 88%)}
+.dtd-steps [data-stage-motion=active] .dtd-stage-sweep::after {background:linear-gradient(90deg,transparent 62%,#27bbff 71%,#bdffff 82%,transparent 90%);animation-delay:-.29s}
+@keyframes dtd-stage-dash {from {transform:translateX(-93%)} to {transform:translateX(78%)}}
 @media (prefers-reduced-motion:reduce) {
-  .dtd-steps [data-agent-motion=active] .dtd-agent-sweep {background:#18718f}
-  .dtd-steps [data-agent-motion=active] .dtd-agent-sweep::before,.dtd-steps [data-agent-motion=active] .dtd-agent-sweep::after {animation:none;content:none}
+  .dtd-steps [data-stage-motion=active] .dtd-stage-sweep {background:#18718f}
+  .dtd-steps [data-stage-motion=active] .dtd-stage-sweep::before,.dtd-steps [data-stage-motion=active] .dtd-stage-sweep::after {animation:none;content:none}
 }
 .dtd-spin {flex:none;width:.8rem;height:.8rem;fill:none;stroke-width:1.8;stroke-linecap:round;animation:dtd-rotate .8s linear infinite}
 .dtd-spin-track {fill:none;stroke:color-mix(in srgb,var(--dtd-work) 25%,transparent);stroke-width:1.8}
@@ -244,7 +243,7 @@ window.__ModuleLoader__.load({
 .dtd-canvas .dtd-status,.dtd-canvas .dtd-spin {position:static;inset:auto;pointer-events:none;width:1em;height:1em}.dtd-canvas .dtd-status path {stroke:inherit;stroke-width:inherit;opacity:1}
 @keyframes dtd-rotate {to {transform:rotate(360deg)}}
 @keyframes dtd-sweep {from {background-position:-70% 0,0 0} to {background-position:170% 0,0 0}}
-@media (prefers-reduced-motion:reduce) {.dtd-spin,.dtd-steps [data-state=current],.dtd-bar[data-dag-final-pending=true] [data-dag-segment=done] {animation:none}}
+@media (prefers-reduced-motion:reduce) {.dtd-spin,.dtd-bar[data-dag-final-pending=true] [data-dag-segment=done] {animation:none}}
 .dtd-steps [data-state=skipped] {border-color:var(--dtd-blocked);opacity:1}
 .dtd-detail .dtd-run-head strong {font-size:.96rem}
 .dtd-panel .dtd-preset:not(.dtd-rule) {border:1px solid color-mix(in srgb,currentColor 16%,transparent);border-radius:.55rem;padding:.5rem .75rem}
@@ -2054,23 +2053,26 @@ window.__ModuleLoader__.load({
       cleanup: '清理',
     }
 
-    // Live phase is only known for attached in-flight tickets; otherwise the
-    // stepper is either done up to integration or untouched. The last step
-    // follows the ticket's recorded worktree cleanup.
+    // Animate only observed work. An integrated ticket can still be cleaning up.
+    // Without a live phase, preserve terminal states without inventing activity.
     function stepStates(ticket) {
       const order = Object.keys(stages)
       const live = ['RUNNING', 'SUBMITTED', 'PUBLISHING'].includes(ticket.status)
       // A merge-train car is at the verify step while its train checks.
-      const at = ticket.livePhase?.stage === 'train' ? 'verify' : ticket.livePhase?.stage
+      const phase = ticket.livePhase?.stage
+      const at = phase === 'train' || phase === 'worker' ? 'verify' : phase
       const current = live ? order.indexOf(at) : -1
+      const cleaning = ticket.status === 'INTEGRATED' && phase === 'cleanup'
       return order.map((stage, i) => [
         stage,
         stage === 'cleanup'
-          ? ticket.cleanup === 'cleaned'
-            ? 'done'
-            : ticket.cleanup === 'skipped'
-              ? 'skipped'
-              : 'todo'
+          ? cleaning
+            ? 'current'
+            : ticket.cleanup === 'cleaned'
+              ? 'done'
+              : ticket.cleanup === 'skipped'
+                ? 'skipped'
+                : 'todo'
           : ticket.status === 'INTEGRATED' || i < current
             ? 'done'
             : i === current
@@ -2111,8 +2113,9 @@ window.__ModuleLoader__.load({
       const life = ticket.workerLifecycle
       const inactive = life?.softTimeoutReason === 'inactivity' && life.softTimeoutAt != null &&
         (life.lastActivityAt == null || life.lastActivityAt <= life.softTimeoutAt)
-      const executionActive = ticket.status === 'RUNNING' && !inactive && life?.stopRequestedAt == null &&
-        ticket.blocker !== 'unanswered-question' && ticket.blocker !== 'stop-unconfirmed'
+      const stageWaiting = ticket.livePhase?.queuedForCheck || ticket.blocker === 'check-capacity' ||
+        (ticket.livePhase?.stage === 'agent' && (inactive || life?.stopRequestedAt != null ||
+          ticket.blocker === 'unanswered-question' || ticket.blocker === 'stop-unconfirmed'))
       const upstream = ticket.dependsOn.length
         ? '上游 ' +
           ticket.dependsOn.join('、') +
@@ -2159,17 +2162,15 @@ window.__ModuleLoader__.load({
                 key: stage,
                 'data-dag-step': stage,
                 'data-state': state,
-                'data-agent-motion': stage === 'agent' && state === 'current'
-                  ? executionActive ? 'active' : 'static'
-                  : undefined,
+                'data-stage-motion': state === 'current' ? (stageWaiting ? 'static' : 'active') : undefined,
                 'aria-current': state === 'current' ? 'step' : undefined,
                 title:
                   stage === 'cleanup' && state === 'skipped'
                     ? stages[stage] + ' · 已跳过：' + (ticket.cleanupReason || '未说明')
                     : stages[stage],
               },
-              stage === 'agent' && state === 'current' &&
-                h('span', { className: 'dtd-agent-sweep', 'aria-hidden': true }),
+              state === 'current' &&
+                h('span', { className: 'dtd-stage-sweep', 'aria-hidden': true }),
               stepLabels[stage],
             ),
           ),
@@ -3008,6 +3009,7 @@ window.__ModuleLoader__.load({
           failures = 0,
           settled = false,
           staged = false,
+          cleanupPending = false,
           cursor = null,
           cursorKey = '',
           initialized = 0,
@@ -3018,7 +3020,7 @@ window.__ModuleLoader__.load({
           const timeout = setTimeout(() => active?.abort(), 12000)
           try {
             const options = { signal: active.signal, cache: 'no-store' }
-            if (!force && eventPolling && !staged && key && key === cursorKey && cursor &&
+            if (!force && eventPolling && !staged && !cleanupPending && key && key === cursorKey && cursor &&
                 Date.now() - initialized < 12000) {
               const changes = await fetch(dashboardUrl(key, sessionId, cursor), options)
               if (disposed) return null
@@ -3061,7 +3063,8 @@ window.__ModuleLoader__.load({
             failures = 0
             if (key !== target.current) return tabPollMs
             const selected = view.selected?.key ?? ''
-            settled = Boolean(view.selected?.complete || view.selected?.mode === 'cancelled')
+            cleanupPending = Boolean(view.selected?.cleanupPending)
+            settled = Boolean((view.selected?.complete && !cleanupPending) || view.selected?.mode === 'cancelled')
             staged = view.selected?.mode === 'staged'
             cursor = view.selected?.eventCursor ?? null
             cursorKey = selected

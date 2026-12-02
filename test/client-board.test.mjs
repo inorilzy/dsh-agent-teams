@@ -649,8 +649,8 @@ test('only active execution shows the double sweep', () => {
   const state = (ticket) => {
     const root = boardFor([{ id: 'A', status: 'RUNNING', livePhase: { stage: 'agent' }, ...ticket }])
     const step = find(root, (n) => n.props['data-dag-step'] === 'agent')
-    return [step.props['data-agent-motion'], step.props['aria-current'],
-      step.children.some((n) => n?.props?.className === 'dtd-agent-sweep')]
+    return [step.props['data-stage-motion'], step.props['aria-current'],
+      step.children.some((n) => n?.props?.className === 'dtd-stage-sweep')]
   }
   assert.deepEqual(state({}), ['active', 'step', true])
   assert.deepEqual(state({ workerLifecycle: life }), ['static', 'step', true])
@@ -662,6 +662,23 @@ test('only active execution shows the double sweep', () => {
     { livePhase: { stage: 'verify' } }]) {
     assert.deepEqual(state(ticket), [undefined, undefined, false])
   }
+})
+
+test('each live stage sweeps in turn, including cleanup and both verification modes', () => {
+  const cases = [
+    ['worktree', 'RUNNING'], ['launch', 'RUNNING'], ['agent', 'RUNNING'], ['receipt', 'RUNNING'],
+    ['merge', 'SUBMITTED'], ['verify', 'SUBMITTED'], ['train', 'SUBMITTED', 'verify'],
+    ['worker', 'SUBMITTED', 'verify'], ['publish', 'PUBLISHING'], ['cleanup', 'INTEGRATED'],
+  ]
+  for (const [stage, status, step = stage] of cases) {
+    const root = boardFor([{ id: 'A', status, livePhase: { stage } }])
+    const steps = findAll(root, (n) => n.props['data-dag-step'] !== undefined)
+    assert.deepEqual(steps.filter((n) => n.props['data-stage-motion'] === 'active')
+      .map((n) => n.props['data-dag-step']), [step])
+    assert.equal(steps.find((n) => n.props['data-dag-step'] === step).props['aria-current'], 'step')
+  }
+  const waiting = boardFor([{ id: 'A', status: 'SUBMITTED', livePhase: { stage: 'verify', queuedForCheck: true } }])
+  assert.equal(find(waiting, (n) => n.props['data-dag-step'] === 'verify').props['data-stage-motion'], 'static')
 })
 
 test('integrated and waiting tickets show a fully done or untouched stepper', () => {
@@ -2167,6 +2184,19 @@ test('a 404 for a pinned run stops polling', async () => {
   await settle()
   assert.equal(host.pending().length, 0)
   assert.ok(host.indexed.some(([at, v]) => at === ERROR && /不可用/.test(v)))
+})
+
+test('a completed run still refreshes promptly while cleanup is pending', async () => {
+  const host = pollingTab([
+    answer(200, snapshot({ complete: true, cleanupPending: true })),
+    answer(200, snapshot({ complete: true })),
+  ])
+  await settle()
+  const pending = host.next()
+  assert.equal(pending.ms, 2000)
+  await pending.fn()
+  await settle()
+  assert.equal(host.next().ms, 30000)
 })
 
 test('a settled run polls every 30 seconds', async () => {
