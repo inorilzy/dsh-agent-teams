@@ -1352,7 +1352,11 @@ export class Coordinator {
   _cleanupDue(run, rows) {
     if (!this.autoCleanup || !rows.length || !rows.every((t) => t.status === 'INTEGRATED')) return false
     if (!rows.some((t) => !t.cleanup) || run.db.pendingNotifications().length) return false
-    return run.db.events().some((e) => e.type === 'run_completed')
+    const m = run.db.meta()
+    const review = run.db.reviewStatus()
+    if (m.manifest.reviewGate && review?.state !== 'approved') return false
+    return run.db.events().some((e) => e.type === 'run_completed' &&
+      e.details?.landedSha === m.tipSha && (!review || e.details?.reviewKey === review.key))
   }
 
   // Only the ledger's own path and branch of an INTEGRATED ticket in a run

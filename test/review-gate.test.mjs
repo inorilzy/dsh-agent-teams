@@ -1,3 +1,4 @@
+import { Coordinator } from '../src/coordinator.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -10,6 +11,10 @@ import { captureSpecSnapshot } from '../src/spec-snapshot.mjs'
 test('owner review binds the final tip and requirements and reopens after appended fixes', t => {
   const root = mkdtempSync(join(tmpdir(), 'dsh-review-')), file = join(root, 'state.sqlite')
   let db = new RunStore(file)
+  const cleanupDue = () => Coordinator.prototype._cleanupDue.call({ autoCleanup: true }, { db }, db.tickets())
+  const acknowledge = () => {
+    for (const item of db.pendingNotifications()) db.ackNotification(item.eventId)
+  }
   t.after(() => { db.close(); rmSync(root, { recursive: true, force: true }) })
   const snapshot = captureSpecSnapshot('spec.md', 'original requirement')
   db.init({ runId: 'r', repo: { root, commonDir: root }, ref: 'ref', baseSha: 'base',
@@ -49,8 +54,22 @@ test('owner review binds the final tip and requirements and reopens after append
   assert.notEqual(next.key, review.key)
   assert.throws(() => db.recordRunReview(review.key, 'approved', ''), /candidate changed/)
   const result = db.recordRunReview(next.key, 'approved', 'reviewed')
+  assert.equal(cleanupDue(), false, 'wait for completion delivery')
+  acknowledge()
+  assert.equal(cleanupDue(), true)
+  assert.equal(db.recordCleanup('A', 'cleaned'), true)
+  assert.equal(db.recordCleanup('B', 'cleaned'), true)
+  db.append(normalizeAppend([{ id: 'C', title: 'New work', dependsOn: ['B'] }]), { policyHash: 'policy', limit: 20 })
+  finish('C', 'second', 'third')
+  assert.equal(db.completeRun('third'), true)
+  assert.equal(db.reviewStatus().state, 'pending')
+  acknowledge()
+  assert.equal(cleanupDue(), false, 'historical completion cannot release cleanup')
+  db.recordRunReview(db.reviewStatus().key, 'approved', '')
+  assert.equal(cleanupDue(), false)
+  acknowledge()
+  assert.equal(cleanupDue(), true)
   assert.equal(result.commit, 'second')
-  assert.equal(db.recordRunReview(next.key, 'approved', 'reviewed').state, 'approved')
-  assert.equal(db.events().filter(e => e.type === 'run_completed').length, 1)
+  assert.equal(db.events().filter(e => e.type === 'run_completed').length, 2)
   assert.equal(readLedger(file, { runId: 'r', parentId: 'cap' }, false, 16).complete, true)
 })
