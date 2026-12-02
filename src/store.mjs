@@ -1056,7 +1056,10 @@ export class RunStore {
       record(details, 'model route event')
       if (!['initial', 'fallback'].includes(details.phase)) throw new TypeError('invalid model route phase')
       const route = executionRoute(details.route)
-      const from = details.from ? executionRoute(details.from) : null
+      // A host-default route can be unresolved until the first fallback. Its
+      // empty inherited placeholder must not discard the known target route.
+      const from = typeof details.from?.model === 'string' && details.from.model.trim()
+        ? executionRoute(details.from) : null
       const reason = String(details.reason ?? '').slice(0, 600)
       const skipped = (Array.isArray(details.skipped) ? details.skipped : []).map((item) => ({
         ...executionRoute(item), reason: String(item.reason ?? '').slice(0, 300),

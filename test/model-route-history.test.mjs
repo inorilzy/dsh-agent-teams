@@ -72,6 +72,29 @@ test('route history is durable, attempt-fenced, and identical in live and read-o
   assert.equal(db.recordModelRoute('A', identity(second), switched), false)
 })
 
+test('fallback with an unknown inherited source still records the known target route', (t) => {
+  const root = directory(t), db = new RunStore(join(root, 'state.sqlite'))
+  t.after(() => db.close())
+  db.init({
+    runId: 'routes', parentId: 'captain', repo: { root, commonDir: join(root, '.git') },
+    ref: 'refs/heads/integration/routes', baseSha: 'base', policyHash: 'policy',
+    manifest: normalizeManifest({ spec_id: 'routes', tickets: [{ id: 'A', title: 'A' }] }),
+  })
+  const row = db.claim('A', assignment('inherited-child'))
+  assert.equal(db.recordModelRoute('A', identity(row), {
+    phase: 'fallback', from: { provider: '', model: '', reasoningEffort: '', inherited: true },
+    route: backup, reason: 'Host default could not be observed before fallback',
+  }), true)
+  const saved = db.modelRoutes().get('A')
+  assert.deepEqual(saved.effectiveRoute, backup)
+  assert.equal(saved.routeHistory[0].from, null)
+  assert.equal(saved.routeHistory[0].phase, 'fallback')
+  assert.throws(() => db.recordModelRoute('A', identity(row), {
+    phase: 'fallback', route: { model: '' },
+  }), /non-empty/)
+  assert.equal(db.modelRoutes().get('A').routeHistory.length, 1)
+})
+
 test('Coordinator wires a fenced route callback and preserves live/read-only parity after cancellation and reopening', async (t) => {
   const cwd = directory(t)
   const git = (...args) => execFileSync('git', args, { cwd, encoding: 'utf8', env: {
