@@ -1137,9 +1137,9 @@ test('plan review: named members with their tasks and model, compact task list, 
   assert.match(text(find(block, (n) => n.props.className === 'dtd-member-head')), /成员.*负责任务.*模型.*推理强度/)
   assert.doesNotMatch(text(members[0]), /implementer/, 'members show their name, not the preset ID')
   const field = (label) => find(review, (n) => n.props['aria-label'] === label)
-  assert.equal(field('实现者 的模型').props.value, JSON.stringify(['acme', 'deep-2']))
+  assert.equal(field('实现者 的模型').props['data-dag-model-value'], JSON.stringify(['acme', 'deep-2']))
   assert.equal(field('实现者 的推理强度').props.value, 'high')
-  assert.equal(field('文档员 的模型').props.value, '')
+  assert.equal(field('文档员 的模型').props['data-dag-model-value'], '')
   assert.equal(field('批量修改模型'), undefined, 'the bulk picker appears only once members are checked')
 
   const tasks = findAll(review, (n) => n.props['data-dag-task'] !== undefined)
@@ -1729,7 +1729,11 @@ test('checked members get a header bulk model picker; a member row changes only 
   // Dashboard: data, selectedKey, error, lastRead. PlanReview: owners, routes,
   // catalog, busy, error, confirmDiscard, checked members, expanded task.
   const seeds = [{ runs: [selected], selected }, selected.key, '', null, null, null, catalog, false, '', false]
-  const host = loadHost([...seeds, new Set(['implementer', 'docs']), 'T'])
+  const host = loadHost([
+    ...seeds, new Set(['implementer', 'docs']), 'T', null, null, null, selected.revision,
+    selected.tickets.map((t) => t.id),
+    true, ' acme FAST-1 ', false, '', false, '', true, 'Ｄｅｅｐ 2',
+  ])
   const pane = host.renderSlot('sidebar.right.pane.tab', { sessionId: 'session-captain' })
   const field = (label) => find(pane, (n) => n.props['aria-label'] === label)
   // The update runs inside the vm realm; compare plain data.
@@ -1742,24 +1746,31 @@ test('checked members get a header bulk model picker; a member row changes only 
   const impl = { provider: 'acme', model: 'deep-2', reasoningEffort: 'high' }
   const writer = { provider: 'acme', model: 'fast-1', reasoningEffort: '' }
   host.sets.length = 0
-  field('文档员 的模型').props.onChange({ target: { value: JSON.stringify(['acme', 'deep-2']) } })
+  const optionKeys = (within) => findAll(within, (n) => n.props['data-dag-model-option'] !== undefined)
+  const member = find(pane, (n) => n.props['data-dag-member'] === 'docs')
+  const memberOptions = optionKeys(member)
+  assert.equal(memberOptions.length, 1, 'full-width, multi-term display-name search leaves one choice')
+  assert.equal(memberOptions[0].props['data-dag-model-option'], JSON.stringify(['acme', 'deep-2']))
+  memberOptions[0].props.onClick()
   let routes = nextRoutes()
   assert.deepEqual(routes.docs, { provider: 'acme', model: 'deep-2', reasoningEffort: '' })
   assert.deepEqual(routes.implementer, impl, 'a member row never changes another member')
 
   const bulk = field('批量修改模型')
-  assert.equal(bulk.props.value, '__pick')
+  assert.equal(bulk.props['data-dag-model-value'], '__pick')
   assert.match(text(bulk), /修改模型/)
   assert.equal(field('批量修改推理强度').props.disabled, true, 'effort waits for a bulk model')
   host.sets.length = 0
-  bulk.props.onChange({ target: { value: JSON.stringify(['acme', 'fast-1']) } })
+  const bulkOptions = optionKeys(find(pane, (n) => n.props.className === 'dtd-member-head'))
+  assert.equal(bulkOptions.length, 1, 'provider name and model ID narrow the bulk results')
+  assert.equal(bulkOptions[0].props['data-dag-model-option'], JSON.stringify(['acme', 'fast-1']))
+  bulkOptions[0].props.onClick()
   routes = nextRoutes()
   assert.deepEqual(routes.implementer, writer)
   assert.deepEqual(routes.docs, writer)
   assert.deepEqual(routes['test-writer'], writer, 'unchecked members keep their own model')
-  host.sets.length = 0
-  bulk.props.onChange({ target: { value: '__pick' } })
-  assert.equal(host.sets.length, 0, 'the placeholder is not a choice')
+  assert.equal(bulkOptions.some((n) => n.props['data-dag-model-option'] === '__pick'), false,
+    'the placeholder is not a choice')
 
   const owner = field('T 的负责人')
   assert.equal(owner.props.value, 'test-writer')

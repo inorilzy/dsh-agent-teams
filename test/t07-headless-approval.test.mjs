@@ -33,10 +33,12 @@ test('the headless example turns requireApproval off for its trusted profile che
 
 test('first-run docs state the headless limit and how to approve a manifest command', () => {
   const readme = readFileSync(join(root, 'README.md'), 'utf8')
-  const firstRun = readme.slice(readme.indexOf('## 安装与首次运行'), readme.indexOf('## 运行进度'))
+  assert.match(readme, /\]\(docs\/user-guide\.md\)/, 'the README must link to the first-run instructions')
+  const guide = readFileSync(join(root, 'docs', 'user-guide.md'), 'utf8')
+  const firstRun = guide.slice(guide.indexOf('## 安装与首次运行'), guide.indexOf('## 运行进度'))
   assert.match(firstRun, /requireApproval: false/)
   assert.match(firstRun, /派工、集成，并在完成时通知队长/)
-  const checks = readme.slice(readme.indexOf('**验收（可选）。**'), readme.indexOf('| 工具 |'))
+  const checks = guide.slice(guide.indexOf('**验收（可选）。**'), guide.indexOf('| 工具 |'))
   assert.match(checks, /requireApproval: false/)
   assert.match(checks, /不会派工，也不会执行这些命令/)
   assert.match(checks, /dag_resume/)

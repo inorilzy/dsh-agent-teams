@@ -1,6 +1,6 @@
 {
   "name": "dsh-agent-teams",
-  "version": "0.21.1",
+  "version": "0.22.1",
   "description": "Agent Teams for DeepSeek Harness: local Git worktrees and a dependency-aware rolling ticket scheduler",
   "type": "module",
   "main": "./src/index.mjs",
@@ -10,7 +10,7 @@
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json"
   },
-  "files": ["src", "test", "examples", "cordis.patch.yml", "README.md"],
+  "files": ["src", "test", "examples", "cordis.patch.yml", "README.md", "CHANGELOG.md", "docs/user-guide.md", "docs/images/model-search-macos.png"],
   "dsh": {
     "bundle": {"patch": "./cordis.patch.yml"},
     "client": {
