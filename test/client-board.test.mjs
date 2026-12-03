@@ -205,7 +205,7 @@ function boardFor(tickets, opts) {
 // Renders the progress board and keeps the host so a test can read state updates.
 // hovered seeds the dependency map's hovered ticket (RunProgress hook 7, after
 // Dashboard's four hooks and the filter and two fold states).
-function boardHost(tickets, { hovered, selected: picked, mode = 'active', page, filter, ticketId, verificationActivity } = {}) {
+function boardHost(tickets, { hovered, selected: picked, mode = 'active', page, filter, ticketId, verificationActivity, runDiagnosis } = {}) {
   const counts = {}
   for (const t of tickets) counts[t.status] = (counts[t.status] ?? 0) + 1
   const selected = {
@@ -219,6 +219,7 @@ function boardHost(tickets, { hovered, selected: picked, mode = 'active', page, 
     total: tickets.length,
     counts,
     verificationActivity,
+    runDiagnosis,
     tickets: tickets.map((t) => ({ dependsOn: [], attempt: 0, ...t })),
   }
   const seeds = [{ runs: [selected], selected }, selected.key]
@@ -2771,4 +2772,15 @@ test('collaboration separates captain questions and plugin verification evidence
   assert.match(text(board), /复验通过.*check-api/)
   assert.match(text(board), /修复提交.*abcdef1234/)
   assert.match(text(board), /最终验收失败/)
+})
+
+test('run diagnosis names the check and only links to its root, without modifying the run', () => {
+  const {root,host} = boardHost([{id:'B',status:'NEEDS_ATTENTION',attempt:2},{id:'C',status:'PENDING',dependsOn:['B']}],{
+    runDiagnosis:{kind:'blocked',roots:[{id:'B',attempt:2,checkId:'paging-e2e',affected:['C']}]},
+  })
+  const card=find(root,n=>n.props?.['data-dag-diagnosis']==='blocked')
+  assert.match(text(card),/整轮无法继续.*paging-e2e.*影响：C/)
+  find(card,n=>n.type==='button'&&text(n)==='查看工单 B').props.onClick()
+  assert.ok(host.sets.some(s=>typeof s==='function'))
+  assert.equal(host.posts.length,0)
 })

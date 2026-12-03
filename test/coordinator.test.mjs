@@ -1994,3 +1994,50 @@ test(
     }
   },
 )
+
+test('workflow stages: eight workers keep advancing until the only path needs attention', { timeout: limit(90000) }, async (t) => {
+  const cwd = await repo(t)
+  const started = [], notices = []
+  const unblock = gate()
+  const co = new Coordinator({
+    maxWorkers: 8, autoCleanup: false,
+    checks: {
+      verify: [[process.execPath, '-e', 'process.exit(0)']],
+      'paging-e2e': [[process.execPath, '-e', 'process.exit(1)']],
+    },
+    notify: async e => { notices.push(e); return true },
+    launch: async job => {
+      started.push(job.ticketId)
+      return { dispose: async () => {}, result: (async () => {
+        if (job.ticketId !== 'B') await unblock.wait
+        await commit(job)
+        return { ok:true }
+      })() }
+    },
+  })
+  const q = { cwd, parentId:'captain', runId:'whole-stall' }
+  const diag = () => notices.filter(e => /This run cannot advance/.test(e.text))
+  try {
+    await co.start({...q,manifest:{spec_id:'demo', max_workers:8,tickets:[
+      {...ticket('B'),verify:['paging-e2e']},
+      ticket('C',['B']), ticket('D',['C']),
+      ...Array.from({length:7},(_,i)=>ticket('parallel-' + i)),
+    ]}})
+    await until(() => started.length === 8, 'all eight workers launched')
+    await until(async () => (await co.status(q)).counts.NEEDS_ATTENTION === 1, 'B failed verification')
+    assert.equal((await co.status(q)).runDiagnosis, undefined)
+    assert.equal(diag().length, 0)
+    unblock.release()
+    await until(() => diag().length === 1, 'whole-run captain notice')
+    const stopped = await co.status(q)
+    assert.equal(stopped.counts.INTEGRATED, 7)
+    assert.equal(stopped.runDiagnosis.kind,'blocked')
+    assert.equal(stopped.runDiagnosis.roots[0].id,'B')
+    assert.equal(stopped.runDiagnosis.roots[0].checkId,'paging-e2e')
+    assert.deepEqual(stopped.runDiagnosis.roots[0].affected,['C','D'])
+    assert.ok(!started.includes('C') && !started.includes('D'))
+    const [run] = co.runs.values()
+    for (let i=0; i<3; i++) { await co.status(q); co._wake(run); await run.pump }
+    assert.equal(diag().length,1)
+  } finally { unblock.release(); await co.close() }
+})

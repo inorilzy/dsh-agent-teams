@@ -1919,6 +1919,41 @@ export class RunStore {
     return this.#db.prepare('SELECT * FROM events ORDER BY rowid').all().map(eventRow)
   }
 
+  diagnosticEvidence() {
+    const last = this.#db.prepare(`
+      SELECT createdAt FROM events WHERE type IN
+      ('run_started','run_approved','run_resumed','claimed','dispatch_phase','submitted','integrated',
+       'check_finished','retry_requested','final_verified','run_review_decided','appended')
+      ORDER BY rowid DESC LIMIT 1
+    `).get()?.createdAt
+    const failures = new Map()
+    const rows = this.#db.prepare(`
+      SELECT t.id, e.attempt, e.details
+      FROM tickets t JOIN events e ON e.rowid=(
+        SELECT rowid FROM events WHERE ticketId=t.id AND attempt=t.attempt AND type='check_finished'
+        ORDER BY rowid DESC LIMIT 1
+      ) WHERE t.status='NEEDS_ATTENTION'
+    `).all()
+    for (const row of rows) {
+      const d = JSON.parse(row.details)
+      if (d.ok === false && !d.aborted && typeof d.checkId === 'string' &&
+          /^[A-Za-z0-9_.:-]{1,100}$/.test(d.checkId))
+        failures.set(row.id, { attempt: row.attempt, checkId: d.checkId })
+    }
+    return { lastProgressAt: last, failedChecks: failures }
+  }
+
+  recordRunDiagnostic(key, message) {
+    return this.#transaction(() => {
+      if (this.#db.prepare(`
+        SELECT 1 FROM events WHERE type='run_blockage_diagnosed'
+        AND json_extract(details,'$.key')=? LIMIT 1
+      `).get(key)) return false
+      this.#event('run_blockage_diagnosed', null, message, { key }, true)
+      return true
+    })
+  }
+
   pendingNotifications() {
     return this.#db
       .prepare(
