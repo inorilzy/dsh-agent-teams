@@ -21,6 +21,8 @@ test('whole-run diagnosis follows transitive dependencies and checks the exact a
   assert.deepEqual(match.roots[0].affected,['C','D'])
   assert.equal(diagnosticIdentity(match), diagnosticIdentity({...match, roots:[{...match.roots[0], affected:['C']}] }))
   assert.notEqual(diagnosticIdentity(match), diagnosticIdentity(wrong))
+  const sameCheck = {...match, roots:[{...match.roots[0], attempt:3}]}
+  assert.equal(diagnosticIdentity(match), diagnosticIdentity(sameCheck), 'same confirmed cause is not re-alerted just because the attempt number changed')
 })
 
 test('viable work, real worker activity and approval/known waits are distinct', () => {

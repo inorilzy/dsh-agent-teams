@@ -66,7 +66,7 @@ export function diagnoseRun({
 export function diagnosticIdentity(diagnosis) {
   if (!['blocked', 'suspected'].includes(diagnosis?.kind) || !diagnosis.roots?.length) return null
   return JSON.stringify([diagnosis.kind, diagnosis.roots.map((r) =>
-    [r.id, r.attempt, r.status ?? null, r.checkId ?? null, r.sourceSha ?? null]
+    [r.id, diagnosis.kind === 'suspected' ? r.attempt : null, r.status ?? null, r.checkId ?? null, r.sourceSha ?? null]
   ).sort((a, b) => a[0].localeCompare(b[0]))])
 }
 

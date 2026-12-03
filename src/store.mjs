@@ -1922,8 +1922,8 @@ export class RunStore {
   diagnosticEvidence() {
     const last = this.#db.prepare(`
       SELECT createdAt FROM events WHERE type IN
-      ('run_started','run_approved','run_resumed','claimed','dispatch_phase','submitted','integrated',
-       'check_finished','retry_requested','final_verified','run_review_decided','appended')
+      ('run_started','run_approved','run_active','claimed','dispatch_phase','submitted','integrated',
+       'check_finished','retry_requested','isolated_retry_requested','final_verified','run_review_decided','tickets_appended')
       ORDER BY rowid DESC LIMIT 1
     `).get()?.createdAt
     const failures = new Map()
