@@ -205,7 +205,7 @@ function boardFor(tickets, opts) {
 // Renders the progress board and keeps the host so a test can read state updates.
 // hovered seeds the dependency map's hovered ticket (RunProgress hook 7, after
 // Dashboard's four hooks and the filter and two fold states).
-function boardHost(tickets, { hovered, selected: picked, mode = 'active' } = {}) {
+function boardHost(tickets, { hovered, selected: picked, mode = 'active', page, filter, ticketId } = {}) {
   const counts = {}
   for (const t of tickets) counts[t.status] = (counts[t.status] ?? 0) + 1
   const selected = {
@@ -221,7 +221,8 @@ function boardHost(tickets, { hovered, selected: picked, mode = 'active' } = {})
     tickets: tickets.map((t) => ({ dependsOn: [], attempt: 0, ...t })),
   }
   const seeds = [{ runs: [selected], selected }, selected.key]
-  if (hovered !== undefined || picked !== undefined) seeds.push('', null, 'all', true, true, hovered ?? null, picked ?? null)
+  if (page) seeds.push('', null, page, null, filter ?? 'pending', ticketId ?? '')
+  else if (hovered !== undefined || picked !== undefined) seeds.push('', null, 'progress', null, 'all', true, true, hovered ?? null, picked ?? null)
   const host = loadHost(seeds)
   const Dashboard = host.slots['sidebar.right.pane.tab'].component
   return { host, root: render({ type: Dashboard, props: {}, children: [] }) }
@@ -568,12 +569,12 @@ test('hovering or focusing a node highlights its chain, dims the rest and drives
   node.props.onFocus()
   node.props.onBlur()
   assert.deepEqual(
-    host.indexed.filter(([at]) => at === 7),
+    host.indexed.filter(([at]) => at === 9),
     [
-      [7, 'Y'],
-      [7, null],
-      [7, 'Y'],
-      [7, null],
+      [9, 'Y'],
+      [9, null],
+      [9, 'Y'],
+      [9, null],
     ],
   )
   // While Y is hovered its chain lights up and the detail card follows it.
@@ -595,7 +596,7 @@ test('clicking a node selects it: the detail card and the lit chain follow the s
     assert.equal(n.props['aria-pressed'], false)
   }
   node(root, 'Y').props.onClick()
-  assert.deepEqual(host.indexed.filter(([at]) => at === 8), [[8, 'Y']], 'a click selects the ticket')
+  assert.deepEqual(host.indexed.filter(([at]) => at === 10), [[10, 'Y']], 'a click selects the ticket')
 
   // Y selected, nothing hovered: Y's detail shows and its chain stays lit.
   const chosen = boardHost(chainTickets, { selected: 'Y' })
@@ -610,7 +611,7 @@ test('clicking a node selects it: the detail card and the lit chain follow the s
   assert.equal(mapState(boardHost(chainTickets, { selected: 'Y', hovered: 'A' }).root).detail, 'A')
   // Clicking the selected node again clears the selection.
   node(chosen.root, 'Y').props.onClick()
-  assert.deepEqual(chosen.host.indexed.filter(([at]) => at === 8), [[8, null]])
+  assert.deepEqual(chosen.host.indexed.filter(([at]) => at === 10), [[10, null]])
   // The hint names the selection and how to clear it.
   const fold = find(chosen.root, (n) => n.props['aria-label'] === '依赖图')
   assert.match(text(fold), /已选中 Y · 再次点击取消/)
@@ -1545,7 +1546,7 @@ test('a recognised vendor avatar shows that vendor icon and no abbreviation tag;
   assert.deepEqual(tags(unknown).map(text), ['?'])
 })
 
-// Dashboard: data, selectedKey, error, lastRead. RunProgress: filter, listOpen, mapOpen,
+// Dashboard: data, selectedKey, error, lastRead. RunWorkspace: page, jump. RunProgress: filter, listOpen, mapOpen,
 // hovered, selected. DependencyMap: the measured width of the map area (null before layout).
 function mapFor(tickets, width = null) {
   const selected = {
@@ -1557,7 +1558,7 @@ function mapFor(tickets, width = null) {
     counts: { PENDING: tickets.length },
     tickets: tickets.map((t) => ({ dependsOn: [], attempt: 0, status: 'PENDING', ...t })),
   }
-  const Dashboard = loadBoard([{ runs: [selected], selected }, selected.key, '', null, 'all', true, true, null, null, width])
+  const Dashboard = loadBoard([{ runs: [selected], selected }, selected.key, '', null, 'progress', null, 'all', true, true, null, null, width])
   return find(render({ type: Dashboard, props: {}, children: [] }), (n) => n.props['data-dag-map'] !== undefined)
 }
 const nodeBox = (map, id) => find(map, (n) => n.props['data-dag-node'] === id).props.style
@@ -2727,4 +2728,26 @@ test('removing one preset shifts expanded indices instead of collapsing all open
   const openUpdater = host.indexed.find(([at]) => at === 5)?.[1]
   assert.equal(typeof openUpdater, 'function')
   assert.deepEqual([...openUpdater(new Set([0, 2]))], [0, 1])
+})
+
+test('collaboration filters and deduplicates persisted questions, including delivery state', () => {
+  const sender = { kind: 'ticket', ticketId: 'A', attempt: 1 }
+  const recipient = { kind: 'ticket', ticketId: 'B', attempt: 2 }
+  const ask = { id: 'ask', sender, recipient, status: 'pending', createdAt: 1000, question: '<b>待确认</b>' }
+  const reply = { ...ask, id: 'reply', status: 'answered', answer: '已记下', deliveries: [{phase:'reply',status:'pending'}] }
+  const stale = { ...ask, id: 'stale', status: 'closed', question: '旧问题' }
+  const tickets = [{ id: 'A', status: 'RUNNING', attempt: 1, mailbox: [ask, reply, stale] },
+    { id: 'B', status: 'RUNNING', attempt: 2, mailbox: [ask, reply, stale] }]
+  const { root, host } = boardHost(tickets, { page: 'collaboration' })
+  assert.equal(findAll(root, (n) => n.props?.['data-dag-collab-thread']).length, 1)
+  assert.match(text(root), /A · 第 1 次 → B · 第 2 次/)
+  assert.ok(text(root).includes('<b>待确认</b>'))
+  assert.equal(host.posts.length, 0)
+  const jump = find(root, (n) => n.type === 'button' && text(n) === '查看工单 B')
+  jump.props.onClick()
+  assert.ok(host.sets.includes('progress'))
+  const all = boardFor(tickets, { page: 'collaboration', filter: 'all', ticketId: 'B' })
+  assert.equal(findAll(all, (n) => n.props?.['data-dag-collab-thread']).length, 3)
+  assert.match(text(all), /已回复 · 待送达/)
+  assert.match(text(all), /执行已结束/)
 })
