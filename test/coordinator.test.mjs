@@ -1998,7 +1998,7 @@ test(
 test('workflow stages: eight workers keep advancing until the only path needs attention', { timeout: limit(90000) }, async (t) => {
   const cwd = await repo(t)
   const started = [], notices = []
-  const unblock = gate()
+  const unblock = gate(), failRoot = gate()
   const co = new Coordinator({
     maxWorkers: 8, autoCleanup: false,
     checks: {
@@ -2009,7 +2009,7 @@ test('workflow stages: eight workers keep advancing until the only path needs at
     launch: async job => {
       started.push(job.ticketId)
       return { dispose: async () => {}, result: (async () => {
-        if (job.ticketId !== 'B') await unblock.wait
+        await (job.ticketId === 'B' ? failRoot.wait : unblock.wait)
         await commit(job)
         return { ok:true }
       })() }
@@ -2023,7 +2023,16 @@ test('workflow stages: eight workers keep advancing until the only path needs at
       ticket('C',['B']), ticket('D',['C']),
       ...Array.from({length:7},(_,i)=>ticket('parallel-' + i)),
     ]}})
-    await until(() => started.length === 8, 'all eight workers launched')
+    // Keep the intentionally failing submission out of the integration lane
+    // until all eight checkout creations settle (Git can race worktree add
+    // against a trial merge in the same repo). This test exercises diagnosis.
+    await until(async () => {
+      const view = await co.status(q)
+      if (view.counts.NEEDS_ATTENTION) throw Error('Worker failed before the intentional check: ' +
+        view.tickets.filter((r) => r.status === 'NEEDS_ATTENTION').map((r) => r.id + ': ' + r.message).join('; '))
+      return started.length === 8 && view.tickets.filter((r) => r.livePhase?.stage === 'agent').length === 8
+    }, 'all eight workers launched and ready', 15000)
+    failRoot.release()
     await until(async () => (await co.status(q)).counts.NEEDS_ATTENTION === 1, 'B failed verification')
     assert.equal((await co.status(q)).runDiagnosis, undefined)
     assert.equal(diag().length, 0)
@@ -2039,5 +2048,5 @@ test('workflow stages: eight workers keep advancing until the only path needs at
     const [run] = co.runs.values()
     for (let i=0; i<3; i++) { await co.status(q); co._wake(run); await run.pump }
     assert.equal(diag().length,1)
-  } finally { unblock.release(); await co.close() }
+  } finally { failRoot.release(); unblock.release(); await co.close() }
 })
