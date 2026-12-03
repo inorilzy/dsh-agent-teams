@@ -302,6 +302,7 @@ window.__ModuleLoader__.load({
 .dtd-panel .dtd-progress .dtd-node.dtd-node-compact[data-tone=wait] {border-color:color-mix(in srgb,var(--dtd-pending) 75%,transparent)}
 .dtd-collab-tabs,.dtd-collab-controls,.dtd-collab-heading {display:flex;flex-wrap:wrap;gap:.5rem;align-items:center}
 .dtd-collab-tabs {margin:.35rem 0 .7rem}
+.dtd-collab-captain {margin:.25rem 0 .5rem;font-weight:700}
 .dtd-collab-tabs button[aria-pressed="true"] {border-color:var(--dtd-work);font-weight:700}
 .dtd-collab-controls label {display:grid;gap:.2rem;flex:1;min-width:7rem}
 .dtd-collab-feed {display:grid;gap:.5rem;padding:0;list-style:none}
@@ -3053,27 +3054,59 @@ window.__ModuleLoader__.load({
     const questionActor = (actor) => actor?.kind === 'captain' ? '队长'
       : actor?.ticketId ? actor.ticketId + ' · 第 ' + actor.attempt + ' 次' : '未知成员'
 
+    const captainQuestion = (thread) => thread.status === 'pending' && thread.recipient?.kind === 'captain'
+
+    function VerificationActivity({ rows, openTicket, knownTickets }) {
+      const labels = {
+        check_aborted: '检查中止', check_failed: '检查失败', check_passed: '检查通过', check_repassed: '复验通过',
+        submitted: '候选提交', repair_submitted: '修复提交', final_failed: '最终验收失败', final_passed: '最终验收通过',
+      }
+      const stages = { worker: 'Worker 自检', lane: '集成验收', train: '批次验收', final: '最终验收', bisect: '二分定位' }
+      return h('section', { className: 'dtd-block', 'aria-label': '验收动态' },
+        h('h4', null, '验收动态'),
+        h('p', { className: 'dtd-hint' }, '来自插件验收账本，最多展示最近 40 条，不是成员自述。'),
+        !rows.length && h('p', { className: 'dtd-hint' }, '这轮还没有验收记录。'),
+        rows.length > 0 && h('ul', { className: 'dtd-collab-feed' }, ...rows.filter((row) => labels[row.kind]).map((row) => {
+          const id = row.repairTicket ?? row.ticketId
+          return h('li', { key: row.id, className: 'dtd-card', 'data-dag-verification-event': row.kind },
+            h('div', { className: 'dtd-collab-heading' },
+              h('strong', null, labels[row.kind]),
+              Number.isFinite(row.createdAt) && h('time', { className: 'dtd-hint', dateTime: new Date(row.createdAt).toISOString() },
+                new Date(row.createdAt).toLocaleString())),
+            h('p', { className: 'dtd-collab-message' }, [
+              row.ticketId, row.attempt ? '第 ' + row.attempt + ' 次' : null, stages[row.stage], row.checkId,
+              row.sha?.slice(0, 10), row.repairTicket ? '修复工单：' + row.repairTicket : null,
+            ].filter(Boolean).join(' · ') || '本轮运行'),
+            knownTickets.has(id) && button('查看工单 ' + id, () => openTicket(id)))
+        })),
+      )
+    }
+
     function Collaboration({ run, questions, openTicket }) {
       const [filter, setFilter] = useState('pending')
       const [ticketId, setTicketId] = useState('')
       const visible = questions.filter((thread) =>
-        (filter === 'all' || thread.status === 'pending') &&
+        (filter === 'all' || (filter === 'captain' ? captainQuestion(thread) : thread.status === 'pending')) &&
         (!ticketId || [thread.sender, thread.recipient].some((actor) => actor?.ticketId === ticketId)))
       const knownTickets = new Set(run.tickets.map((ticket) => ticket.id))
       return h('section', { className: 'dtd-block dtd-collaboration', 'aria-label': '协作' },
         h('h4', null, '工单协作'),
         h('p', { className: 'dtd-hint' }, '问答仅供协作。待回复不会阻塞工单，也不会改变依赖。'),
+        questions.some(captainQuestion) && button('需队长答复 · ' + questions.filter(captainQuestion).length, () => setFilter('captain'), {
+          className: 'dtd-collab-captain', 'aria-pressed': filter === 'captain',
+        }),
         h('div', { className: 'dtd-collab-controls' },
           h('label', null, '消息',
             h('select', { 'aria-label': '筛选协作消息', value: filter, onChange: (e) => setFilter(e.target.value) },
               h('option', { value: 'pending' }, '待回复'),
+              h('option', { value: 'captain' }, '需队长答复'),
               h('option', { value: 'all' }, '全部消息'))),
           h('label', null, '工单',
             h('select', { 'aria-label': '筛选协作工单', value: ticketId, onChange: (e) => setTicketId(e.target.value) },
               h('option', { value: '' }, '全部工单'),
               ...run.tickets.map((ticket) => h('option', { key: ticket.id, value: ticket.id }, ticket.id))))),
         !visible.length && h('p', { role: 'status', className: 'dtd-hint' },
-          filter === 'pending' ? '没有待回复的工单问答。' : '没有符合筛选条件的工单问答。'),
+          filter === 'pending' ? '没有待回复的工单问答。' : filter === 'captain' ? '没有需要队长答复的问题。' : '没有符合筛选条件的工单问答。'),
         visible.length > 0 && h('ul', { className: 'dtd-collab-feed' }, ...visible.map((thread) => {
           const links = [...new Set([thread.sender?.ticketId, thread.recipient?.ticketId])].filter((id) => knownTickets.has(id))
           return h('li', { className: 'dtd-card', key: thread.id, 'data-dag-collab-thread': thread.id },
@@ -3088,6 +3121,7 @@ window.__ModuleLoader__.load({
             links.length > 0 && h('div', { className: 'dtd-actions' }, ...links.map((id) =>
               button('查看工单 ' + id, () => openTicket(id), { key: id }))))
         })),
+        h(VerificationActivity, { rows: run.verificationActivity ?? [], openTicket, knownTickets }),
       )
     }
 
@@ -3105,6 +3139,7 @@ window.__ModuleLoader__.load({
       }, [page, jump])
       const questions = runQuestions(run.tickets)
       const pending = questions.filter((thread) => thread.status === 'pending').length
+      const needsCaptain = questions.filter(captainQuestion).length
       const openTicket = (id) => {
         setJump((old) => ({ id, seq: (old?.seq ?? 0) + 1 }))
         setPage('progress')
@@ -3112,7 +3147,7 @@ window.__ModuleLoader__.load({
       return h('div', null,
         h('nav', { className: 'dtd-collab-tabs', 'aria-label': '运行视图' },
           button('进度', () => { setJump(null); setPage('progress') }, { 'aria-pressed': page === 'progress' }),
-          button('协作' + (pending ? ' · ' + pending + ' 待回复' : ''), () => setPage('collaboration'),
+          button('协作' + (needsCaptain ? ' · ' + needsCaptain + ' 待队长' : pending ? ' · ' + pending + ' 待回复' : ''), () => setPage('collaboration'),
             { 'aria-pressed': page === 'collaboration' })),
         page === 'collaboration' ? h(Collaboration, { run, questions, openTicket }) :
           h('div', { ref: progress },

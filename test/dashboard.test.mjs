@@ -761,3 +761,30 @@ test(
     assert.equal(reads, 1)
   },
 )
+
+test('selected dashboard exposes only bounded structured evidence from its own ledger', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'dag-verification-activity-'))
+  const catalog = new RunCatalog()
+  const first = addRun(root, 'repo-1', catalog, 1000)
+  const second = addRun(root, 'repo-2', catalog, 2000)
+  t.after(() => { first.db.close(); second.db.close(); rmSync(root, {recursive:true,force:true}) })
+  const cold = {maxWorkers:16,runs:new Map()}
+  for (let i = 0; i < 45; i++) first.db.recordCheck('A', {checkId:'earlier-' + i,ms:10,ok:true})
+  first.db.recordFinal('final_verify_running', 'do not expose raw output', {})
+  first.db.recordCheck('A', {checkId:'api',ms:20,ok:false})
+  first.db.recordFinal('final_verify_failed', 'sensitive raw message', {repair:'B', tipSha:'a'.repeat(40), output:'do not expose'})
+  const writer = new DatabaseSync(first.file)
+  writer.prepare('INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .run('submitted-record','submitted','B',1,'sensitive raw message',JSON.stringify({sourceSha:'b'.repeat(40),lease:'do not expose'}),Date.now())
+  writer.close()
+  first.db.recordCheck('A', {checkId:'api',ms:30,ok:true})
+  first.db.recordCheck('B', {checkId:'abort',ms:2,ok:false,aborted:true})
+  second.db.recordCheck('A', {checkId:'isolated',ms:10,ok:true})
+  const view = catalog.read(cold, null, 'captain-repo-1')
+  const feed = view.selected.verificationActivity
+  assert.equal(feed.length, 40)
+  assert.deepEqual(feed.slice(0, 5).map(e => e.kind), ['check_aborted','check_repassed','repair_submitted','final_failed','check_failed'])
+  assert.deepEqual(feed.slice(0, 5).map(e => e.checkId ?? e.repairTicket ?? e.sha), ['abort','api','b'.repeat(40),'B','api'])
+  assert.ok(!view.runs.some(r => 'verificationActivity' in r))
+  assert.doesNotMatch(JSON.stringify(feed), /sensitive|lease|isolated|earlier-0/)
+})
