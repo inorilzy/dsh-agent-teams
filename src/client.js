@@ -270,6 +270,17 @@ window.__ModuleLoader__.load({
 .dtd-member {padding:.4rem 0;border-top:1px solid var(--dtd-line)}
 .dtd-member .dtd-route,.dtd-member-head .dtd-route {display:contents}
 .dtd-panel .dtd-member select,.dtd-panel .dtd-member-head select {width:100%;padding:.25rem .35rem;font-size:.84rem}
+.dtd-model-search {position:relative;min-width:0}
+.dtd-panel .dtd-model-trigger {display:flex;align-items:center;justify-content:space-between;gap:.28rem;width:100%;text-align:left;font-size:.84rem;padding:.25rem .35rem}
+.dtd-model-trigger span:first-child {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dtd-model-popup {position:absolute;inset-inline-end:-6.5rem;top:calc(100% + .25rem);z-index:5;width:min(17rem,calc(100vw - 2rem));display:grid;gap:.35rem;padding:.4rem;border:1px solid var(--dtd-line);border-radius:.55rem;background:var(--dsw-alias-bg-layer-1,Canvas);box-shadow:0 .35rem 1.2rem #0004}
+.dtd-panel .dtd-model-popup input {width:100%;min-width:0;font-size:.84rem}
+.dtd-model-results {max-height:min(14rem,40vh);overflow:auto;overscroll-behavior:contain}
+.dtd-model-provider {padding:.3rem .4rem .12rem;opacity:.74;font-size:.74rem}
+.dtd-panel .dtd-model-option {display:block;width:100%;padding:.24rem .4rem;text-align:left;font-size:.83rem;border-color:transparent;background:transparent;overflow-wrap:anywhere}
+.dtd-panel .dtd-model-option small {display:block;opacity:.74}
+.dtd-panel .dtd-model-option:hover,.dtd-panel .dtd-model-option[aria-pressed=true] {background:color-mix(in srgb,currentColor 9%,transparent)}
+.dtd-panel .dtd-model-option:focus-visible {outline:2px solid var(--dtd-work);outline-offset:-2px}
 .dtd-member-head select {border-color:color-mix(in srgb,var(--dtd-work) 60%,transparent)}
 .dtd-member-name {display:grid;min-width:0}.dtd-member-name small {opacity:.7;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dtd-panel .dtd-member input[type=checkbox],.dtd-panel .dtd-member-head input[type=checkbox] {width:1.05rem;height:1.05rem;margin:0;accent-color:var(--dtd-work)}
@@ -530,26 +541,114 @@ window.__ModuleLoader__.load({
 
     const routeKey = (provider, model) => (model ? JSON.stringify([provider, model]) : '')
 
+    // Used only in the staged plan review, for both member and bulk routes.
+    // Opening or filtering never changes the draft; only choosing a route does.
+    function SearchableModelSelect({ label, catalog, current, currentLabel, disabled, onSelect, emptyLabel = '宿主默认' }) {
+      const [open, setOpen] = useState(false)
+      const [query, setQuery] = useState('')
+      const trigger = useRef(null)
+      const providers = catalog?.providers ?? []
+      const known = current && current !== '__pick' && providers.some((p) => p.models.some((m) => routeKey(p.id, m.id) === current))
+      const terms = query.normalize('NFKC').trim().toLowerCase().split(/\s+/u).filter(Boolean)
+      const matches = (...fields) => {
+        const haystack = fields.join(' ').normalize('NFKC').toLowerCase()
+        return terms.every((word) => haystack.includes(word))
+      }
+      const groups = open ? providers.map((p) => ({
+        ...p, models: p.models.filter((m) => matches(p.name, p.id, m.name, m.id)),
+      })).filter((p) => p.models.length) : []
+      const showDefault = matches(emptyLabel)
+      const showSaved = current && current !== '__pick' && !known && matches(currentLabel)
+      const close = (restoreFocus) => {
+        setOpen(false)
+        setQuery('')
+        if (restoreFocus) trigger.current?.focus()
+      }
+      const option = (key, name, id) => h('button', {
+        key, type: 'button', className: 'dtd-model-option',
+        'aria-pressed': current === key,
+        'data-dag-model-option': key,
+        onClick: () => {
+          close(true)
+          if (key !== current) onSelect(key)
+        },
+      }, h('span', null, name), id && name !== id && h('small', null, id))
+      return h('div', {
+        className: 'dtd-model-search',
+        onBlur: (e) => {
+          if (!e.currentTarget.contains(e.relatedTarget)) close(false)
+        },
+        onKeyDown: (e) => {
+          if (!open || e.nativeEvent?.isComposing) return
+          if (e.key === 'Escape') {
+            e.preventDefault()
+            e.stopPropagation()
+            close(true)
+          } else if (e.key === 'Enter' && e.target.tagName === 'INPUT') {
+            e.preventDefault()
+            const choices = e.currentTarget.querySelectorAll('.dtd-model-option')
+            if (choices.length === 1) choices[0].click()
+          } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+            const targets = [...e.currentTarget.querySelectorAll('input, .dtd-model-option')]
+            const index = targets.indexOf(e.target)
+            if (index < 0) return
+            const next = targets[index + (e.key === 'ArrowDown' ? 1 : -1)]
+            if (next) {
+              e.preventDefault()
+              next.focus()
+            }
+          }
+        },
+      },
+        h('button', {
+          ref: trigger, type: 'button', className: 'dtd-model-trigger', disabled, title: currentLabel,
+          'aria-label': label, 'aria-description': currentLabel, 'aria-expanded': open && !disabled, 'data-dag-model-value': current,
+          onClick: () => open ? close(true) : setOpen(true),
+        }, h('span', null, currentLabel), h('span', { 'aria-hidden': true }, '⌄')),
+        open && !disabled && h('div', { className: 'dtd-model-popup' },
+          h('input', {
+            type: 'search', value: query, autoFocus: true,
+            'aria-label': label + '搜索', placeholder: '搜索模型或提供商',
+            onChange: (e) => setQuery(e.target.value),
+          }),
+          h('div', { className: 'dtd-model-results' },
+            showDefault && option('', emptyLabel),
+            showSaved && option(current, currentLabel),
+            ...groups.map((p) => h('div', { key: p.id, className: 'dtd-model-group' },
+              h('div', { className: 'dtd-model-provider' }, p.name),
+              ...p.models.map((m) => option(routeKey(p.id, m.id), m.name, m.id)),
+            )),
+            !showDefault && !showSaved && !groups.length &&
+              h('p', { className: 'dtd-hint', role: 'status' }, '没有匹配的模型'),
+          ),
+        ),
+      )
+    }
+
     // Options come from the host model catalog. A saved route the catalog no
     // longer lists stays selectable so opening the form never drops it.
-    // bare: only the two selects, for table rows whose header names the columns.
-    function ModelPicker({ agent, catalog, modify, label, bare = false, disabled = false, emptyLabel = '宿主默认' }) {
+    // bare: only the two controls, for table rows whose header names the columns.
+    function ModelPicker({ agent, catalog, modify, label, bare = false, searchable = false, disabled = false, emptyLabel = '宿主默认' }) {
       const name = label || agent.id || '未命名'
       const providers = catalog?.providers ?? []
       const current = routeKey(agent.provider, agent.model)
       const known = providers.find((p) => p.id === agent.provider)?.models.find((m) => m.id === agent.model)
       const efforts = known?.efforts ?? []
-      const modelSelect = h(
+      const selectModel = (value) => modify((a) => {
+        const [provider, model] = value ? JSON.parse(value) : ['', '']
+        Object.assign(a, { provider, model, reasoningEffort: '' })
+      })
+      const modelSelect = searchable ? h(SearchableModelSelect, {
+        label: name + ' 的模型', catalog, current, disabled, onSelect: selectModel, emptyLabel,
+        currentLabel: !current ? emptyLabel : known?.name ??
+          ([agent.provider, agent.model].filter(Boolean).join('/') + '（当前目录中没有）'),
+      }) : h(
         'select',
         {
           'aria-label': name + ' 的模型',
           value: current,
           disabled,
-          onChange: (e) =>
-            modify((a) => {
-              const [provider, model] = e.target.value ? JSON.parse(e.target.value) : ['', '']
-              Object.assign(a, { provider, model, reasoningEffort: '' })
-            }),
+          onChange: (e) => selectModel(e.target.value),
         },
         h('option', { value: '' }, emptyLabel),
         current &&
@@ -2406,28 +2505,15 @@ window.__ModuleLoader__.load({
       return h(
         'div',
         { className: 'dtd-route' },
-        h(
-          'select',
-          {
-            'aria-label': '批量修改模型',
-            value: bulk ? routeKey(bulk.provider, bulk.model) : '__pick',
-            disabled,
-            onChange: (e) => {
-              if (e.target.value === '__pick') return
-              const [provider, model] = e.target.value ? JSON.parse(e.target.value) : ['', '']
-              onModel(provider, model)
-            },
+        h(SearchableModelSelect, {
+          label: '批量修改模型', catalog, disabled,
+          current: bulk ? routeKey(bulk.provider, bulk.model) : '__pick',
+          currentLabel: bulk ? routeLabelFor({ ...bulk, reasoningEffort: '' }, catalog, '宿主默认') : '修改模型',
+          onSelect: (value) => {
+            const [provider, model] = value ? JSON.parse(value) : ['', '']
+            onModel(provider, model)
           },
-          h('option', { value: '__pick', disabled: true }, '修改模型'),
-          h('option', { value: '' }, '宿主默认'),
-          ...providers.map((p) =>
-            h(
-              'optgroup',
-              { key: p.id, label: p.name },
-              ...p.models.map((m) => h('option', { key: m.id, value: routeKey(p.id, m.id) }, m.name)),
-            ),
-          ),
-        ),
+        }),
         h(
           'select',
           {
@@ -2772,6 +2858,7 @@ window.__ModuleLoader__.load({
                 label: nameOf(id),
                 catalog: models,
                 bare: true,
+                searchable: true,
                 disabled: busy,
                 modify: (fn) => changeRoute(id, fn),
               }),
