@@ -260,8 +260,10 @@ export class RunCatalog {
     const runs = known.map((row) => {
       const { file, summary, summarySig, ...entry } = row
       const detail = entry.key === selectedKey
-      let cursor = null
-      if (detail && file) { try { cursor = readRunEvents(file, entry, null).cursor } catch {} }
+      let cursor = null, verificationActivity = []
+      if (detail && file) {
+        try { ({ cursor, verificationActivity } = readRunEvents(file, entry, null, 64, true)) } catch {}
+      }
       const attached = coordinator.runs.has(file)
       // A run that is now attached is live even if an earlier scan failed it.
       const recovery = attached ? null : failedById.get(entry.parentId + '\u0000' + entry.runId)
@@ -322,6 +324,7 @@ export class RunCatalog {
         selected = {
           ...summaryRow,
           ...(cursor ? { eventCursor: cursor } : {}),
+          verificationActivity,
           livePhaseRevision: coordinator.livePhaseRevision?.(file) ?? null,
           ...(data.cleanupPending ? { cleanupPending: true } : {}),
           ...(data.runReview ? { runReview: data.runReview } : {}),
@@ -861,8 +864,54 @@ function ticketBlocker(ticket, run) {
   return null
 }
 
+const activityId = (value) => typeof value === 'string' && value.length > 0 && value.length <= 100
+  && !/[\u0000-\u001f\u007f]/.test(value) ? value : null
+const activitySha = (value) => typeof value === 'string' && /^[0-9a-f]{7,64}$/.test(value) ? value : null
+
+// Only publish structured verification evidence. Never surface raw commands,
+// shell output, private lease values, or free text from the event log.
+function readVerificationActivity(db) {
+  const rows = db.prepare(`
+    SELECT id, type, ticketId, attempt, createdAt, details FROM events
+    WHERE type IN ('check_finished','submitted','final_verify_failed','final_verified')
+    ORDER BY rowid DESC LIMIT 40
+  `).all().reverse()
+  const failed = new Set()
+  const repairs = new Set()
+  const result = []
+  for (const { id, type, ticketId, attempt, createdAt, details } of rows) {
+    let evidence
+    try { evidence = JSON.parse(details) ?? {} } catch { continue }
+    const row = { id, ticketId: activityId(ticketId), attempt, createdAt }
+    if (type === 'check_finished') {
+      const checkId = activityId(evidence.checkId)
+      const stage = ['worker','lane','train','final','bisect'].includes(evidence.stage) ? evidence.stage : 'lane'
+      if (!checkId || typeof evidence.ok !== 'boolean') continue
+      const key = JSON.stringify([row.ticketId, stage, checkId])
+      let kind = 'check_aborted'
+      if (!evidence.aborted && !evidence.ok) {
+        failed.add(key)
+        kind = 'check_failed'
+      } else if (!evidence.aborted) {
+        kind = failed.delete(key) ? 'check_repassed' : 'check_passed'
+      }
+      result.push({ ...row, kind, checkId, stage })
+    } else if (type === 'submitted') {
+      const sha = activitySha(evidence.sourceSha)
+      if (sha) result.push({ ...row, kind: repairs.has(row.ticketId) ? 'repair_submitted' : 'submitted', sha })
+    } else if (type === 'final_verify_failed') {
+      const repairTicket = activityId(evidence.repair)
+      if (repairTicket) repairs.add(repairTicket)
+      result.push({ ...row, kind: 'final_failed', repairTicket, sha: activitySha(evidence.tipSha) })
+    } else if (type === 'final_verified') {
+      result.push({ ...row, kind: 'final_passed', sha: activitySha(evidence.tipSha) })
+    }
+  }
+  return result.reverse()
+}
+
 /** Read a bounded event page without constructing a full dashboard snapshot. */
-export function readRunEvents(file, entry, cursor, limit = 64) {
+export function readRunEvents(file, entry, cursor, limit = 64, includeVerification = false) {
   const db = new DatabaseSync(file, { readOnly: true })
   try {
     db.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; BEGIN')
@@ -870,7 +919,8 @@ export function readRunEvents(file, entry, cursor, limit = 64) {
       throw new Error('Mismatched DAG ledger')
     const end = db.prepare('SELECT rowid AS seq,id FROM events ORDER BY rowid DESC LIMIT 1').get()
       ?? { seq: 0, id: '' }
-    if (!cursor) return { cursor: end, events: [], more: false, reset: false }
+    if (!cursor) return { cursor: end, events: [], more: false, reset: false,
+      ...(includeVerification && { verificationActivity: readVerificationActivity(db) }) }
     const anchor = cursor.seq ? db.prepare('SELECT id FROM events WHERE rowid=?').get(cursor.seq)?.id : ''
     if (cursor.seq > end.seq || cursor.id !== anchor)
       return { cursor: end, events: [], more: false, reset: true }

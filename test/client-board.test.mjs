@@ -205,7 +205,7 @@ function boardFor(tickets, opts) {
 // Renders the progress board and keeps the host so a test can read state updates.
 // hovered seeds the dependency map's hovered ticket (RunProgress hook 7, after
 // Dashboard's four hooks and the filter and two fold states).
-function boardHost(tickets, { hovered, selected: picked, mode = 'active', page, filter, ticketId } = {}) {
+function boardHost(tickets, { hovered, selected: picked, mode = 'active', page, filter, ticketId, verificationActivity } = {}) {
   const counts = {}
   for (const t of tickets) counts[t.status] = (counts[t.status] ?? 0) + 1
   const selected = {
@@ -218,6 +218,7 @@ function boardHost(tickets, { hovered, selected: picked, mode = 'active', page, 
     complete: false,
     total: tickets.length,
     counts,
+    verificationActivity,
     tickets: tickets.map((t) => ({ dependsOn: [], attempt: 0, ...t })),
   }
   const seeds = [{ runs: [selected], selected }, selected.key]
@@ -2750,4 +2751,24 @@ test('collaboration filters and deduplicates persisted questions, including deli
   assert.equal(findAll(all, (n) => n.props?.['data-dag-collab-thread']).length, 3)
   assert.match(text(all), /已回复 · 待送达/)
   assert.match(text(all), /执行已结束/)
+})
+
+test('collaboration separates captain questions and plugin verification evidence', () => {
+  const source = { kind: 'ticket', ticketId: 'A', attempt: 2 }
+  const toCaptain = { id: 'to-captain', sender: source, recipient: {kind:'captain'}, status:'pending', question:'请确认接口' }
+  const toPeer = { ...toCaptain, id: 'to-peer', recipient: {kind:'ticket', ticketId:'B', attempt:1}, question:'请确认字段' }
+  const old = { ...toCaptain, id: 'closed', status: 'closed', question: '上一次' }
+  const tickets = [{id:'A', status:'RUNNING', attempt:2, mailbox:[toCaptain,toPeer,old]}, {id:'B',status:'RUNNING',attempt:1,mailbox:[toPeer]}]
+  const board = boardFor(tickets, { page:'collaboration', filter:'captain', verificationActivity:[
+    {id:'3', kind:'check_repassed', ticketId:'A', attempt:2, checkId:'check-api', stage:'lane'},
+    {id:'2', kind:'repair_submitted', ticketId:'A', sha:'abcdef1234567890'},
+    {id:'1', kind:'final_failed', repairTicket:'A'},
+  ] })
+  assert.equal(findAll(board,n => n.props?.['data-dag-collab-thread']).length, 1)
+  assert.match(text(board), /需队长答复 · 1/)
+  assert.match(text(board), /请确认接口/)
+  assert.doesNotMatch(text(board), /请确认字段|上一次/)
+  assert.match(text(board), /复验通过.*check-api/)
+  assert.match(text(board), /修复提交.*abcdef1234/)
+  assert.match(text(board), /最终验收失败/)
 })
