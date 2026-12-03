@@ -3125,6 +3125,39 @@ window.__ModuleLoader__.load({
       )
     }
 
+    function RunDiagnosisCard({ diagnosis, openTicket }) {
+      const labels = {
+        blocked: '整轮无法继续', suspected: '疑似停滞',
+        'owner-review': '等待最终签收', 'review-changes': '等待按签收意见修正',
+        'check-queue': '等待验收名额', 'retry-cooldown': '等待重试冷却',
+        'worker-capacity': '等待 Worker 名额', budget: '等待预算处理',
+      }
+      const hints = {
+        blocked: '这些工单需要处理；当前没有其他能继续的任务。',
+        suspected: '至少 5 分钟没有观测到可信进展。不代表死锁或等待授权，请检查工单。',
+        'owner-review': '请到本轮的最终验收签收区查看候选提交。',
+        'review-changes': '查看最终签收的反馈，并按原流程安排修复。',
+        'check-queue': '已有验收任务在排队，无需重试。',
+        'retry-cooldown': '调度器已经安排了下一次尝试，无需重复操作。',
+        'worker-capacity': '受本轮、预设或全局并发限制，无需重复派工。',
+        budget: '核对本轮预算和未结算用量；没有自动提高额度。',
+      }
+      const label = labels[diagnosis?.kind]
+      if (!label) return null
+      return h('section', { className: 'dtd-card', 'aria-label': '运行诊断', 'data-dag-diagnosis': diagnosis.kind },
+        h('h4', null, label),
+        h('p', { className: 'dtd-hint' }, hints[diagnosis.kind]),
+        (diagnosis.roots?.length > 0) && h('ul', { className: 'dtd-collab-feed' },
+          ...diagnosis.roots.map((row) =>
+            h('li', { key: row.id, className: 'dtd-card' },
+              h('strong', null, row.id + (row.attempt ? ' · 第 ' + row.attempt + ' 次' : '')),
+              row.checkId && h('p', null, '验收未通过：' + row.checkId),
+              row.status === 'CANCELLED' && h('p', null, '上游工单已取消'),
+              row.affected?.length > 0 && h('p', { className: 'dtd-hint' }, '影响：' + row.affected.join('、')),
+              button('查看工单 ' + row.id, () => openTicket(row.id))))),
+      )
+    }
+
     function RunWorkspace({ run, compact, openChild }) {
       const [page, setPage] = useState('progress')
       const [jump, setJump] = useState(null)
@@ -3145,6 +3178,7 @@ window.__ModuleLoader__.load({
         setPage('progress')
       }
       return h('div', null,
+        h(RunDiagnosisCard, { diagnosis: run.runDiagnosis, openTicket }),
         h('nav', { className: 'dtd-collab-tabs', 'aria-label': '运行视图' },
           button('进度', () => { setJump(null); setPage('progress') }, { 'aria-pressed': page === 'progress' }),
           button('协作' + (needsCaptain ? ' · ' + needsCaptain + ' 待队长' : pending ? ' · ' + pending + ' 待回复' : ''), () => setPage('collaboration'),

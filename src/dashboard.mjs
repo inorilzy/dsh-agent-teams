@@ -328,6 +328,7 @@ export class RunCatalog {
           livePhaseRevision: coordinator.livePhaseRevision?.(file) ?? null,
           ...(data.cleanupPending ? { cleanupPending: true } : {}),
           ...(data.runReview ? { runReview: data.runReview } : {}),
+          ...(data.runDiagnosis ? { runDiagnosis: data.runDiagnosis } : {}),
           ...(data.specSnapshot ? { specSnapshot: data.specSnapshot } : {}),
           ...(data.budget ? { budget: data.budget } : {}),
           ...(data.checkPool ? { checkPool: data.checkPool } : {}),

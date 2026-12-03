@@ -1,3 +1,4 @@
+import { diagnoseRun, diagnosticIdentity, diagnosticNotice } from './run-diagnostics.mjs'
 import { manifestReplayKey, specSnapshotPrompt, specSnapshotSummary } from './spec-snapshot.mjs'
 import { createHash, randomUUID } from 'node:crypto'
 import { access, lstat, mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
@@ -922,6 +923,46 @@ export class Coordinator {
       run.db.clearDiagnostic()
     }
   }
+  _runDiagnosis(run) {
+    const m = run.db.meta()
+    const now = Date.now()
+    const verificationJobs = [run.integration, ...run.verifying.values()].filter(Boolean)
+    const rows = run.db.tickets()
+    const live = run.work.size ? run.db.workerLifecycles() : new Map()
+    const alive = [...run.work].map(([id, job]) => ({
+      id, at: live.get(id)?.lease === job.row?.lease ? live.get(id)?.lastActivityAt : undefined,
+    }))
+    const submitted = rows.filter((r) => r.status === 'SUBMITTED')
+    const retryTimes = submitted.map((r) => {
+      const probe = run.probeRetry.get(r.id)
+      return probe?.sha === r.sourceSha && probe.at > now ? probe.at : 0
+    })
+    const checkCooldownAt = submitted.length && !verificationJobs.length
+      ? trainMode(m.manifest) && run.trainAt > now ? run.trainAt
+        : retryTimes.every(Boolean) ? Math.min(...retryTimes) : 0
+      : 0
+    return diagnoseRun({
+      mode: m.mode, rows, review: run.db.reviewStatus(), alive, now, checkCooldownAt,
+      verification: verificationJobs.length ? verificationJobs.every((j) => j.phase?.queuedForCheck) ? 'queued' : 'running' : null,
+      capacityUntil: run.capacityUntil,
+      workerCapacity: this.activeCount < this.maxWorkers && run.work.size < run.limit,
+      presetFull: (agent) => this._presetFull(agent),
+      budgetBlocked: m.manifest.budget ? run.db.budgetStatus(m.manifest.budget)?.blocked : false,
+      ...run.db.diagnosticEvidence(),
+    })
+  }
+
+  _watchRunDiagnosis(run) {
+    if (this.stopping || run.closed) return
+    // A monitor failure must not hold or otherwise change the scheduler.
+    quietly(() => {
+      const d = this._runDiagnosis(run)
+      if (d?.wakeAt) this._later(run, d.wakeAt)
+      const identity = diagnosticIdentity(d)
+      if (identity && run.db.recordRunDiagnostic(hash(identity), diagnosticNotice(d))) this._drainOutbox(run)
+    })
+  }
+
   _snapshot(run) {
     const m = run.db.meta(),
       tickets = run.db.tickets(),
@@ -941,11 +982,13 @@ export class Coordinator {
     const artifacts = run.db.integratedArtifacts()
     const contextByTicket = latestContextInputs(run.db.events())
     const runReview = run.db.reviewStatus()
+    const diagnosis = quietly(() => this._runDiagnosis(run), null)
     // Final verification and the optional owner review gate still define completion.
     const complete = tickets.every((t) => t.status === 'INTEGRATED') &&
       (!endMode(m.manifest) || run.db.finalVerified(m.tipSha)) && (!runReview || runReview.state === 'approved')
     return {
       runId: m.runId,
+      ...(diagnosis?.kind ? { runDiagnosis: diagnosis } : {}),
       ...(artifacts.length ? { artifacts } : {}),
       ...(runReview ? { runReview } : {}),
       specId: m.manifest.specId,
@@ -1553,7 +1596,10 @@ export class Coordinator {
       run.again = true
       return
     }
-    run.pump = serial(run, () => this._pump(run))
+    run.pump = serial(run, async () => {
+      await this._pump(run)
+      this._watchRunDiagnosis(run)
+    })
       .catch((err) => this._hold(run, err))
       .finally(() => {
         run.pump = null
@@ -1570,6 +1616,16 @@ export class Coordinator {
       let delivered = false
       for (const e of run.db.pendingNotifications()) {
         if (this.stopping) break
+        if (e.type === 'run_blockage_diagnosed') {
+          let identity
+          try { identity = diagnosticIdentity(this._runDiagnosis(run)) } catch { break }
+          // Do not send yesterday's warning when a captain returns to a run
+          // that has already advanced or changed its blocking cause.
+          if (!identity || hash(identity) !== e.details.key) {
+            run.db.ackNotification(e.eventId)
+            continue
+          }
+        }
         let review = ''
         if (e.type === 'run_completed' && this.reviewOnComplete && !m.manifest.reviewGate) {
           const first = run.db.events().find((x) => x.type === 'run_completed')
