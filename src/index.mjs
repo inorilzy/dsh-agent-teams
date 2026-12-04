@@ -881,7 +881,7 @@ export function apply(ctx, config = {}, { importer = importTickets, reporter = w
     defineTool({
       name: 'dag_preset_subagent',
       description:
-        'Preferred tool for delegating fresh, self-contained sub-tasks using one of the configured Agent Teams presets (combining its role instructions and bound LLM route without creating a DAG run or git worktree). Prefer this over the generic subagent tool whenever a configured preset fits; use subagent_fork only when the child must inherit this conversation’s completed turns. Returns immediately with the child name, id, and effective route; completion is delivered automatically through the host subagent tree, and you can use list_agents, send_message, or interrupt_agent for follow-up. Omit provider, model, and reasoning_effort to use the preset route (or inherit the parent route if the preset sets no model). Supply provider and model together (plus optional reasoning_effort) to override the preset route for this single call.' +
+        'Preferred tool for delegating fresh, self-contained sub-tasks using one of the configured Agent Teams presets (combining its role instructions and bound LLM route without creating a DAG run or git worktree). Prefer this over the generic subagent tool whenever a configured preset fits; use subagent_fork only when the child must inherit this conversation’s completed turns. Returns state=started with the child name, id, and effective route (not a completion result); completion is delivered automatically through the host subagent tree, and you can use list_agents, send_message, or interrupt_agent for follow-up. Omit provider, model, and reasoning_effort to use the preset route (or inherit the parent route if the preset sets no model). Supply provider and model together (plus optional reasoning_effort) to override the preset route for this single call.' +
         (initialPresetLines.length ? '\nAvailable presets:\n' + initialPresetLines.join('\n') : ''),
       parameters: {
         preset: {
@@ -928,7 +928,7 @@ export function apply(ctx, config = {}, { importer = importTickets, reporter = w
       async execute(args, exec) {
         if (closing) throw new Error('Agent Teams plugin is stopping')
         const parent = exec.agent
-        if (!parent) throw new Error('Requires a live calling agent')
+        if (!parent || ctx.agents.get(parent.id) !== parent) throw new Error('Requires a live calling agent')
 
         const presetId = typeof args.preset === 'string' ? args.preset.trim() : ''
         const current = settings()
@@ -1023,6 +1023,8 @@ export function apply(ctx, config = {}, { importer = importTickets, reporter = w
           )
         }
 
+        if (closing) throw new Error('Agent Teams plugin is stopping')
+        if (ctx.agents.get(parent.id) !== parent) throw new Error('Requires a live calling agent')
         exec.signal?.throwIfAborted?.()
 
         const instructions = String(spec.instructions ?? '').trim()
@@ -1078,6 +1080,7 @@ export function apply(ctx, config = {}, { importer = importTickets, reporter = w
         const skippedPrimary = !hasOverride && Boolean(model) && resolved.skipped.some((s) => s.model === model)
         return {
           kind: 'activation',
+          state: 'started',
           preset: presetId,
           name: started.name,
           subagentId: started.childId,
