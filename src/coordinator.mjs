@@ -141,7 +141,7 @@ function reviewText(meta, first) {
   return first
     ? 'Review step: append one reviewer ticket with dag_add to runId ' + meta.runId +
         ', depending on the integrated tickets. Its worktree must check ' + branch + ' against ' + meta.baseSha +
-        ' and commit only a review evidence record, not product changes. Add separate fix tickets for accepted findings and note any findings not fixed. Use only checks already approved for this run.'
+        ' using git diff ' + meta.baseSha + '...' + branch + '. Commit only a review evidence record, not product changes. Add separate fix tickets for accepted findings and note any findings not fixed. Use only checks already approved for this run.'
     : 'Review fixes are integrated. This run had its review round; report to the user without reviewing again.'
 }
 // Tickets whose route the user chose: every ticket except those dag_add
