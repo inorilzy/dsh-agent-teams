@@ -478,7 +478,7 @@ test('dag_import is captain-only, reads in the captain cwd, and the captain is t
   assert.doesNotMatch(text, /reviews each run once/)
   const review = harness({ reviewOnComplete: true })
   assert.equal(review.api.reviewOnComplete, true)
-  assert.match(review.sections.find((s) => s.name === 'tool:dsh-agent-teams').text(), /reviews each run once.*code-review/)
+  assert.match(review.sections.find((s) => s.name === 'tool:dsh-agent-teams').text(), /reviews each run once.*reviewer ticket/)
   await h.close()
 })
 
@@ -546,7 +546,7 @@ test('the captain section states the check timeout, the worker cap, preset choic
   assert.match(text, /scribe for docs, comments, config and the mechanical ticket that registers upstream modules/)
   assert.match(text, /debugger for bug fixes and failing checks, which automatic fix tickets also use/)
   assert.match(text, /conflict is sent back to the ticket worker automatically/)
-  assert.match(text, /dag_retry, which submits that commit without starting a new worker/)
+  assert.match(text, /retry or add a repair ticket; do not edit a ticket worktree yourself/)
   await h.close()
 })
 
@@ -555,10 +555,10 @@ test('the captain section says when to use the plugin, names Agent Teams, lists 
   const section = h.sections.find((s) => s.name === 'tool:dsh-agent-teams')
   const text = typeof section.text === 'function' ? section.text() : section.text
   assert.match(text, /Agent Teams/i, 'the plugin answers to Agent Teams requests')
-  assert.match(text, /two or more tickets/i, 'used only when the work splits into 2+ tickets')
+  assert.match(text, /one or more tickets/i, 'small explicit tasks also use a ticket')
   assert.match(text, /explicitly/i)
   assert.match(text, /\/dag/)
-  assert.match(text, /Only an explicit \/dag command injects the captain directive/i)
+  assert.match(text, /ordinary request outside Agent Teams can stay direct/i)
   assert.match(text, /lint.*unit-tests|unit-tests.*lint/s, 'the configured check IDs are listed by name')
   assert.match(text, /verification is optional/i, 'verify may be left empty')
   assert.match(text, /"checks"/, 'the captain may write its own checks into the manifest')

@@ -673,7 +673,7 @@ for (const { workers, title, custom } of cases)
     },
   )
 
-test('real DSH SDK: preset explorer, implementer and verifier report to one captain without creating a DAG',
+test('real DSH SDK: read-only investigation hands off to dependent DAG implementation and verifier tickets',
   { skip: !binPath || preflightError ? notRun : false, timeout: 90000 },
   async (t) => {
     const bin = realpathSync(binPath)
@@ -683,6 +683,11 @@ test('real DSH SDK: preset explorer, implementer and verifier report to one capt
     mkdirSync(repo)
     const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim()
     git('init', '-q', '-b', 'main')
+    git('config', 'user.name', 'Local Fixture')
+    git('config', 'user.email', 'fixture@example.invalid')
+    git('commit', '-q', '--allow-empty', '-m', 'base')
+    const runId = 'ticket-only-fixture'
+    const explorationErrors = []
     const childTurns = [], finished = [], toolResults = [], pending = new Map()
     let fixtureError, stderr = '', next = 0, stage = 0
     const server = createServer(async (req, res) => {
@@ -692,7 +697,6 @@ test('real DSH SDK: preset explorer, implementer and verifier report to one capt
         const request = JSON.parse(raw)
         const messages = JSON.stringify(request.messages)
         const errors = fixtureToolErrors(request.messages)
-        assert.deepEqual(errors, [])
         if (messages.includes('ROOT-PRESET-HANDOFF')) {
           if (stage === 0) {
             stage++
@@ -703,36 +707,47 @@ test('real DSH SDK: preset explorer, implementer and verifier report to one capt
           }
           if (stage === 1 && messages.includes('FIXTURE-EXPLORATION-DONE')) {
             stage++
-            return reply(res, 'dag_preset_subagent', {
-              preset: 'implementer', name: 'fixture-build',
-              description: 'Prepare fixture result', prompt: 'CHILD-BUILD-PRESET',
-            }, { id: 'call-build-preset' })
+            return reply(res, 'dag_run', { runId, manifest: {
+              specId: runId, baseRef: 'main', maxWorkers: 1,
+              tickets: [
+                { id: 'A', title: 'Implement fixture', prompt: 'DAG-BUILD-FIXTURE', agent: 'implementer' },
+                { id: 'V', title: 'Verify fixture', prompt: 'DAG-VERIFY-FIXTURE', dependsOn: ['A'], agent: 'verifier' },
+              ],
+            } }, { id: 'call-start-run' })
           }
-          if (stage === 2 && messages.includes('FIXTURE-BUILD-DELIVERED')) {
+          if (stage === 2) {
+            assert.deepEqual(errors, [])
             stage++
             return reply(res, 'dag_preset_subagent', {
-              preset: 'verifier', name: 'fixture-verify',
-              description: 'Independently verify fixture result',
-              prompt: 'CHILD-VERIFY-PRESET: verify the fixed candidate FIXTURE-BUILD-DELIVERED',
-            }, { id: 'call-verify-preset' })
+              preset: 'verifier', name: 'bypass-attempt',
+              description: 'Invalid outside verification', prompt: 'NO-BYPASS-CHILD',
+            }, { id: 'call-bypass' })
           }
-          if (stage === 3 && messages.includes('FIXTURE-VERIFICATION-DONE')) stage++
+          if (stage === 3) {
+            assert.match(errors.join(' '), /DAG already submitted/)
+            stage++
+          }
           return reply(res)
         }
         if (messages.includes('CHILD-EXPLORE-PRESET')) {
           assert.ok(messages.includes('Role (explorer):'))
-          childTurns.push('explorer')
+          if (!messages.includes('call-forbidden-write')) {
+            childTurns.push('explorer')
+            return reply(res, 'write', { path: 'forbidden.txt', content: 'must not exist' }, { id: 'call-forbidden-write' })
+          }
+          assert.match(errors.join(' '), /investigation can only read\/search files/)
+          explorationErrors.push(...errors)
           return reply(res, undefined, undefined, { text: 'FIXTURE-EXPLORATION-DONE' })
         }
-        if (messages.includes('CHILD-BUILD-PRESET')) {
-          assert.match(messages, /Role \(implementer\):/)
-          childTurns.push('implementer')
-          return reply(res, undefined, undefined, { text: 'FIXTURE-BUILD-DELIVERED' })
-        }
-        assert.match(messages, /Role \(verifier\):/)
-        assert.match(messages, /CHILD-VERIFY-PRESET.*FIXTURE-BUILD-DELIVERED/)
-        childTurns.push('verifier')
-        return reply(res, undefined, undefined, { text: 'FIXTURE-VERIFICATION-DONE' })
+        assert.deepEqual(errors, [])
+        const verify = messages.includes('DAG-VERIFY-FIXTURE')
+        const id = verify ? 'V' : 'A'
+        const role = verify ? 'verifier' : 'implementer'
+        assert.ok(messages.includes('Role (' + role + '):'))
+        if (messages.includes('call-bash') || messages.includes('call-pwsh')) return reply(res)
+        childTurns.push(role)
+        return commitFixture(res, request.tools, { runId, id, requires: verify ? ['A'] : [],
+          description: verify ? 'Check implementation exists in candidate and record evidence' : 'Commit the implementation fixture' })
       } catch (error) {
         fixtureError = error
         res.writeHead(500).end('Fixture failed')
@@ -745,12 +760,13 @@ test('real DSH SDK: preset explorer, implementer and verifier report to one capt
       PATH: process.env.PATH, HOME: root, DSH_HOME: home,
       DEEPSEEK_API_KEY: 'local-fixture-only',
       DEEPSEEK_BASE_URL: 'http://127.0.0.1:' + server.address().port,
-      DSH_TELEMETRY_MODE: 'OFF', NO_PROXY: '127.0.0.1', TERM: 'dumb',
+      DSH_TELEMETRY_MODE: 'OFF', DSH_PERMISSION_MODE: 'danger-full-access', NO_PROXY: '127.0.0.1', TERM: 'dumb',
     }
     const tarball = fixtureTarball(project, root, { cwd: root })
     execFileSync(process.execPath, [bin, 'plugin', '--profile', 'sdk', 'add', tarball], { cwd: repo, env })
     writeFileSync(join(home, 'profiles', 'sdk', 'cordis.patch.yml'),
-      JSON.stringify([{ id: 'session-telemetry-otel', disabled: true }]))
+      JSON.stringify([{ id: 'session-telemetry-otel', disabled: true },
+        { id: 'dsh-agent-teams', config: { requireApproval: false } }]))
     const cp = spawn(process.execPath, [bin, '--profile', 'sdk'], { cwd: repo, env, stdio: ['pipe', 'pipe', 'pipe'] })
     const exit = once(cp, 'exit')
     cleanup(async () => {
@@ -786,7 +802,8 @@ test('real DSH SDK: preset explorer, implementer and verifier report to one capt
     await ask('session/prompt', {
       sessionId: 'captain', contentBlocks: [{ type: 'text', text: 'ROOT-PRESET-HANDOFF' }],
     })
-    for (let i = 0; i < 400 && (stage !== 4 || finished.length < 3 || toolResults.length < 3); i++) {
+    for (let i = 0; i < 400 && (stage !== 4 || finished.length < 3 || !existsSync(join(repo, '.git', 'dsh-agent-teams', 'runs', runId, 'state.sqlite')) || !readFixtureLedger(repo, runId, (db) =>
+      db.prepare("SELECT status FROM tickets WHERE id='V'").get()?.status === 'INTEGRATED')); i++) {
       if (fixtureError) throw fixtureError
       if (cp.exitCode !== null) throw Error('DSH exited: ' + stderr)
       await delay(75)
@@ -801,12 +818,11 @@ test('real DSH SDK: preset explorer, implementer and verifier report to one capt
       assert.ok(event.childSessionId, evidence)
       assert.equal(event.stopReason, 'completed', evidence)
     }
-    assert.equal(toolResults.length, 3, evidence)
-    for (const [index, event] of finished.entries()) {
-      assert.ok(toolResults[index].includes(event.childSessionId), evidence)
-      assert.match(toolResults[index], /state\\*":\s*\\*"started/, evidence)
-    }
-    assert.equal(git('worktree', 'list', '--porcelain').split('\n').filter(line => line.startsWith('worktree ')).length, 1)
-    assert.equal(existsSync(join(repo, '.git', 'dsh-agent-teams', 'runs')), false)
+    assert.equal(explorationErrors.length, 1, evidence)
+    assert.equal(existsSync(join(repo, 'forbidden.txt')), false)
+    assertAttemptEvidence(repo, runId, ['A', 'V'])
+    assert.equal(git('show', 'integration/' + runId + ':A.txt'), 'fixture')
+    assert.equal(git('show', 'integration/' + runId + ':V.txt'), 'fixture')
+    assert.equal(existsSync(join(repo, 'A.txt')), false)
     await ask('shutdown', {})
   })

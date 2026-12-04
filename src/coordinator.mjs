@@ -139,12 +139,9 @@ function eventText(meta, event, review = '') {
 function reviewText(meta, first) {
   const branch = meta.ref.replace(/^refs\/heads\//, '')
   return first
-    ? 'Review step: run the code-review skill on this run before reporting. Fixed point ' + meta.baseSha +
-        '; review ' + branch + ' rather than HEAD: git diff ' + meta.baseSha + '...' + branch +
-        ' and git log ' + meta.baseSha + '..' + branch + '. Use the spec this run was built from. ' +
-        'Turn each finding you accept into a small fix ticket and add it with dag_add to runId ' + meta.runId +
-        ' (verify may name only check IDs this run already uses). Write down why for each finding you do not fix. ' +
-        'If nothing needs fixing, report to the user now.'
+    ? 'Review step: append one reviewer ticket with dag_add to runId ' + meta.runId +
+        ', depending on the integrated tickets. Its worktree must check ' + branch + ' against ' + meta.baseSha +
+        ' and commit only a review evidence record, not product changes. Add separate fix tickets for accepted findings and note any findings not fixed. Use only checks already approved for this run.'
     : 'Review fixes are integrated. This run had its review round; report to the user without reviewing again.'
 }
 // Tickets whose route the user chose: every ticket except those dag_add
