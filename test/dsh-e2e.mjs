@@ -673,7 +673,7 @@ for (const { workers, title, custom } of cases)
     },
   )
 
-test('real DSH SDK: a preset implementer hands off to a distinct verifier without creating a DAG',
+test('real DSH SDK: preset explorer, implementer and verifier report to one captain without creating a DAG',
   { skip: !binPath || preflightError ? notRun : false, timeout: 90000 },
   async (t) => {
     const bin = realpathSync(binPath)
@@ -697,11 +697,18 @@ test('real DSH SDK: a preset implementer hands off to a distinct verifier withou
           if (stage === 0) {
             stage++
             return reply(res, 'dag_preset_subagent', {
+              preset: 'explorer', name: 'fixture-explore',
+              description: 'Inspect fixture scope', prompt: 'CHILD-EXPLORE-PRESET',
+            }, { id: 'call-explore-preset' })
+          }
+          if (stage === 1 && messages.includes('FIXTURE-EXPLORATION-DONE')) {
+            stage++
+            return reply(res, 'dag_preset_subagent', {
               preset: 'implementer', name: 'fixture-build',
               description: 'Prepare fixture result', prompt: 'CHILD-BUILD-PRESET',
             }, { id: 'call-build-preset' })
           }
-          if (stage === 1 && messages.includes('FIXTURE-BUILD-DELIVERED')) {
+          if (stage === 2 && messages.includes('FIXTURE-BUILD-DELIVERED')) {
             stage++
             return reply(res, 'dag_preset_subagent', {
               preset: 'verifier', name: 'fixture-verify',
@@ -709,8 +716,13 @@ test('real DSH SDK: a preset implementer hands off to a distinct verifier withou
               prompt: 'CHILD-VERIFY-PRESET: verify the fixed candidate FIXTURE-BUILD-DELIVERED',
             }, { id: 'call-verify-preset' })
           }
-          if (stage === 2 && messages.includes('FIXTURE-VERIFICATION-DONE')) stage++
+          if (stage === 3 && messages.includes('FIXTURE-VERIFICATION-DONE')) stage++
           return reply(res)
+        }
+        if (messages.includes('CHILD-EXPLORE-PRESET')) {
+          assert.ok(messages.includes('Role (explorer):'))
+          childTurns.push('explorer')
+          return reply(res, undefined, undefined, { text: 'FIXTURE-EXPLORATION-DONE' })
         }
         if (messages.includes('CHILD-BUILD-PRESET')) {
           assert.match(messages, /Role \(implementer\):/)
@@ -774,22 +786,22 @@ test('real DSH SDK: a preset implementer hands off to a distinct verifier withou
     await ask('session/prompt', {
       sessionId: 'captain', contentBlocks: [{ type: 'text', text: 'ROOT-PRESET-HANDOFF' }],
     })
-    for (let i = 0; i < 400 && (stage !== 3 || finished.length < 2 || toolResults.length < 2); i++) {
+    for (let i = 0; i < 400 && (stage !== 4 || finished.length < 3 || toolResults.length < 3); i++) {
       if (fixtureError) throw fixtureError
       if (cp.exitCode !== null) throw Error('DSH exited: ' + stderr)
       await delay(75)
     }
     if (fixtureError) throw fixtureError
     const evidence = JSON.stringify({ stage, childTurns, finished, toolResults, stderr })
-    assert.equal(stage, 3, evidence)
-    assert.deepEqual(childTurns, ['implementer', 'verifier'], evidence)
-    assert.equal(finished.length, 2, evidence)
-    assert.notEqual(finished[0].childSessionId, finished[1].childSessionId, evidence)
+    assert.equal(stage, 4, evidence)
+    assert.deepEqual(childTurns, ['explorer', 'implementer', 'verifier'], evidence)
+    assert.equal(finished.length, 3, evidence)
+    assert.equal(new Set(finished.map(event => event.childSessionId)).size, 3, evidence)
     for (const event of finished) {
       assert.ok(event.childSessionId, evidence)
       assert.equal(event.stopReason, 'completed', evidence)
     }
-    assert.equal(toolResults.length, 2, evidence)
+    assert.equal(toolResults.length, 3, evidence)
     for (const [index, event] of finished.entries()) {
       assert.ok(toolResults[index].includes(event.childSessionId), evidence)
       assert.match(toolResults[index], /state\\*":\s*\\*"started/, evidence)
