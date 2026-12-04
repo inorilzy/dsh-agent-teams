@@ -49,6 +49,8 @@ function mockLlm(catalog = {}) {
 function harness({ agents, llm, parentOptions } = {}) {
   const tools = new Map()
   const sections = []
+  const hooks = new Map()
+  const settle = []
   const started = []
   let cleanup
   let nextSeq = 1
@@ -78,22 +80,22 @@ function harness({ agents, llm, parentOptions } = {}) {
     agents: { get: (id) => roster.get(id), list: () => [...roster.values()] },
     workingDirectory: { ensure: async () => '/repo' },
     sessions: { flush: async () => true },
-    sessionQuery: { readSession: async () => ({ session: root.session.header, inheritedEventCount: 0, events: [] }) },
+    sessionQuery: { readSession: async (id) => ({ session: root.session.header, inheritedEventCount: 0, events: started.filter(spec => spec.childId === id).map(spec => ({ type: 'subagent/descriptor', data: { label: spec.label } })) }) },
     subagents: {
       async startActivation(spec) {
         started.push(spec)
         const seq = nextSeq++
         return {
-          childId: 'child-' + seq,
+          childId: spec.childId,
           name: spec.name ?? 'agent-' + seq,
-          result: new Promise(() => {}),
+          result: new Promise(resolve => settle.push(resolve)),
           dispose: async () => {},
         }
       },
     },
     logger: { warn() {} },
     get: (service) => (service === 'llm' ? llm : undefined),
-    on() {},
+    on(event, fn) { hooks.set(event, fn) },
     effect: (start) => {
       cleanup = start()
     },
@@ -108,6 +110,8 @@ function harness({ agents, llm, parentOptions } = {}) {
 
   return {
     ctx,
+    hooks,
+    settle,
     root,
     tools,
     sections,
@@ -171,11 +175,11 @@ test('dag_preset_subagent injects preset instructions, passes flat 0.2.2 startAc
   assert.equal(spec.cwd, 'packages/core')
   assert.equal(spec.name, 'arch-1')
   assert.equal(spec.signal, signal)
-  assert.equal(spec.label, 'architect [reasoner-1 · high] · Design module boundaries')
+  assert.equal(spec.label, 'dsh-agent-teams-investigation/architect [reasoner-1 · high] · Design module boundaries')
   assert.equal(spec.label.startsWith('dsh-agent-teams/'), false)
-  assert.deepEqual(spec.prompt, [
-    { type: 'text', text: 'Role (architect): Design clean interfaces first.\n\nTask:\nOutline the new storage API.' },
-  ])
+  assert.match(spec.prompt[0].text, /Role \(architect\): Design clean interfaces first/)
+  assert.match(spec.prompt[0].text, /Read-only pre-DAG investigation/)
+  assert.match(spec.prompt[0].text, /Outline the new storage API/)
   assert.deepEqual(spec.agentOptions, {
     provider: 'acme',
     model: 'reasoner-1',
@@ -186,7 +190,7 @@ test('dag_preset_subagent injects preset instructions, passes flat 0.2.2 startAc
     state: 'started',
     preset: 'architect',
     name: 'arch-1',
-    subagentId: 'child-1',
+    subagentId: h.started[0].childId,
     provider: 'acme',
     model: 'reasoner-1',
     reasoningEffort: 'high',
@@ -196,7 +200,7 @@ test('dag_preset_subagent injects preset instructions, passes flat 0.2.2 startAc
   await h.close()
 })
 
-test('preset without model omits agentOptions, passes prompt verbatim when instructions are empty, and reports inherited route', async () => {
+test('preset without model omits agentOptions, injects investigation policy without role instructions, and reports inherited route', async () => {
   const agents = {
     helper: {
       name: '助手',
@@ -226,14 +230,14 @@ test('preset without model omits agentOptions, passes prompt verbatim when instr
   assert.equal(Object.hasOwn(spec, 'agentOptions'), false)
   assert.equal(Object.hasOwn(spec, 'name'), false)
   assert.equal(Object.hasOwn(spec, 'cwd'), false)
-  assert.equal(spec.label, 'helper [main-1 · medium] · Inspect build script')
-  assert.deepEqual(spec.prompt, [{ type: 'text', text: 'Check how package scripts run.' }])
+  assert.equal(spec.label, 'dsh-agent-teams-investigation/helper [main-1 · medium] · Inspect build script')
+  assert.match(spec.prompt[0].text, /Read-only pre-DAG investigation[\s\S]*Check how package scripts run/)
   assert.deepEqual(receipt, {
     kind: 'activation',
     state: 'started',
     preset: 'helper',
     name: 'agent-1',
-    subagentId: 'child-1',
+    subagentId: h.started[0].childId,
     provider: 'host',
     model: 'main-1',
     reasoningEffort: 'medium',
@@ -278,13 +282,13 @@ test('one-off route override replaces preset route without inheriting stale effo
     model: 'fast-2',
   })
   assert.deepEqual(h.started[0].agentOptions, { provider: 'beta', model: 'fast-2' })
-  assert.equal(h.started[0].label, 'debugger [fast-2] · Check flaky test')
+  assert.equal(h.started[0].label, 'dsh-agent-teams-investigation/debugger [fast-2] · Check flaky test')
   assert.deepEqual(r1, {
     kind: 'activation',
     state: 'started',
     preset: 'debugger',
     name: 'agent-1',
-    subagentId: 'child-1',
+    subagentId: h.started[0].childId,
     provider: 'beta',
     model: 'fast-2',
     inherited: false,
@@ -301,13 +305,13 @@ test('one-off route override replaces preset route without inheriting stale effo
     reasoning_effort: 'low',
   })
   assert.deepEqual(h.started[1].agentOptions, { provider: 'beta', model: 'fast-2', reasoningEffort: 'low' })
-  assert.equal(h.started[1].label, 'plain [fast-2 · low] · Quick scan')
+  assert.equal(h.started[1].label, 'dsh-agent-teams-investigation/plain [fast-2 · low] · Quick scan')
   assert.deepEqual(r2, {
     kind: 'activation',
     state: 'started',
     preset: 'plain',
     name: 'agent-2',
-    subagentId: 'child-2',
+    subagentId: h.started[1].childId,
     provider: 'beta',
     model: 'fast-2',
     reasoningEffort: 'low',
@@ -453,8 +457,8 @@ test('input validation, shutdown guard, abort signal, and dynamic preset visibil
   const h = harness({ agents: volatileAgents, llm })
 
   const section = h.sections.find((s) => s.name === 'tool:dsh-agent-teams')
-  assert.match(section.text(), /prefer dag_preset_subagent over the generic subagent tool/)
-  assert.match(section.text(), /subagent_fork/)
+  assert.match(section.text(), /dag_preset_subagent only for necessary read-only investigation/)
+  assert.match(section.text(), /all implementation, tests, independent verification and repairs are tickets/)
   assert.match(section.text(), /- architect \(架构\) \[inherit\]: 先定接口/)
 
   // Volatile update adds a new preset with a bound model; both system prompt and tool pick it up immediately.
@@ -533,4 +537,28 @@ test('preset dispatch does not start an activation after shutdown during route r
   }
   await assert.rejects(h.invoke({ preset: 'implementer', description: 'Prepare the change', prompt: 'Plan the change' }), /stopping/)
   assert.deepEqual(h.started, [])
+})
+
+test('only investigation tools work before DAG submission; accepted plans close that path', async () => {
+  const h = harness()
+  const args = { preset: 'explorer', description: 'Investigate fixture', prompt: 'Read the project' }
+  const receipt = await h.invoke(args)
+  const investigation = { id: receipt.subagentId, session: { header: { origin: 'subagent', parentSession: h.root.id } } }
+  const authorize = h.hooks.get('tools/pre-execute')
+  const next = async () => ({ kind: 'allow' })
+  for (const name of ['read', 'grep', 'glob'])
+    assert.equal((await authorize({ agent: investigation, name }, next)).kind, 'allow')
+  for (const name of ['bash', 'write', 'subagent', 'subagent_fork', 'dag_run'])
+    assert.equal((await authorize({ agent: investigation, name }, next)).kind, 'deny')
+  await assert.rejects(h.invoke(args, { agent: investigation }), /top-level captain/)
+  const submit = () => h.tools.get('dag_run').execute({ runId: 'r', manifest: {} }, { agent: h.root })
+  await assert.rejects(submit(), /investigation to report/)
+  h.settle[0]()
+  await new Promise(resolve => setImmediate(resolve))
+  await submit()
+  await assert.rejects(h.invoke(args), /already submitted/)
+  assert.equal((await authorize({ agent: h.root, name: 'subagent' }, next)).kind, 'deny')
+  assert.equal((await authorize({ agent: investigation, name: 'read' }, next)).kind, 'deny')
+  assert.equal((await authorize({ agent: h.root, name: 'read' }, next)).kind, 'allow')
+  await h.close()
 })

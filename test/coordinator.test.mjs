@@ -1483,7 +1483,7 @@ test('reviewOnComplete asks for one review round on the first completion and not
     await co.start({ ...q, manifest: { spec_id: 'rv', tickets: [{ id: 'A', title: 'A' }] } })
     await until(async () => completions().length === 1, 'first completion notice')
     const base = await git(cwd, 'rev-parse', 'main')
-    assert.match(completions()[0], /Review step: run the code-review skill/)
+    assert.match(completions()[0], /Review step: append one reviewer ticket/)
     assert.ok(completions()[0].includes('git diff ' + base + '...integration/review'), completions()[0])
     assert.match(completions()[0], /dag_add to runId review/)
     await co.add({ ...q, tickets: [{ id: 'FIX1', title: 'Review fix' }] })
