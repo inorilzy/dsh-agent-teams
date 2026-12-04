@@ -183,6 +183,7 @@ test('dag_preset_subagent injects preset instructions, passes flat 0.2.2 startAc
   })
   assert.deepEqual(receipt, {
     kind: 'activation',
+    state: 'started',
     preset: 'architect',
     name: 'arch-1',
     subagentId: 'child-1',
@@ -229,6 +230,7 @@ test('preset without model omits agentOptions, passes prompt verbatim when instr
   assert.deepEqual(spec.prompt, [{ type: 'text', text: 'Check how package scripts run.' }])
   assert.deepEqual(receipt, {
     kind: 'activation',
+    state: 'started',
     preset: 'helper',
     name: 'agent-1',
     subagentId: 'child-1',
@@ -279,6 +281,7 @@ test('one-off route override replaces preset route without inheriting stale effo
   assert.equal(h.started[0].label, 'debugger [fast-2] · Check flaky test')
   assert.deepEqual(r1, {
     kind: 'activation',
+    state: 'started',
     preset: 'debugger',
     name: 'agent-1',
     subagentId: 'child-1',
@@ -301,6 +304,7 @@ test('one-off route override replaces preset route without inheriting stale effo
   assert.equal(h.started[1].label, 'plain [fast-2 · low] · Quick scan')
   assert.deepEqual(r2, {
     kind: 'activation',
+    state: 'started',
     preset: 'plain',
     name: 'agent-2',
     subagentId: 'child-2',
@@ -501,4 +505,32 @@ test('input validation, shutdown guard, abort signal, and dynamic preset visibil
     h.invoke({ preset: 'architect', description: 'd', prompt: 'p' }),
     /Agent Teams plugin is stopping/,
   )
+})
+
+test('preset dispatch refuses a stale or replaced caller, even after asynchronous route resolution', async () => {
+  const llm = mockLlm({ acme: { example: [] } })
+  const args = { preset: 'implementer', description: 'Prepare the change', prompt: 'Plan the change' }
+  const agents = { implementer: { provider: 'acme', model: 'example' } }
+  const h = harness({ agents, llm })
+  await assert.rejects(h.invoke(args, { agent: { ...h.root } }), /live calling agent/)
+  const originalList = llm.listModels
+  llm.listModels = async (...args) => {
+    h.ctx.agents.get = () => ({ ...h.root })
+    return originalList(...args)
+  }
+  await assert.rejects(h.invoke(args), /live calling agent/)
+  assert.deepEqual(h.started, [])
+  await h.close()
+})
+
+test('preset dispatch does not start an activation after shutdown during route resolution', async () => {
+  const llm = mockLlm({ acme: { example: [] } })
+  const h = harness({ agents: { implementer: { provider: 'acme', model: 'example' } }, llm })
+  const originalList = llm.listModels
+  llm.listModels = async (...args) => {
+    await h.close()
+    return originalList(...args)
+  }
+  await assert.rejects(h.invoke({ preset: 'implementer', description: 'Prepare the change', prompt: 'Plan the change' }), /stopping/)
+  assert.deepEqual(h.started, [])
 })

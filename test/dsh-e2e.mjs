@@ -672,3 +672,141 @@ for (const { workers, title, custom } of cases)
       await ask('shutdown', {})
     },
   )
+
+test('real DSH SDK: preset explorer, implementer and verifier report to one captain without creating a DAG',
+  { skip: !binPath || preflightError ? notRun : false, timeout: 90000 },
+  async (t) => {
+    const bin = realpathSync(binPath)
+    const root = mkdtempSync(join(tmpdir(), 'dsh-preset-handoff-'))
+    const cleanup = fixtureCleanup(t, root)
+    const repo = join(root, 'repo'), home = join(root, 'dsh')
+    mkdirSync(repo)
+    const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim()
+    git('init', '-q', '-b', 'main')
+    const childTurns = [], finished = [], toolResults = [], pending = new Map()
+    let fixtureError, stderr = '', next = 0, stage = 0
+    const server = createServer(async (req, res) => {
+      try {
+        let raw = ''
+        for await (const chunk of req) raw += chunk
+        const request = JSON.parse(raw)
+        const messages = JSON.stringify(request.messages)
+        const errors = fixtureToolErrors(request.messages)
+        assert.deepEqual(errors, [])
+        if (messages.includes('ROOT-PRESET-HANDOFF')) {
+          if (stage === 0) {
+            stage++
+            return reply(res, 'dag_preset_subagent', {
+              preset: 'explorer', name: 'fixture-explore',
+              description: 'Inspect fixture scope', prompt: 'CHILD-EXPLORE-PRESET',
+            }, { id: 'call-explore-preset' })
+          }
+          if (stage === 1 && messages.includes('FIXTURE-EXPLORATION-DONE')) {
+            stage++
+            return reply(res, 'dag_preset_subagent', {
+              preset: 'implementer', name: 'fixture-build',
+              description: 'Prepare fixture result', prompt: 'CHILD-BUILD-PRESET',
+            }, { id: 'call-build-preset' })
+          }
+          if (stage === 2 && messages.includes('FIXTURE-BUILD-DELIVERED')) {
+            stage++
+            return reply(res, 'dag_preset_subagent', {
+              preset: 'verifier', name: 'fixture-verify',
+              description: 'Independently verify fixture result',
+              prompt: 'CHILD-VERIFY-PRESET: verify the fixed candidate FIXTURE-BUILD-DELIVERED',
+            }, { id: 'call-verify-preset' })
+          }
+          if (stage === 3 && messages.includes('FIXTURE-VERIFICATION-DONE')) stage++
+          return reply(res)
+        }
+        if (messages.includes('CHILD-EXPLORE-PRESET')) {
+          assert.ok(messages.includes('Role (explorer):'))
+          childTurns.push('explorer')
+          return reply(res, undefined, undefined, { text: 'FIXTURE-EXPLORATION-DONE' })
+        }
+        if (messages.includes('CHILD-BUILD-PRESET')) {
+          assert.match(messages, /Role \(implementer\):/)
+          childTurns.push('implementer')
+          return reply(res, undefined, undefined, { text: 'FIXTURE-BUILD-DELIVERED' })
+        }
+        assert.match(messages, /Role \(verifier\):/)
+        assert.match(messages, /CHILD-VERIFY-PRESET.*FIXTURE-BUILD-DELIVERED/)
+        childTurns.push('verifier')
+        return reply(res, undefined, undefined, { text: 'FIXTURE-VERIFICATION-DONE' })
+      } catch (error) {
+        fixtureError = error
+        res.writeHead(500).end('Fixture failed')
+      }
+    })
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    cleanup(() => { server.closeAllConnections(); server.close() })
+    const env = {
+      PATH: process.env.PATH, HOME: root, DSH_HOME: home,
+      DEEPSEEK_API_KEY: 'local-fixture-only',
+      DEEPSEEK_BASE_URL: 'http://127.0.0.1:' + server.address().port,
+      DSH_TELEMETRY_MODE: 'OFF', NO_PROXY: '127.0.0.1', TERM: 'dumb',
+    }
+    const tarball = fixtureTarball(project, root, { cwd: root })
+    execFileSync(process.execPath, [bin, 'plugin', '--profile', 'sdk', 'add', tarball], { cwd: repo, env })
+    writeFileSync(join(home, 'profiles', 'sdk', 'cordis.patch.yml'),
+      JSON.stringify([{ id: 'session-telemetry-otel', disabled: true }]))
+    const cp = spawn(process.execPath, [bin, '--profile', 'sdk'], { cwd: repo, env, stdio: ['pipe', 'pipe', 'pipe'] })
+    const exit = once(cp, 'exit')
+    cleanup(async () => {
+      if (cp.exitCode === null && cp.signalCode === null) cp.kill()
+      await exit
+    })
+    cp.stderr.on('data', (d) => { stderr = (stderr + d).slice(-6000) })
+    createInterface({ input: cp.stdout }).on('line', (line) => {
+      let frame
+      try { frame = JSON.parse(line) } catch { return }
+      if (frame.id != null) {
+        const slot = pending.get(frame.id)
+        pending.delete(frame.id)
+        if (slot) frame.error ? slot.reject(Error(JSON.stringify(frame.error))) : slot.resolve(frame.result)
+      } else if (frame.method === 'subagent.finished') {
+        finished.push(frame.params)
+      } else if (frame.method === 'session.event' && frame.params.event.type === 'tool/result') {
+        toolResults.push(JSON.stringify(frame.params.event.data))
+      }
+    })
+    const ask = (method, params) => new Promise((resolve, reject) => {
+      const id = ++next
+      pending.set(id, { resolve, reject })
+      cp.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n')
+    })
+    cp.once('exit', () => {
+      for (const slot of pending.values()) slot.reject(Error('DSH exited: ' + stderr))
+    })
+    await ask('initialize', {
+      cwd: repo, provider: 'deepseek-official', model: 'deepseek-v4-pro',
+      reasoningEffort: 'off', maxTokens: 2000,
+    })
+    await ask('session/prompt', {
+      sessionId: 'captain', contentBlocks: [{ type: 'text', text: 'ROOT-PRESET-HANDOFF' }],
+    })
+    for (let i = 0; i < 400 && (stage !== 4 || finished.length < 3 || toolResults.length < 3); i++) {
+      if (fixtureError) throw fixtureError
+      if (cp.exitCode !== null) throw Error('DSH exited: ' + stderr)
+      await delay(75)
+    }
+    if (fixtureError) throw fixtureError
+    const evidence = JSON.stringify({ stage, childTurns, finished, toolResults, stderr })
+    assert.equal(stage, 4, evidence)
+    assert.deepEqual(childTurns, ['explorer', 'implementer', 'verifier'], evidence)
+    assert.equal(finished.length, 3, evidence)
+    assert.equal(new Set(finished.map(event => event.childSessionId)).size, 3, evidence)
+    for (const event of finished) {
+      assert.ok(event.childSessionId, evidence)
+      assert.equal(event.stopReason, 'completed', evidence)
+    }
+    assert.equal(toolResults.length, 3, evidence)
+    for (const [index, event] of finished.entries()) {
+      assert.ok(toolResults[index].includes(event.childSessionId), evidence)
+      assert.match(toolResults[index], /state\\*":\s*\\*"started/, evidence)
+    }
+    assert.equal(git('worktree', 'list', '--porcelain').split('\n').filter(line => line.startsWith('worktree ')).length, 1)
+    assert.equal(existsSync(join(repo, '.git', 'dsh-agent-teams', 'runs')), false)
+    await ask('shutdown', {})
+  })

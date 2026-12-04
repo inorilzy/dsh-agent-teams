@@ -1,6 +1,6 @@
 // This models only the provider's Messages SSE protocol. DSH executes the tools,
 // actually creates the child and its Git commit, then wakes the original captain.
-export function reply(res, tool, input) {
+export function reply(res, tool, input, { id = 'call-' + tool, text = 'Fixture turn complete.' } = {}) {
   res.writeHead(200, { 'Content-Type': 'text/event-stream' })
   const write = (type, fields) =>
     res.write('event: ' + type + '\ndata: ' + JSON.stringify({ type, ...fields }) + '\n\n')
@@ -16,14 +16,14 @@ export function reply(res, tool, input) {
   write('content_block_start', {
     index: 0,
     content_block: tool
-      ? { type: 'tool_use', name: tool, id: 'call-' + tool, input: {} }
+      ? { type: 'tool_use', name: tool, id, input: {} }
       : { type: 'text', text: '' },
   })
   write('content_block_delta', {
     index: 0,
     delta: tool
       ? { type: 'input_json_delta', partial_json: JSON.stringify(input) }
-      : { type: 'text_delta', text: 'Fixture turn complete.' },
+      : { type: 'text_delta', text },
   })
   write('content_block_stop', { index: 0 })
   write('message_delta', {
