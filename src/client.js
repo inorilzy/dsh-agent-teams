@@ -135,7 +135,7 @@ window.__ModuleLoader__.load({
 
     const styles = `
 .dtd-panel {display:grid;gap:1.2rem;max-width:50rem;color:inherit;font:inherit;line-height:1.5}
-.dtd-panel.dtd-dashboard {max-width:none;gap:.8rem}
+.dtd-panel.dtd-dashboard {max-width:none;gap:.8rem;grid-template-columns:minmax(0,1fr)}
 .dtd-panel * {box-sizing:border-box}
 .dtd-panel select {background:Canvas;color:CanvasText;font:inherit;border:1px solid color-mix(in srgb,currentColor 30%,transparent);border-radius:.4rem;padding:.4rem;min-width:0;max-width:100%}
 .dtd-dashboard {margin:1rem 0;overflow-wrap:anywhere}
@@ -300,15 +300,56 @@ window.__ModuleLoader__.load({
 .dtd-node-compact .dtd-node-head small {font-size:.88em}
 .dtd-node-compact .dtd-node-title {opacity:.8}
 .dtd-panel .dtd-progress .dtd-node.dtd-node-compact[data-tone=wait] {border-color:color-mix(in srgb,var(--dtd-pending) 75%,transparent)}
-.dtd-collab-tabs,.dtd-collab-controls,.dtd-collab-heading {display:flex;flex-wrap:wrap;gap:.5rem;align-items:center}
-.dtd-collab-tabs {margin:.35rem 0 .7rem}
-.dtd-collab-captain {margin:.25rem 0 .5rem;font-weight:700}
-.dtd-collab-tabs button[aria-pressed="true"] {border-color:var(--dtd-work);font-weight:700}
-.dtd-collab-controls label {display:grid;gap:.2rem;flex:1;min-width:7rem}
+.dtd-collab-heading {display:flex;flex-wrap:wrap;gap:.5rem;align-items:center}
 .dtd-collab-feed {display:grid;gap:.5rem;padding:0;list-style:none}
 .dtd-collab-feed li {min-width:0}
 .dtd-collab-message {overflow-wrap:anywhere;white-space:pre-wrap;margin:.4rem 0}
 .dtd-collab-heading {justify-content:space-between}
+.dtd-run-check-alert {display:flex;align-items:center;justify-content:space-between;gap:.4rem .8rem;flex-wrap:wrap;
+  padding:.48rem .65rem;margin:0 0 .65rem;border:1px solid color-mix(in srgb,#d99b42 50%,transparent);
+  border-radius:.55rem;background:color-mix(in srgb,#d99b42 12%,transparent);font-size:.82rem}
+.dtd-run-check-alert>span {min-width:0;overflow-wrap:anywhere}
+.dtd-run-check-alert>details {flex:1 0 100%}
+.dtd-run-check-alert li {display:flex;align-items:center;justify-content:space-between;gap:.4rem}
+.dtd-panel .dtd-run-check-alert button {padding:.16rem .48rem;white-space:nowrap}
+.dtd-diagnosis-summary {margin-bottom:.5rem}
+.dtd-diagnosis-summary>summary {font-size:.88rem;font-weight:650;cursor:pointer}
+.dtd-collaboration {--collab-accent:#43b5a5;--collab-wait:#ce8b37;min-width:0;grid-template-columns:minmax(0,1fr)}
+.dtd-collaboration>.dtd-hint {margin:.15rem 0}
+.dtd-collab-map {position:relative;margin:.15rem 0;width:100%;height:245px;border:1px solid var(--dtd-line);border-radius:.75rem;
+  background:radial-gradient(circle at 50% 50%,color-mix(in srgb,var(--collab-accent) 8%,transparent),transparent 63%),
+  radial-gradient(circle,color-mix(in srgb,currentColor 16%,transparent) 1px,transparent 1.15px) 0 0 / 16px 16px}
+.dtd-collab-routes {width:100%;height:100%;position:absolute;inset:0;overflow:visible;pointer-events:none}
+.dtd-collab-route {color:color-mix(in srgb,currentColor 50%,transparent);fill:currentColor;transition:opacity .18s}
+.dtd-collab-route[data-live="true"],.dtd-collab-route[data-focus="true"] {color:var(--collab-accent)}
+.dtd-collab-route[data-muted="true"] {opacity:.18}
+.dtd-route-stroke {stroke:currentColor;stroke-width:2;vector-effect:non-scaling-stroke}
+.dtd-collab-route[data-focus="true"] .dtd-route-stroke {stroke-width:3}
+.dtd-route-target {stroke:transparent;stroke-width:18;vector-effect:non-scaling-stroke;pointer-events:stroke;cursor:pointer}
+.dtd-route-pulse {stroke:currentColor;stroke-width:4;stroke-dasharray:12 100;stroke-dashoffset:12;animation:dtd-message-travel .85s ease-out 1 both}
+.dtd-collab-route text {fill:currentColor;font-size:12px;font-weight:750}
+@keyframes dtd-message-travel {0% {opacity:0;stroke-dashoffset:12} 20% {opacity:.72} 100% {opacity:0;stroke-dashoffset:-100}}
+@media (prefers-reduced-motion:reduce) {.dtd-route-pulse {animation:none;opacity:0}.dtd-collab-route {transition:none}}
+.dtd-panel .dtd-collab-node {position:absolute;transform:translate(-50%,-23px);display:grid;justify-items:center;gap:.25rem;
+  padding:0;border:0;background:transparent;max-width:6.1rem;color:inherit;cursor:pointer}
+.dtd-role-icon {display:block;width:1.18rem;height:1.18rem;flex:none}
+.dtd-node-avatar {position:relative;display:grid;place-items:center;width:43px;height:43px;border-radius:.78rem;border:1px solid var(--dtd-line);
+  background:var(--dsw-alias-bg-layer-1,Canvas);box-shadow:0 2px 12px #0002}
+.dtd-collab-node[data-role="captain"] .dtd-node-avatar {color:var(--collab-accent);border-color:var(--collab-accent);border-radius:50%}
+.dtd-collab-node[data-inactive="true"] .dtd-node-avatar {opacity:.54}
+.dtd-collab-node[aria-pressed="true"] .dtd-node-avatar {outline:2px solid var(--collab-accent);outline-offset:3px}
+.dtd-node-inbox {position:absolute;right:-.36rem;top:-.38rem;min-width:1.06rem;height:1.06rem;display:grid;place-items:center;
+  border-radius:1rem;background:var(--collab-wait);color:#171309;font-weight:750;font-size:.68rem}
+.dtd-node-label {max-width:6.1rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:.74rem;font-weight:700;
+  background:var(--dsw-alias-bg-layer-1,Canvas);padding:0 .2rem;border-radius:.23rem}
+.dtd-collab-group-label {display:flex;align-items:center;gap:.42rem;font-size:.88rem}
+.dtd-collab-group-label .dtd-role-icon {color:var(--collab-accent)}
+.dtd-collab-badges {display:inline-flex;gap:.35rem;flex-wrap:wrap;align-items:center}
+.dtd-collab-answer {display:grid;gap:.25rem;border-inline-start:2px solid var(--collab-accent);padding:.3rem .55rem;background:color-mix(in srgb,var(--collab-accent) 9%,transparent);border-radius:.25rem;min-width:0}
+.dtd-collab-picker {display:flex;align-items:center;gap:.55rem;flex-wrap:wrap}
+.dtd-collab-picker select {max-width:100%;color:inherit;background:var(--dsw-alias-bg-layer-1,Canvas);border:1px solid var(--dtd-line);border-radius:.4rem;padding:.2rem .35rem}
+.dtd-agent-detail {margin-top:.45rem}
+.dtd-agent-records {margin-top:.7rem}.dtd-agent-records [data-dag-record-selected="true"] {border-color:var(--collab-accent)}
 .dtd-actionbar {position:sticky;bottom:0;z-index:2;display:grid;grid-template-columns:1fr 1fr auto;gap:.6rem;padding:.8rem 0 .2rem;background:var(--dsw-alias-bg-layer-1,Canvas);border-top:1px solid var(--dtd-line)}
 .dtd-panel .dtd-actionbar button {padding:.6rem .9rem;font-weight:600;border-radius:.55rem}
 .dtd-panel .dtd-actionbar .dtd-danger {border-color:transparent;color:var(--dtd-blocked)}
@@ -1634,11 +1675,11 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function RunProgress({ run, compact, openChild, initialTicket }) {
+    function RunProgress({ run, openChild, initialTicket, openTicket }) {
       const [filter, setFilter] = useState('all')
       const byId = new Map(run.tickets.map((t) => [t.id, t]))
       const rows = run.tickets.map((ticket) => ({ ticket, view: ticketView(ticket, byId, run.mode) }))
-      const [listOpen, setListOpen] = useState(true)
+      const [listOpen, setListOpen] = useState(false)
       const [mapOpen, setMapOpen] = useState(true)
       // The map node under the pointer or keyboard focus; null shows the default ticket.
       const [hovered, setHovered] = useState(null)
@@ -1840,16 +1881,9 @@ window.__ModuleLoader__.load({
           run.attached === false &&
             h('p', { className: 'dtd-hint' }, '持久记录 · 当前宿主未接管，本页显示最近记录的工单状态。'),
         ),
-        attention > 0 &&
-          h(
-            'p',
-            { className: 'dtd-banner', role: 'status' },
-            h('span', { className: 'dtd-dot', 'data-tone': 'blocked' }),
-            attention + ' 张工单需要处理',
-          ),
         run.diagnostic && h('p', { className: 'dtd-alert' }, run.diagnostic),
         // The narrow sidebar leads with the map; the ticket list follows it.
-        ...(compact ? [mapBlock, listBlock] : [listBlock, mapBlock]),
+        mapBlock, h(LiveCollaboration, { run, openTicket }), listBlock,
       )
     }
 
@@ -2330,11 +2364,11 @@ window.__ModuleLoader__.load({
           h('p', { className: 'dtd-hint' }, '协作消息，仅作参考；不会更改工单权限或调度。完整内容可用 dag_mailbox 查询。'),
           ...ticket.mailbox.map((thread) => {
             const label = (actor) => actor.kind === 'captain' ? '队长' : actor.ticketId + ' · 第 ' + actor.attempt + ' 次'
-            const status = { pending: '待回复', answered: '已回复', expired: '已过期', closed: '执行已结束' }[thread.status] ?? thread.status
+            const status = questionState(thread) + (hasReply(thread) && thread.status === 'closed' ? ' · 执行已结束' : '')
             return h('div', { key: thread.id, className: 'dtd-hint' },
               h('p', null, label(thread.sender) + ' → ' + label(thread.recipient) + ' · ' + status),
               h('p', null, '问：' + thread.question),
-              thread.answer !== null && h('p', null, '答：' + thread.answer),
+              thread.answer != null && h('p', null, '答：' + thread.answer),
               thread.truncated && h('p', null, '内容已截短 · ' + thread.id),
             )
           }),
@@ -3042,90 +3076,269 @@ window.__ModuleLoader__.load({
         (b.createdAt ?? 0) - (a.createdAt ?? 0) || a.id.localeCompare(b.id))
     }
 
+    // Thread lifecycle and reply delivery are separate. Closing an old
+    // attempt prevents further delivery; it does not erase an existing reply.
+    const hasReply = (thread) => thread.status === 'answered' || thread.answeredAt != null || thread.answer != null
+    const replyDelivery = (thread) => thread.deliveries?.find((item) => item.phase === 'reply')?.status
+    const replyLabel = (thread) => {
+      const state = replyDelivery(thread)
+      return state === 'delivered' ? '已回复 · 已送达'
+        : state === 'pending' ? '已回复 · 待送达'
+        : state === 'dropped' ? '已回复 · 未送达' : '已回复'
+    }
     function questionState(thread) {
-      if (thread.status === 'answered') {
-        const delivery = thread.deliveries?.find((item) => item.phase === 'reply')
-        if (delivery?.status === 'pending') return '已回复 · 待送达'
-        if (delivery?.status === 'dropped') return '已回复 · 未送达'
-      }
-      return { pending: '待回复', answered: '已回复', expired: '已过期', closed: '执行已结束' }[thread.status] ?? '历史问答'
+      if (hasReply(thread)) return replyLabel(thread)
+      return { pending: '待回复', expired: '已过期', closed: '执行已结束' }[thread.status] ?? '历史问答'
     }
 
     const questionActor = (actor) => actor?.kind === 'captain' ? '队长'
       : actor?.ticketId ? actor.ticketId + ' · 第 ' + actor.attempt + ' 次' : '未知成员'
 
-    const captainQuestion = (thread) => thread.status === 'pending' && thread.recipient?.kind === 'captain'
 
-    function VerificationActivity({ rows, openTicket, knownTickets }) {
-      const labels = {
-        check_aborted: '检查中止', check_failed: '检查失败', check_passed: '检查通过', check_repassed: '复验通过',
-        submitted: '候选提交', repair_submitted: '修复提交', final_failed: '最终验收失败', final_passed: '最终验收通过',
+    const roleIcons = {
+      captain: 'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Zm4 6-2 6-6 2 2-6 6-2Z',
+      frontend: 'M3 5h18v14H3zM3 9h18M8 13l-2 2 2 2m8-4 2 2-2 2',
+      backend: 'M4 4h16v6H4zM4 14h16v6H4zM7 7h1m-1 10h1',
+      tester: 'M9 3h6m-5 0v6l-5 9a2 2 0 0 0 2 3h10a2 2 0 0 0 2-3l-5-9V3M7 15h10',
+      explorer: 'M10 3a7 7 0 1 0 0 14 7 7 0 0 0 0-14Zm5 12 6 6',
+      designer: 'M3 3h18v18H3zM3 12h18m-9-9v18m-6-6 3 3m6-12h3v3',
+      architect: 'M12 3v5m-7 4V8h14v4M2 13h6v6H2zm14 0h6v6h-6zM9 2h6v4H9z',
+      reviewer: 'M3 12s3-6 9-6 9 6 9 6-3 6-9 6-9-6-9-6Zm12 0a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z',
+      worker: 'M8 6 2 12l6 6m8-12 6 6-6 6m-2-16-4 20',
+    }
+    const actorKey = (actor) => actor?.kind === 'captain' ? 'captain'
+      : actor?.ticketId ? JSON.stringify([actor.ticketId, actor.attempt]) : 'unknown'
+
+    function collaborationMembers(run) {
+      const members = new Map([['captain', { key: 'captain', name: '队长', role: 'captain', active: true }]])
+      const numbers = new Map()
+      for (const ticket of run.tickets) {
+        const name = memberName(ticket.agent, run.presets ?? [])
+        const kind = (ticket.agent ?? '') + ' ' + name
+        const role = Object.entries({
+          frontend: /frontend|前端/i, backend: /backend|后端/i, tester: /test|verif|验收|测试/i,
+          explorer: /explor|探索|调查/i, designer: /design|设计/i, architect: /architect|架构/i,
+          reviewer: /review|审查/i,
+        }).find(([, pattern]) => pattern.test(kind))?.[0] ?? 'worker'
+        // Number in plan order, independent of execution order or model swaps.
+        const n = (numbers.get(name) ?? 0) + 1
+        numbers.set(name, n)
+        if (!ticket.attempt) continue
+        const key = actorKey({ ticketId: ticket.id, attempt: ticket.attempt })
+        members.set(key, { key, name: name + ' ' + String(n).padStart(2, '0'), role,
+          active: ticket.status === 'RUNNING' || ticket.status === 'DISPATCHING', ticketId: ticket.id })
       }
-      const stages = { worker: 'Worker 自检', lane: '集成验收', train: '批次验收', final: '最终验收', bisect: '二分定位' }
-      return h('section', { className: 'dtd-block', 'aria-label': '验收动态' },
-        h('h4', null, '验收动态'),
-        h('p', { className: 'dtd-hint' }, '来自插件验收账本，最多展示最近 40 条，不是成员自述。'),
-        !rows.length && h('p', { className: 'dtd-hint' }, '这轮还没有验收记录。'),
-        rows.length > 0 && h('ul', { className: 'dtd-collab-feed' }, ...rows.filter((row) => labels[row.kind]).map((row) => {
-          const id = row.repairTicket ?? row.ticketId
-          return h('li', { key: row.id, className: 'dtd-card', 'data-dag-verification-event': row.kind },
-            h('div', { className: 'dtd-collab-heading' },
-              h('strong', null, labels[row.kind]),
-              Number.isFinite(row.createdAt) && h('time', { className: 'dtd-hint', dateTime: new Date(row.createdAt).toISOString() },
-                new Date(row.createdAt).toLocaleString())),
-            h('p', { className: 'dtd-collab-message' }, [
-              row.ticketId, row.attempt ? '第 ' + row.attempt + ' 次' : null, stages[row.stage], row.checkId,
-              row.sha?.slice(0, 10), row.repairTicket ? '修复工单：' + row.repairTicket : null,
-            ].filter(Boolean).join(' · ') || '本轮运行'),
-            knownTickets.has(id) && button('查看工单 ' + id, () => openTicket(id)))
-        })),
-      )
+      return members
     }
 
-    function Collaboration({ run, questions, openTicket }) {
-      const [filter, setFilter] = useState('pending')
-      const [ticketId, setTicketId] = useState('')
-      const visible = questions.filter((thread) =>
-        (filter === 'all' || (filter === 'captain' ? captainQuestion(thread) : thread.status === 'pending')) &&
-        (!ticketId || [thread.sender, thread.recipient].some((actor) => actor?.ticketId === ticketId)))
+    function pendingCollaboration(questions, members) {
+      return questions.filter((t) =>
+        t.status === 'pending' && !hasReply(t) && !(Number.isFinite(t.expiresAt) && t.expiresAt <= Date.now()) &&
+        [t.sender, t.recipient].every((actor) => members.get(actorKey(actor))?.active))
+    }
+
+    function RoleIcon({ role }) {
+      return h('svg', { viewBox: '0 0 24 24', className: 'dtd-role-icon', 'aria-hidden': true },
+        h('path', { d: roleIcons[role] ?? roleIcons.worker, fill: 'none', stroke: 'currentColor',
+          strokeWidth: 1.65, strokeLinejoin: 'round', strokeLinecap: 'round' }))
+    }
+
+    function CollaborationMap({ members, threads, currentThread, selectedMember, selectMember, selectThread }) {
+      const n = members.length
+      const width = 480, height = 300
+      const positions = new Map(members.map((member, i) => {
+        if (n === 2) return [member.key, { x: i === 0 ? 123 : 357, y: 142 }]
+        const theta = 2 * Math.PI * i / n - Math.PI / 2
+        return [member.key, { x: 240 + 155 * Math.cos(theta), y: 150 + (n === 1 ? 0 : 104) * Math.sin(theta) }]
+      }))
+      const routes = new Map()
+      for (const thread of threads) {
+        const from = actorKey(thread.sender), to = actorKey(thread.recipient)
+        if (!positions.has(from) || !positions.has(to) || from === to) continue
+        const id = JSON.stringify([from, to])
+        const group = routes.get(id) ?? { id, from, to, threads: [] }
+        group.threads.push(thread)
+        routes.set(id, group)
+      }
+      return h('div', { className: 'dtd-collab-map', 'data-dag-collab-map': n },
+        h('svg', { viewBox: '0 0 480 300', preserveAspectRatio: 'none', className: 'dtd-collab-routes', 'aria-hidden': true },
+          ...[...routes.values()].map(({ id, from, to, threads: group }, i) => {
+            const a = positions.get(from), b = positions.get(to)
+            const dx = b.x - a.x, dy = b.y - a.y, l = Math.hypot(dx, dy)
+            const ux = dx / l, uy = dy / l, px = -uy, py = ux
+            const separation = routes.has(JSON.stringify([to, from])) ? 22 : group.length > 1 ? 12 : 0
+            const start = uy > .79 ? 52 : 29
+            const finish = uy < -.79 ? 52 : 29
+            const x1 = a.x + ux * start, y1 = a.y + uy * start
+            const x2 = b.x - ux * finish, y2 = b.y - uy * finish
+            const cx = (x1 + x2) / 2 + px * separation, cy = (y1 + y2) / 2 + py * separation
+            const tangent = Math.hypot(x2 - cx, y2 - cy)
+            const tx = (x2 - cx) / tangent, ty = (y2 - cy) / tangent
+            const d = 'M' + x1 + ' ' + y1 + 'Q' + cx + ' ' + cy + ' ' + x2 + ' ' + y2
+            const relevant = !selectedMember || from === selectedMember || to === selectedMember
+            const selected = group.some((t) => t.id === currentThread)
+            const live = group.some((t) => t.status === 'pending')
+            const newest = group[0]
+            return h('g', { key: id, className: 'dtd-collab-route', 'data-live': live, 'data-focus': selected,
+              'data-muted': !relevant, 'data-dag-route': newest.id },
+              h('path', { d, className: 'dtd-route-stroke', fill: 'none' }),
+              h('path', { d: 'M' + x2 + ' ' + y2 + 'L' + (x2 - tx * 10 - ty * 5) + ' ' + (y2 - ty * 10 + tx * 5)
+                + 'L' + (x2 - tx * 10 + ty * 5) + ' ' + (y2 - ty * 10 - tx * 5) + 'Z' }),
+              relevant && h('path', { d, className: 'dtd-route-target', fill: 'none', onClick: () => selectThread(newest.id) }),
+              live && h('path', { d, pathLength: 100, key: newest.id, fill: 'none', className: 'dtd-route-pulse' }),
+              group.length > 1 && h('text', { x: cx + (i % 2 ? 9 : -9), y: cy - 6 }, group.length))
+          })),
+        ...members.map((member) => {
+          const p = positions.get(member.key)
+          const waiting = threads.filter((t) => t.status === 'pending' && actorKey(t.recipient) === member.key).length
+          return h('button', { key: member.key, type: 'button', className: 'dtd-collab-node',
+            style: { left: 100 * p.x / width + '%', top: 100 * p.y / height + '%' },
+            'data-role': member.role, 'data-dag-collab-member': member.key, 'data-inactive': !member.active, 'aria-pressed': selectedMember === member.key,
+            'aria-label': member.name + (waiting ? '，' + waiting + ' 条待回复' : ''), title: member.ticketId ?? member.name,
+            onClick: () => selectMember(member.key) },
+            h('span', { className: 'dtd-node-avatar' }, h(RoleIcon, { role: member.role }),
+              waiting > 0 && h('span', { className: 'dtd-node-inbox' }, waiting)),
+            h('span', { className: 'dtd-node-label' }, member.name))
+        }))
+    }
+
+    function LiveCollaboration({ run, openTicket }) {
+      const [selectedMember, setSelectedMember] = useState('')
+      const [selectedThread, setSelectedThread] = useState('')
+      const [width, setWidth] = useState(0)
+      const panel = useRef(null)
+      useEffect(() => {
+        const target = panel.current
+        if (!target || typeof ResizeObserver === 'undefined') return
+        const observer = new ResizeObserver(([entry]) => setWidth(entry.contentRect.width))
+        observer.observe(target)
+        return () => observer.disconnect()
+      }, [])
+      const questions = runQuestions(run.tickets)
+      const members = collaborationMembers(run)
+      // Historical attempts remain findable even when the current worker has
+      // taken over the ticket. Never give an old reply to the new actor row.
+      for (const thread of questions)
+        for (const actor of [thread.sender, thread.recipient])
+          if (actor?.ticketId && !members.has(actorKey(actor)))
+            members.set(actorKey(actor), { key: actorKey(actor), name: questionActor(actor), role: 'worker',
+              active: false, ticketId: actor.ticketId })
+      const pending = pendingCollaboration(questions, members)
+      const pendingIds = new Set(pending.map((t) => t.id))
+      const getName = (actor) => members.get(actorKey(actor))?.name ?? questionActor(actor)
       const knownTickets = new Set(run.tickets.map((ticket) => ticket.id))
-      return h('section', { className: 'dtd-block dtd-collaboration', 'aria-label': '协作' },
-        h('h4', null, '工单协作'),
-        h('p', { className: 'dtd-hint' }, '问答仅供协作。待回复不会阻塞工单，也不会改变依赖。'),
-        questions.some(captainQuestion) && button('需队长答复 · ' + questions.filter(captainQuestion).length, () => setFilter('captain'), {
-          className: 'dtd-collab-captain', 'aria-pressed': filter === 'captain',
+      // Keep the same vertices when a worker replies, stops or completes.
+      // Old attempts are retained in the roster only, so retries do not add vertices.
+      const graphMembers = [
+        { ...members.get('captain'), active: !run.complete && run.mode !== 'cancelled' },
+        ...run.tickets.flatMap((ticket) => {
+          const member = members.get(actorKey({ ticketId: ticket.id, attempt: ticket.attempt }))
+          return member ? [member] : []
         }),
-        h('div', { className: 'dtd-collab-controls' },
-          h('label', null, '消息',
-            h('select', { 'aria-label': '筛选协作消息', value: filter, onChange: (e) => setFilter(e.target.value) },
-              h('option', { value: 'pending' }, '待回复'),
-              h('option', { value: 'captain' }, '需队长答复'),
-              h('option', { value: 'all' }, '全部消息'))),
-          h('label', null, '工单',
-            h('select', { 'aria-label': '筛选协作工单', value: ticketId, onChange: (e) => setTicketId(e.target.value) },
-              h('option', { value: '' }, '全部工单'),
-              ...run.tickets.map((ticket) => h('option', { key: ticket.id, value: ticket.id }, ticket.id))))),
-        !visible.length && h('p', { role: 'status', className: 'dtd-hint' },
-          filter === 'pending' ? '没有待回复的工单问答。' : filter === 'captain' ? '没有需要队长答复的问题。' : '没有符合筛选条件的工单问答。'),
-        visible.length > 0 && h('ul', { className: 'dtd-collab-feed' }, ...visible.map((thread) => {
-          const links = [...new Set([thread.sender?.ticketId, thread.recipient?.ticketId])].filter((id) => knownTickets.has(id))
-          return h('li', { className: 'dtd-card', key: thread.id, 'data-dag-collab-thread': thread.id },
-            h('div', { className: 'dtd-collab-heading' },
-              h('strong', null, questionActor(thread.sender) + ' → ' + questionActor(thread.recipient)),
-              h('span', { className: 'dtd-badge ' + (thread.status === 'pending' ? 'wait' : 'neutral') }, questionState(thread))),
-            Number.isFinite(thread.createdAt) && h('time', { className: 'dtd-hint', dateTime: new Date(thread.createdAt).toISOString() },
-              new Date(thread.createdAt).toLocaleString()),
-            h('p', { className: 'dtd-collab-message' }, '问：' + thread.question),
-            thread.answer != null && h('p', { className: 'dtd-collab-message' }, '答：' + thread.answer),
-            thread.truncated && h('p', { className: 'dtd-hint' }, '仅展示摘要，可用 dag_mailbox 查看完整内容。'),
-            links.length > 0 && h('div', { className: 'dtd-actions' }, ...links.map((id) =>
-              button('查看工单 ' + id, () => openTicket(id), { key: id }))))
-        })),
-        h(VerificationActivity, { rows: run.verificationActivity ?? [], openTicket, knownTickets }),
+      ]
+      const useMap = graphMembers.length >= 2 && graphMembers.length <= 6 && width >= 340
+      const pickMember = (key) => {
+        setSelectedMember((old) => old === key ? '' : key)
+        setSelectedThread('')
+      }
+      const pickThread = (id) => {
+        const t = questions.find((q) => q.id === id)
+        if (!t) return
+        setSelectedMember(actorKey(t.recipient))
+        setSelectedThread(id)
+      }
+      const pendingLabel = (t) => {
+        const state = t.deliveries?.find((d) => d.phase === 'ask')?.status
+        return state === 'pending' ? '待送达' : state === 'dropped' ? '未送达' : '等' + getName(t.recipient) + '回复'
+      }
+      const byMember = new Map()
+      for (const t of questions)
+        for (const k of new Set([actorKey(t.sender), actorKey(t.recipient)])) {
+          if (!byMember.has(k)) byMember.set(k, [])
+          byMember.get(k).push(t)
+        }
+      const roster = [...members.values()]
+      const selected = members.get(selectedMember)
+      const records = byMember.get(selectedMember) ?? []
+      const plottedKeys = new Set(graphMembers.map((member) => member.key))
+      // The graph itself is the picker. The small control is only for nodes the
+      // graph cannot show (historical attempts, narrow layout, or larger teams).
+      const selectable = useMap ? roster.filter((member) => !plottedKeys.has(member.key)) : roster
+      if (roster.length < 2 && !questions.length) return null
+      return h('section', { ref: panel, className: 'dtd-block dtd-collaboration', 'aria-label': '团队协作',
+        'data-dag-collab-layout': useMap ? 'map' : 'list' },
+        h('div', { className: 'dtd-collab-heading' },
+          h('h4', null, '团队协作'),
+          h('span', { className: 'dtd-hint', role: 'status' },
+            pending.length ? pending.length + ' 条等待回复或送达' : '没有待回复消息')),
+        useMap && h(CollaborationMap, { members: graphMembers, threads: pending, currentThread: selectedThread,
+          selectedMember, selectMember: pickMember, selectThread: pickThread }),
+        !useMap && pending.length > 0 && h('ul', { className: 'dtd-collab-feed', 'aria-label': '待回复关系' },
+          ...pending.map((t) => h('li', { key: t.id },
+            button(getName(t.sender) + ' → ' + getName(t.recipient) + ' · ' + pendingLabel(t), () => pickThread(t.id))))),
+        h('p', { className: 'dtd-hint' }, '点成员查看收发记录。连线只显示未回复的提问。'),
+        (selectable.length > 0) && h('label', { className: 'dtd-collab-picker' },
+          useMap ? '历史执行记录' : '选择成员',
+          h('select', { 'aria-label': useMap ? '选择历史执行' : '选择成员',
+            value: selectable.some((m) => m.key === selectedMember) ? selectedMember : '',
+            onChange: (event) => { setSelectedMember(event.target.value); setSelectedThread('') } },
+            h('option', { value: '' }, '请选择'),
+            ...selectable.map((m) => h('option', { key: m.key, value: m.key }, m.name)))),
+        selected && h('section', { className: 'dtd-card dtd-agent-detail', 'aria-label': '成员收发记录',
+          'data-dag-agent-history': selected.key, key: selected.key },
+          h('div', { className: 'dtd-collab-heading' },
+            h('span', { className: 'dtd-collab-group-label' },
+              h(RoleIcon, { role: selected.role }), h('strong', null, selected.name)),
+            h('span', { className: 'dtd-hint' }, records.length + ' 条收发记录'),
+            button('收起', () => pickMember(selected.key), { 'aria-label': '收起成员记录' })),
+          !records.length
+            ? h('p', { className: 'dtd-hint' }, '暂无收发记录。')
+            : h('ul', { className: 'dtd-collab-feed dtd-agent-records' }, ...records.map((t) => {
+              const answered = hasReply(t)
+              const isPending = pendingIds.has(t.id)
+              const state = answered ? replyLabel(t) : isPending ? pendingLabel(t) : '未回复'
+              const lifecycle = t.status === 'expired' || (t.status === 'pending' && !isPending &&
+                Number.isFinite(t.expiresAt) && t.expiresAt <= Date.now()) ? '已过期'
+                : t.status === 'closed' || (t.status === 'pending' && !isPending) ? '执行已结束' : ''
+              const links = [...new Set([t.sender?.ticketId, t.recipient?.ticketId])].filter((id) => knownTickets.has(id))
+              return h('li', { key: t.id, className: 'dtd-card dtd-collab-thread', 'data-dag-collab-thread': t.id,
+                'data-dag-record-selected': selectedThread === t.id },
+                h('div', { className: 'dtd-collab-heading' },
+                  h('strong', null, '提问 · ' + getName(t.sender) + ' → ' + getName(t.recipient)),
+                  h('span', { className: 'dtd-collab-badges' },
+                    h('span', { className: 'dtd-badge ' + (answered && replyDelivery(t) === 'delivered' ? 'done' : isPending || answered ? 'wait' : 'neutral') }, state),
+                    lifecycle && h('span', { className: 'dtd-badge neutral' }, lifecycle))),
+                h('p', { className: 'dtd-collab-message' }, t.question),
+                answered && h('div', { className: 'dtd-collab-answer' },
+                  h('strong', { className: 'dtd-hint' }, '回复 · ' + getName(t.recipient) + ' → ' + getName(t.sender)),
+                  t.answer != null && h('span', { className: 'dtd-collab-message' }, t.answer)),
+                t.truncated && h('p', { className: 'dtd-hint' }, '仅展示摘要，可用 dag_mailbox 查看完整内容。'),
+                links.length > 0 && h('div', { className: 'dtd-actions' }, ...links.map((id) =>
+                  button('查看工单 ' + id, () => openTicket?.(id), { key: id }))))
+            }))),
+
       )
     }
 
-    function RunDiagnosisCard({ diagnosis, openTicket }) {
+    function RunDiagnosisCard({ diagnosis, tickets, openTicket }) {
+      const failed = diagnosis?.kind === 'blocked' ? (diagnosis.roots ?? []).filter((row) => row.checkId) : []
+      if (failed.length) {
+        const first = failed[0]
+        const nameOf = (id) => tickets.find((ticket) => ticket.id === id)?.title ?? id
+        const otherRoots = diagnosis.roots.filter((row) => row !== first)
+        const affected = new Set(diagnosis.roots.flatMap((row) => row.affected ?? []))
+        return h('div', { className: 'dtd-run-check-alert', 'data-dag-diagnosis': 'blocked', 'aria-label': '整轮验收受阻' },
+          h('span', null, h('strong', null, '验收卡住整轮'), '：', nameOf(first.id), '的 ', first.checkId, ' 未通过',
+            affected.size ? '，' + affected.size + ' 张工单在等待' : ''),
+          button('定位工单', () => openTicket(first.id), { 'aria-label': '定位工单 ' + first.id }),
+          otherRoots.length > 0 && h('details', null,
+            h('summary', null, '另有 ' + otherRoots.length + ' 个阻塞原因'),
+            h('ul', { className: 'dtd-collab-feed' }, ...otherRoots.map((row) =>
+              h('li', { key: row.id },
+                h('span', null, nameOf(row.id), '：', row.checkId ? row.checkId + ' 未通过'
+                  : row.status === 'CANCELLED' ? '上游工单已取消' : '工单需要处理'),
+                button('定位工单', () => openTicket(row.id), { 'aria-label': '定位工单 ' + row.id }))))))
+      }
       const labels = {
         blocked: '整轮无法继续', suspected: '疑似停滞',
         'owner-review': '等待最终签收', 'review-changes': '等待按签收意见修正',
@@ -3144,8 +3357,8 @@ window.__ModuleLoader__.load({
       }
       const label = labels[diagnosis?.kind]
       if (!label) return null
-      return h('section', { className: 'dtd-card', 'aria-label': '运行诊断', 'data-dag-diagnosis': diagnosis.kind },
-        h('h4', null, label),
+      return h('details', { className: 'dtd-card dtd-diagnosis-summary', 'aria-label': '运行诊断', 'data-dag-diagnosis': diagnosis.kind },
+        h('summary', null, label + (diagnosis.roots?.length ? ' · ' + diagnosis.roots.length + ' 个原因' : '')),
         h('p', { className: 'dtd-hint' }, hints[diagnosis.kind]),
         (diagnosis.roots?.length > 0) && h('ul', { className: 'dtd-collab-feed' },
           ...diagnosis.roots.map((row) =>
@@ -3158,34 +3371,22 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function RunWorkspace({ run, compact, openChild }) {
-      const [page, setPage] = useState('progress')
+    function RunWorkspace({ run, openChild }) {
       const [jump, setJump] = useState(null)
       const progress = useRef(null)
       useEffect(() => {
-        if (page !== 'progress' || !jump) return
+        if (!jump) return
         const detail = progress.current?.querySelector?.('[data-dag-detail]')
-        if (detail?.getAttribute('data-dag-detail') === jump.id) {
+        if (detail && detail.getAttribute('data-dag-detail') === jump.id) {
           detail.focus?.({ preventScroll: true })
           detail.scrollIntoView?.({ block: 'nearest' })
         }
-      }, [page, jump])
-      const questions = runQuestions(run.tickets)
-      const pending = questions.filter((thread) => thread.status === 'pending').length
-      const needsCaptain = questions.filter(captainQuestion).length
-      const openTicket = (id) => {
-        setJump((old) => ({ id, seq: (old?.seq ?? 0) + 1 }))
-        setPage('progress')
-      }
+      }, [jump])
+      const openTicket = (id) => setJump((old) => ({ id, seq: (old?.seq ?? 0) + 1 }))
       return h('div', null,
-        h(RunDiagnosisCard, { diagnosis: run.runDiagnosis, openTicket }),
-        h('nav', { className: 'dtd-collab-tabs', 'aria-label': '运行视图' },
-          button('进度', () => { setJump(null); setPage('progress') }, { 'aria-pressed': page === 'progress' }),
-          button('协作' + (needsCaptain ? ' · ' + needsCaptain + ' 待队长' : pending ? ' · ' + pending + ' 待回复' : ''), () => setPage('collaboration'),
-            { 'aria-pressed': page === 'collaboration' })),
-        page === 'collaboration' ? h(Collaboration, { run, questions, openTicket }) :
-          h('div', { ref: progress },
-            h(RunProgress, { key: jump?.seq ?? 0, run, compact, openChild, initialTicket: jump?.id })),
+        h(RunDiagnosisCard, { diagnosis: run.runDiagnosis, tickets: run.tickets, openTicket }),
+        h('div', { ref: progress },
+          h(RunProgress, { key: jump?.seq ?? 0, run, openChild, initialTicket: jump?.id, openTicket })),
       )
     }
 
@@ -3403,7 +3604,7 @@ window.__ModuleLoader__.load({
           selected.available !== false &&
           (selected.mode === 'staged'
             ? h(PlanReview, { run: selected, key: selected.key, refresh: () => void refresh.current?.() })
-            : h(RunWorkspace, { run: selected, key: selected.key, compact: Boolean(sessionId), openChild })),
+            : h(RunWorkspace, { run: selected, key: selected.key, openChild })),
         selected?.runReview?.key && h(RunReviewGate, { run: selected, key: selected.runReview.key,
           refresh: () => void refresh.current?.() }),
         data?.runs.length > 0 && !selected && !error && h('p', { role: 'status' }, '正在读取所选运行…'),

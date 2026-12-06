@@ -205,7 +205,7 @@ function boardFor(tickets, opts) {
 // Renders the progress board and keeps the host so a test can read state updates.
 // hovered seeds the dependency map's hovered ticket (RunProgress hook 7, after
 // Dashboard's four hooks and the filter and two fold states).
-function boardHost(tickets, { hovered, selected: picked, mode = 'active', page, filter, ticketId, verificationActivity, runDiagnosis } = {}) {
+function boardHost(tickets, { hovered, selected: picked, mode = 'active', page, filter, memberKey, threadId, width, listOpen, verificationActivity, runDiagnosis } = {}) {
   const counts = {}
   for (const t of tickets) counts[t.status] = (counts[t.status] ?? 0) + 1
   const selected = {
@@ -223,8 +223,9 @@ function boardHost(tickets, { hovered, selected: picked, mode = 'active', page, 
     tickets: tickets.map((t) => ({ dependsOn: [], attempt: 0, ...t })),
   }
   const seeds = [{ runs: [selected], selected }, selected.key]
-  if (page) seeds.push('', null, page, null, filter ?? 'pending', ticketId ?? '')
-  else if (hovered !== undefined || picked !== undefined) seeds.push('', null, 'progress', null, 'all', true, true, hovered ?? null, picked ?? null)
+  if (page === 'collaboration' || hovered !== undefined || picked !== undefined || listOpen !== undefined)
+    seeds.push('', null, null, 'all', listOpen ?? false, true, hovered ?? null, picked ?? null)
+  if (page === 'collaboration') seeds.push(null, memberKey ?? '', threadId ?? '', width ?? 0)
   const host = loadHost(seeds)
   const Dashboard = host.slots['sidebar.right.pane.tab'].component
   return { host, root: render({ type: Dashboard, props: {}, children: [] }) }
@@ -246,8 +247,10 @@ const sample = [
   { id: 'B', title: 'Welcome', status: 'PENDING', dependsOn: ['A', 'C'] },
 ]
 
-test('board keeps the ticket rows and the integrated progress value', () => {
-  const root = boardFor(sample)
+test('board keeps the expandable ticket rows and the integrated progress value', () => {
+  const folded = boardFor(sample)
+  assert.equal(find(folded, (n) => n.props['data-dag-ticket'] === 'A'), undefined)
+  const root = boardFor(sample, { listOpen: true })
   const row = (id) => find(root, (n) => n.props['data-dag-ticket'] === id)
   assert.match(text(row('A')), /已集成/)
   assert.match(text(row('C')), /执行中/)
@@ -347,7 +350,7 @@ test('the progress board keeps only useful text: one summary block, one-line tic
     { id: 'R', title: '重试过的', status: 'RUNNING', attempt: 2, livePhase: { stage: 'agent' } },
     { id: 'D', title: '写文档', status: 'PENDING', dependsOn: ['T'], attempt: 0 },
   ]
-  const root = boardFor(tickets)
+  const root = boardFor(tickets, { listOpen: true })
   const all = text(root)
   // 1, 2: no poll note and no manual refresh button.
   assert.doesNotMatch(all, /秒检查|刷新进度/)
@@ -355,7 +358,7 @@ test('the progress board keeps only useful text: one summary block, one-line tic
   const blocks = findAll(root, (n) => n.props.className === 'dtd-block').map((n) => n.props['aria-label'])
   assert.deepEqual(blocks.slice(0, 1), ['运行概况'])
   assert.ok(!blocks.includes('总进度') && !blocks.includes('运行') && !blocks.includes('队长'), blocks.join())
-  assert.equal(all.match(/队长/g)?.length ?? 0, 1)
+  assert.equal(text(find(root,n=>n.props['aria-label']==='运行概况')).match(/队长/g)?.length ?? 0, 1)
   assert.doesNotMatch(all, /队长会话 · 派工与集成|已集成 1 \/ 4 张工单/)
   const summary = find(root, (n) => n.props['aria-label'] === '运行概况')
   assert.ok(find(summary, (n) => n.props['data-dag-bar'] !== undefined))
@@ -411,7 +414,7 @@ test('overall progress runs integrated, working, waiting, then needs attention, 
 })
 
 test('waiting shows in a neutral grey on the progress board; the plan review map has no orange', () => {
-  const root = boardFor(sample)
+  const root = boardFor(sample, { listOpen: true })
   const pending = cssFor(root, '.dtd-dashboard').join(';').match(/--dtd-pending:([^;]+)/)?.[1]
   assert.ok(pending, 'a --dtd-pending colour is defined')
   assert.match(pending, /^var\(--dsw-alias-text-secondary,#[0-9a-f]{6}\)$/)
@@ -470,7 +473,7 @@ test('ticket detail defaults to the most urgent ticket and names its neighbours'
   assert.equal(detail.props['data-dag-detail'], 'B')
   assert.match(text(detail), /上游 A、C/)
   assert.match(text(detail), /无下游工单/)
-  assert.match(text(blocked), /1 张工单需要处理/)
+  assert.match(text(blocked), /需要处理 1/)
 })
 
 test('dispatch recovery details distinguish uncertain activation from a safe replay', () => {
@@ -508,7 +511,7 @@ test('ticket detail shows bounded mailbox history with participant attempts and 
   const pane = find(board, (n) => n.props['data-dag-mailbox'] === 'A')
   assert.equal(pane.type, 'details')
   assert.match(text(pane), /工单问答（1）/)
-  assert.match(text(pane), /A · 第 1 次 → 队长 · 执行已结束/)
+  assert.match(text(pane), /A · 第 1 次 → 队长 · 已回复 · 执行已结束/)
   assert.match(text(pane), /答：Keep the old field/)
   assert.match(text(pane), /内容已截短 · thread-1/)
   assert.equal(find(pane, (n) => n.type === 'script'), undefined, 'peer content is rendered as text')
@@ -571,12 +574,12 @@ test('hovering or focusing a node highlights its chain, dims the rest and drives
   node.props.onFocus()
   node.props.onBlur()
   assert.deepEqual(
-    host.indexed.filter(([at]) => at === 9),
+    host.indexed.filter(([at]) => at === 8),
     [
-      [9, 'Y'],
-      [9, null],
-      [9, 'Y'],
-      [9, null],
+      [8, 'Y'],
+      [8, null],
+      [8, 'Y'],
+      [8, null],
     ],
   )
   // While Y is hovered its chain lights up and the detail card follows it.
@@ -598,7 +601,7 @@ test('clicking a node selects it: the detail card and the lit chain follow the s
     assert.equal(n.props['aria-pressed'], false)
   }
   node(root, 'Y').props.onClick()
-  assert.deepEqual(host.indexed.filter(([at]) => at === 10), [[10, 'Y']], 'a click selects the ticket')
+  assert.deepEqual(host.indexed.filter(([at]) => at === 9), [[9, 'Y']], 'a click selects the ticket')
 
   // Y selected, nothing hovered: Y's detail shows and its chain stays lit.
   const chosen = boardHost(chainTickets, { selected: 'Y' })
@@ -613,7 +616,7 @@ test('clicking a node selects it: the detail card and the lit chain follow the s
   assert.equal(mapState(boardHost(chainTickets, { selected: 'Y', hovered: 'A' }).root).detail, 'A')
   // Clicking the selected node again clears the selection.
   node(chosen.root, 'Y').props.onClick()
-  assert.deepEqual(chosen.host.indexed.filter(([at]) => at === 10), [[10, null]])
+  assert.deepEqual(chosen.host.indexed.filter(([at]) => at === 9), [[9, null]])
   // The hint names the selection and how to clear it.
   const fold = find(chosen.root, (n) => n.props['aria-label'] === '依赖图')
   assert.match(text(fold), /已选中 Y · 再次点击取消/)
@@ -791,7 +794,7 @@ test('the progress board names members everywhere instead of preset IDs, in revi
       { id: 'B', title: '接入客户端', status: 'PENDING', dependsOn: ['A'], attempt: 0, agent: null },
     ],
   }
-  const pane = loadHost([{ runs: [selected], selected }, selected.key]).renderSlot('sidebar.right.pane.tab', {
+  const pane = loadHost([{ runs: [selected], selected }, selected.key, '', null, null, 'all', true]).renderSlot('sidebar.right.pane.tab', {
     sessionId: 'session-captain',
   })
   assert.doesNotMatch(text(pane), /implementer|test-writer|Agent：/, 'no preset ID is shown')
@@ -931,7 +934,7 @@ test('the sidebar board scrolls, shows the dependency map before the ticket list
       { id: 'B', title: 'B', status: 'PENDING', dependsOn: ['A'], attempt: 0 },
     ],
   }
-  const host = loadHost([{ runs: [selected], selected }, selected.key])
+  const host = loadHost([{ runs: [selected], selected }, selected.key, '', null, null, 'all', true])
   const pane = host.renderSlot('sidebar.right.pane.tab', { sessionId: 'session-captain' })
   assert.equal(pane.props.style.overflowY, 'auto')
   assert.equal(pane.props.style.height, '100%')
@@ -1501,7 +1504,7 @@ test('a ticket on a gateway provider named after one vendor shows the vendor its
       route: { provider: 'magpie-anthropic', model: 'agy-cli/gemini-4-hydrogen', reasoningEffort: '' },
     },
     { id: 'legacy', status: 'PENDING', model: 'magpie-anthropic/agy-cli/gemini-4-carbon' },
-  ])
+  ], { listOpen: true })
   for (const id of ['routed', 'legacy']) {
     const avatar = find(
       find(root, (n) => n.props['data-dag-ticket'] === id),
@@ -1525,7 +1528,7 @@ test('a recognised vendor avatar shows that vendor icon and no abbreviation tag;
   const root = boardFor([
     ...Object.entries(models).map(([id, model]) => ({ id, status: 'PENDING', model })),
     { id: 'unknown', status: 'PENDING', model: 'local/llama-3' },
-  ])
+  ], { listOpen: true })
   const avatarOf = (id) =>
     find(
       find(root, (n) => n.props['data-dag-ticket'] === id),
@@ -1560,7 +1563,7 @@ function mapFor(tickets, width = null) {
     counts: { PENDING: tickets.length },
     tickets: tickets.map((t) => ({ dependsOn: [], attempt: 0, status: 'PENDING', ...t })),
   }
-  const Dashboard = loadBoard([{ runs: [selected], selected }, selected.key, '', null, 'progress', null, 'all', true, true, null, null, width])
+  const Dashboard = loadBoard([{ runs: [selected], selected }, selected.key, '', null, null, 'all', true, true, null, null, width])
   return find(render({ type: Dashboard, props: {}, children: [] }), (n) => n.props['data-dag-map'] !== undefined)
 }
 const nodeBox = (map, id) => find(map, (n) => n.props['data-dag-node'] === id).props.style
@@ -1624,7 +1627,7 @@ test('two Gemini avatars on one page use distinct gradient ids that their own pa
   const root = boardFor([
     { id: 'A', status: 'PENDING', model: 'google/gemini-2.5-pro' },
     { id: 'B', status: 'PENDING', model: 'google/gemini-2.5-flash' },
-  ])
+  ], { listOpen: true })
   const gradientIds = (id) => {
     const avatar = find(
       find(root, (n) => n.props['data-dag-ticket'] === id),
@@ -1718,7 +1721,7 @@ test('the progress board also shows the captain, and avatars on ticket rows and 
       { id: 'B', title: 'B', status: 'PENDING', dependsOn: ['A'], attempt: 0, agent: null, model: null },
     ],
   }
-  const host = loadHost([{ runs: [selected], selected }, selected.key])
+  const host = loadHost([{ runs: [selected], selected }, selected.key, '', null, null, 'all', true])
   const pane = host.renderSlot('sidebar.right.pane.tab', { sessionId: 'session-captain' })
   assert.ok(find(pane, (n) => n.props['data-dag-captain'] !== undefined))
   const avatar = (node) => find(node, (n) => n.props['data-dag-avatar'] !== undefined)?.props['data-dag-avatar']
@@ -2194,7 +2197,7 @@ test('a failed read keeps the last snapshot, says it may be stale and backs off 
     { sessionId: 's1' },
   )
   assert.match(text(pane), /数据可能已过期/)
-  assert.ok(find(pane, (n) => n.props['data-dag-ticket'] === 'A'))
+  assert.ok(find(pane, (n) => n.props['data-dag-node'] === 'A'))
 })
 
 test('a 404 for a pinned run stops polling', async () => {
@@ -2310,7 +2313,7 @@ test('appended tickets carry a 追加 tag with their time on hover, on the board
   const root = boardFor([
     { id: 'A', status: 'INTEGRATED', appended: false, appendedAt: null },
     { id: 'B', status: 'PENDING', dependsOn: ['A'], appended: true, appendedAt: at },
-  ])
+  ], { listOpen: true })
   const tagOf = (node) => find(node, (n) => n.props['data-dag-appended'] !== undefined)
   const row = (id) => find(root, (n) => n.props['data-dag-ticket'] === id)
   assert.equal(tagOf(row('A')), undefined)
@@ -2339,7 +2342,7 @@ const timingOf = (over = {}) => ({
 
 // Paints a board on a clock the test moves; the elapsed number counts from clock.now
 // at the time of the reading. Each paint() renders it again, as a tick would.
-function elapsedBoard(timing, over = {}) {
+function elapsedBoard(timing, over = {}, listOpen = false) {
   const clock = { now: startedAt + 3_600_000 }
   const run = {
     key: 'k'.repeat(64),
@@ -2354,7 +2357,7 @@ function elapsedBoard(timing, over = {}) {
     receivedAt: clock.now,
     ...over,
   }
-  const seeds = [{ runs: [run], selected: run }, run.key]
+  const seeds = [{ runs: [run], selected: run }, run.key, '', null, null, 'all', listOpen]
   const host = loadHost([], { clock })
   const Dashboard = host.slots['sidebar.right.pane.tab'].component
   const paint = () => (host.seed(seeds), render({ type: Dashboard, props: {}, children: [] }))
@@ -2503,7 +2506,7 @@ test('a ticket row lists its own durations and attempts in its details', () => {
   const root = elapsedBoard(timingOf({ tickets }), {
     // A ticket ID that names an Object.prototype member has no row of its own.
     tickets: [...sample, { id: 'constructor', status: 'PENDING' }].map((t) => ({ dependsOn: [], attempt: 0, ...t })),
-  }).paint()
+  }, true).paint()
   const row = (id) => find(root, (n) => n.props['data-dag-ticket'] === id)
   const details = (id) => definitions(find(row(id), (n) => n.type === 'details'))
   assert.deepEqual(details('A'), { 工作时长: '2:05', 排队时长: '0:03', 验收时长: '0:40', 尝试次数: '2' })
@@ -2578,7 +2581,7 @@ test('worker modes: a ticket row shows its worker-side checks running, failed or
       // A newer commit than the failed one is not shown as failed; an integrated ticket shows nothing.
       { id: 'S', status: 'SUBMITTED', attempt: 2, sourceSha: 'b'.repeat(40), workerVerify: { sourceSha: sha, ok: false, failed: ['slow'] } },
       { id: 'I', status: 'INTEGRATED', attempt: 1, sourceSha: sha, workerVerify: { sourceSha: sha, ok: true, failed: [] } },
-    ].map((t) => ({ dependsOn: [], ...t })),
+    ].map((t) => ({ dependsOn: [], ...t })), { listOpen: true },
   )
   const line = (id) => find(find(root, (n) => n.props['data-dag-ticket'] === id), (n) => n.props['data-dag-worker-verify'] !== undefined)
   assert.equal(line('R').props['data-dag-worker-verify'], 'running')
@@ -2740,18 +2743,21 @@ test('collaboration filters and deduplicates persisted questions, including deli
   const stale = { ...ask, id: 'stale', status: 'closed', question: '旧问题' }
   const tickets = [{ id: 'A', status: 'RUNNING', attempt: 1, mailbox: [ask, reply, stale] },
     { id: 'B', status: 'RUNNING', attempt: 2, mailbox: [ask, reply, stale] }]
-  const { root, host } = boardHost(tickets, { page: 'collaboration' })
-  assert.equal(findAll(root, (n) => n.props?.['data-dag-collab-thread']).length, 1)
-  assert.match(text(root), /A · 第 1 次 → B · 第 2 次/)
+  const { root, host } = boardHost(tickets, { page: 'collaboration', threadId: 'ask', memberKey: JSON.stringify(['B', 2]), width: 440 })
+  assert.equal(findAll(root, (n) => n.props?.['data-dag-collab-thread']).length, 3)
+  assert.match(text(root), /等.*02回复/)
+  assert.ok(find(root, (n) => n.props['data-dag-collab-map'] === 3))
   assert.ok(text(root).includes('<b>待确认</b>'))
   assert.equal(host.posts.length, 0)
   const jump = find(root, (n) => n.type === 'button' && text(n) === '查看工单 B')
   jump.props.onClick()
-  assert.ok(host.sets.includes('progress'))
-  const all = boardFor(tickets, { page: 'collaboration', filter: 'all', ticketId: 'B' })
-  assert.equal(findAll(all, (n) => n.props?.['data-dag-collab-thread']).length, 3)
-  assert.match(text(all), /已回复 · 待送达/)
-  assert.match(text(all), /执行已结束/)
+  assert.ok(host.sets.some(s=>typeof s==='function'))
+  assert.ok(find(root, n=>n.props['aria-label']==='依赖图'))
+  assert.ok(find(root, n=>n.props['aria-label']==='成员收发记录'))
+  assert.equal(findAll(root,n=>n.props['aria-label']==='运行视图').length,0)
+  assert.equal(findAll(root,n=>n.props['data-dag-route']).length,1)
+  assert.match(text(root), /已回复 · 待送达.*已记下/)
+  assert.match(text(root), /未回复.*执行已结束/)
 })
 
 test('collaboration separates captain questions and plugin verification evidence', () => {
@@ -2760,18 +2766,17 @@ test('collaboration separates captain questions and plugin verification evidence
   const toPeer = { ...toCaptain, id: 'to-peer', recipient: {kind:'ticket', ticketId:'B', attempt:1}, question:'请确认字段' }
   const old = { ...toCaptain, id: 'closed', status: 'closed', question: '上一次' }
   const tickets = [{id:'A', status:'RUNNING', attempt:2, mailbox:[toCaptain,toPeer,old]}, {id:'B',status:'RUNNING',attempt:1,mailbox:[toPeer]}]
-  const board = boardFor(tickets, { page:'collaboration', filter:'captain', verificationActivity:[
+  const board = boardFor(tickets, { page:'collaboration', memberKey:'captain', verificationActivity:[
     {id:'3', kind:'check_repassed', ticketId:'A', attempt:2, checkId:'check-api', stage:'lane'},
     {id:'2', kind:'repair_submitted', ticketId:'A', sha:'abcdef1234567890'},
     {id:'1', kind:'final_failed', repairTicket:'A'},
   ] })
-  assert.equal(findAll(board,n => n.props?.['data-dag-collab-thread']).length, 1)
-  assert.match(text(board), /需队长答复 · 1/)
+  assert.equal(findAll(board,n => n.props?.['data-dag-collab-thread']).length, 2)
+  assert.match(text(board), /等队长回复/)
   assert.match(text(board), /请确认接口/)
-  assert.doesNotMatch(text(board), /请确认字段|上一次/)
-  assert.match(text(board), /复验通过.*check-api/)
-  assert.match(text(board), /修复提交.*abcdef1234/)
-  assert.match(text(board), /最终验收失败/)
+  assert.doesNotMatch(text(find(board,n=>n.props['aria-label']==='成员收发记录')), /请确认字段/)
+  assert.match(text(board), /上一次/)
+  assert.doesNotMatch(text(board), /验收记录|复验通过|abcdef1234|最终验收失败/)
 })
 
 test('run diagnosis names the check and only links to its root, without modifying the run', () => {
@@ -2779,8 +2784,108 @@ test('run diagnosis names the check and only links to its root, without modifyin
     runDiagnosis:{kind:'blocked',roots:[{id:'B',attempt:2,checkId:'paging-e2e',affected:['C']}]},
   })
   const card=find(root,n=>n.props?.['data-dag-diagnosis']==='blocked')
-  assert.match(text(card),/整轮无法继续.*paging-e2e.*影响：C/)
-  find(card,n=>n.type==='button'&&text(n)==='查看工单 B').props.onClick()
+  assert.match(text(card),/验收卡住整轮.*paging-e2e.*1 张工单在等待/)
+  find(card,n=>n.type==='button'&&n.props['aria-label']==='定位工单 B').props.onClick()
   assert.ok(host.sets.some(s=>typeof s==='function'))
   assert.equal(host.posts.length,0)
+})
+
+test('agent history keeps a closed attempt reply and no answered arrows', () => {
+  const sender = {kind:'ticket',ticketId:'A',attempt:1}
+  const recipient = {kind:'ticket',ticketId:'B',attempt:1}
+  const base = {sender,recipient,status:'closed',question:'格式？'}
+  const delivered = {...base,id:'done',answer:'provider/model',answeredAt:5000,deliveries:[{phase:'reply',status:'delivered'}]}
+  const dropped = {...base,id:'drop',answer:'未收到的答复',answeredAt:4000,deliveries:[{phase:'reply',status:'dropped'}]}
+  const notAnswered = {...base,id:'closed-no-answer'}
+  const tickets = [{id:'A',attempt:1,status:'INTEGRATED',mailbox:[delivered,dropped,notAnswered]},
+    {id:'B',attempt:1,status:'INTEGRATED',mailbox:[delivered,dropped,notAnswered]}]
+  const board = boardFor(tickets,{page:'collaboration',memberKey:JSON.stringify(['B',1])})
+  const row = find(board,n=>n.props['data-dag-collab-thread']==='done')
+  assert.match(text(row),/已回复 · 已送达.*执行已结束.*回复 · .*02 → .*01.*provider\/model/)
+  assert.match(text(find(board,n=>n.props['data-dag-collab-thread']==='drop')),/已回复 · 未送达/)
+  assert.equal(findAll(board,n=>n.props?.['data-dag-collab-thread']).length,3)
+  const history = board
+  assert.match(text(find(history,n=>n.props['data-dag-collab-thread']==='closed-no-answer')),/未回复.*执行已结束/)
+})
+
+test('reply removes the same running edge and stays in the member record', () => {
+  const sender={kind:'ticket',ticketId:'A',attempt:1}
+  const recipient={kind:'ticket',ticketId:'B',attempt:1}
+  const pending={id:'ab',sender,recipient,status:'pending',question:'格式？'}
+  const toRun=t=>[{id:'A',status:'RUNNING',attempt:1,mailbox:[t]},{id:'B',status:'RUNNING',attempt:1,mailbox:[t]}]
+  const opts={page:'collaboration',memberKey:JSON.stringify(['B',1]),width:440}
+  assert.ok(find(boardFor(toRun(pending),opts),n=>n.props['data-dag-route']==='ab'))
+  const answered={...pending,status:'answered',answer:'provider/model',deliveries:[{phase:'reply',status:'delivered'}]}
+  const result=boardFor(toRun(answered),opts)
+  assert.ok(find(result,n=>n.props['data-dag-collab-map']===3))
+  assert.equal(findAll(result,n=>n.props['data-dag-route']).length,0)
+  assert.match(text(find(result,n=>n.props['data-dag-collab-thread']==='ab')),/已回复 · 已送达.*provider\/model/)
+})
+
+test('the collaboration map stays after every worker stops or finishes', () => {
+  const sender={kind:'ticket',ticketId:'A',attempt:1}
+  const recipient={kind:'ticket',ticketId:'B',attempt:1}
+  const old={id:'old',sender,recipient,status:'closed',question:'格式？',answer:'provider/model'}
+  for (const status of ['NEEDS_ATTENTION','INTEGRATED']) {
+    const tickets=[
+      {id:'A',status,attempt:2,mailbox:[old]},
+      {id:'B',status,attempt:1,mailbox:[old]},
+      {id:'C',status:'PENDING',attempt:0,mailbox:[]},
+    ]
+    const board=boardFor(tickets,{page:'collaboration',width:440,memberKey:JSON.stringify(['A',1])})
+    assert.ok(find(board,n=>n.props['data-dag-collab-map']===3))
+    assert.ok(find(board,n=>n.props['data-dag-collab-member']===JSON.stringify(['A',2]) && n.props['data-inactive']))
+    assert.equal(findAll(board,n=>n.props?.['data-dag-route']).length,0)
+    assert.match(text(find(board,n=>n.props['data-dag-collab-thread']==='old')),/已回复.*provider\/model/)
+  }
+})
+
+test('collaboration shows just the graph until a node is selected, then only one member', () => {
+  const A={kind:'ticket',ticketId:'A',attempt:1}
+  const B={kind:'ticket',ticketId:'B',attempt:1}
+  const ask={id:'a-only',sender:A,recipient:{kind:'captain'},status:'closed',question:'A 向队长'}
+  const reply={id:'b-only',sender:B,recipient:{kind:'captain'},status:'closed',question:'B 向队长',answer:'答复 B'}
+  const tickets=[{id:'A',status:'INTEGRATED',attempt:1,mailbox:[ask]},{id:'B',status:'INTEGRATED',attempt:1,mailbox:[reply]}]
+  const opts={page:'collaboration',width:440}
+  const {root,host}=boardHost(tickets,opts)
+  const node=find(root,n=>n.props['data-dag-collab-member']===JSON.stringify(['A',1]))
+  assert.equal(findAll(root,n=>n.props['data-dag-agent-history']).length,0)
+  assert.doesNotMatch(text(find(root,n=>n.props['aria-label']==='团队协作')),/Agent 列表|A 向队长|B 向队长/)
+  node.props.onClick()
+  const toggle=host.sets.findLast(s=>typeof s==='function')
+  assert.equal(toggle(''),JSON.stringify(['A',1]))
+  assert.equal(toggle(JSON.stringify(['A',1])),'')
+  const next=boardFor(tickets,{...opts,memberKey:JSON.stringify(['B',1])})
+  assert.equal(findAll(next,n=>n.props['data-dag-agent-history']).length,1)
+  const card=find(next,n=>n.props['aria-label']==='成员收发记录')
+  assert.match(text(card),/B 向队长.*答复 B/)
+  assert.doesNotMatch(text(card),/A 向队长/)
+  const narrow=boardFor(tickets,{...opts,width:280})
+  assert.ok(find(narrow,n=>n.type==='select'&&n.props['aria-label']==='选择成员'))
+  assert.equal(findAll(narrow,n=>n.props['data-dag-agent-history']).length,0)
+})
+
+test('a failed validation event without a confirmed run blockage stays out of progress and collaboration', () => {
+  const board=boardFor([{id:'A',status:'RUNNING',attempt:1},{id:'B',status:'NEEDS_ATTENTION',attempt:1}],
+    {page:'collaboration',width:440,verificationActivity:[{id:'1',kind:'check_failed',checkId:'smoke',ticketId:'B'}]})
+  assert.equal(findAll(board,n=>n.props['aria-label']==='整轮验收受阻').length,0)
+  assert.doesNotMatch(text(board),/验收记录/)
+})
+
+test('the top warning keeps every root reachable when a failed check and another blocker coexist', () => {
+  const { root, host } = boardHost([
+    { id: 'A', title: '接口整合', status: 'NEEDS_ATTENTION', attempt: 1 },
+    { id: 'B', title: '上游资源', status: 'CANCELLED', attempt: 1 },
+    { id: 'C', status: 'PENDING', dependsOn: ['A', 'B'] },
+  ], { runDiagnosis: {kind:'blocked', roots:[
+    { id:'B', status:'CANCELLED', affected:['C'] },
+    { id:'A', status:'NEEDS_ATTENTION', checkId:'smoke', affected:['C'] },
+  ]} })
+  const alert = find(root, n => n.props['aria-label'] === '整轮验收受阻')
+  assert.match(text(alert), /接口整合.*smoke.*1 张工单在等待/)
+  assert.match(text(alert), /另有 1 个阻塞原因.*上游资源.*已取消/)
+  const other = find(alert, n => n.props['aria-label'] === '定位工单 B')
+  other.props.onClick()
+  assert.equal(host.sets.findLast(s => typeof s === 'function')(null).id, 'B')
+  assert.equal(host.posts.length, 0)
 })
