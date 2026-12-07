@@ -170,13 +170,82 @@ test('dag_run resolves both import_from and local manifest file paths via host t
   apply(ctx, {})
 
   const runTool = tools.get('dag_run')
-  await runTool.execute({ manifest: '.scratch/app/manifest.json' }, { agent: rootAgent, signal: new AbortController().signal })
+  const out = await runTool.execute({ manifest: '.scratch/app/manifest.json' }, { agent: rootAgent, signal: new AbortController().signal })
   assert.equal(started.length, 1)
   assert.equal(started[0].manifest.spec_id, 'app')
   assert.equal(started[0].manifest.tickets[0].id, 'T01')
   assert.match(started[0].manifest.tickets[0].prompt, /Full build prompt\./)
   assert.equal(started[0].manifest.tickets[0].agent, 'implementer')
   assert.deepEqual(started[0].manifest.tickets[0].files, ['src/app.js'])
+  assert.equal(Object.hasOwn(out, 'warnings'), false)
+})
+
+test('dag_run with import_from surfaces truncation warnings from an oversized spec', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dag-host-import-big-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const big = '# 大需求\n\n' + '需求说明。'.repeat(8000)
+  assert.ok(Buffer.byteLength(big, 'utf8') > 64 * 1024)
+  await mkdir(join(root, '.scratch/big/issues'), { recursive: true })
+  await writeFile(join(root, '.scratch/big/spec.md'), big)
+  await writeFile(
+    join(root, '.scratch/big/issues/01-a.md'),
+    '# 01: A\n\n**What to build:** A\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n',
+  )
+
+  const definitions = new Map(
+    Object.entries({
+      '@deepseek-ai/dsh-tools': 'export const defineTool = value => value',
+      '@deepseek-ai/dsh-llm': 'export const createUserMessage = value => ({id: "msg", ...value})',
+      '@deepseek-ai/schemastery':
+        'const schema = new Proxy({}, {get: () => () => schema}); export default schema',
+      './coordinator.mjs':
+        'export class Coordinator { constructor(options) { return globalThis[Symbol.for("dag-test-coord-import-big")](options) } }',
+    }),
+  )
+  const hook = registerHooks({
+    resolve(specifier, context, next) {
+      if (definitions.has(specifier) && context.parentURL?.includes('/src/index.mjs')) {
+        return {
+          url: 'data:text/javascript,' + encodeURIComponent(definitions.get(specifier)),
+          shortCircuit: true,
+        }
+      }
+      return next(specifier, context)
+    },
+  })
+  const { apply } = await import('../src/index.mjs?import-test-big=' + Date.now())
+  hook.deregister()
+
+  globalThis[Symbol.for('dag-test-coord-import-big')] = () => ({
+    start: async () => ({ runId: 'r-big', mode: 'staged' }),
+    close: async () => {},
+  })
+
+  const tools = new Map()
+  const rootAgent = { id: 'root', session: { header: { id: 'root' } } }
+  const ctx = {
+    tools: { register: (tool) => tools.set(tool.name, tool), guard() {} },
+    systemPrompt: { section() {}, getSectionOrder: () => 0 },
+    agents: { get: (id) => (id === 'root' ? rootAgent : undefined), list: () => [rootAgent] },
+    workingDirectory: { ensure: async () => root },
+    sessionQuery: { readSession: async () => ({ session: rootAgent.session.header, inheritedEventCount: 0, events: [] }) },
+    sessionPersistence: { listSessions: async () => [] },
+    sessions: { flush: async () => true },
+    subagents: {},
+    logger: { warn() {} },
+    on() {},
+    effect() {},
+    get() {},
+  }
+  apply(ctx, {})
+
+  const out = await tools.get('dag_run').execute(
+    { manifest: { import_from: '.scratch/big' } },
+    { agent: rootAgent, signal: new AbortController().signal },
+  )
+  assert.ok(Array.isArray(out.warnings) && out.warnings.length)
+  assert.match(JSON.stringify(out), /spec truncated|over the 64 KiB snapshot limit/)
+  assert.ok(out.warnings.some((w) => /spec truncated|over the 64 KiB snapshot limit/.test(w)))
 })
 
 test('coordinator injects main-repo acceptance artifact dir into verifier prompt and names integration branch on completion', async (t) => {
