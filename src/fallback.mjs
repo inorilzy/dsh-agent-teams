@@ -151,18 +151,23 @@ export class ModelFallbackController {
 
     const currentSelection = agent.model?.current?.()
     const currentKey = currentSelection ? routeKey(currentSelection) : routeKey(state.routes[state.index])
+    const currentProvider = currentSelection?.provider || state.routes[state.index]?.provider
     let nextIndex = -1
+    let to
     for (let i = state.index + 1; i < state.routes.length; i++) {
       const candidate = state.routes[i]
-      if (!candidate?.provider || !candidate?.model) continue
-      if (routeKey(candidate) === currentKey) continue
+      if (!candidate?.model) continue
+      // 配置里允许只写 model；无 llm 服务补全时路线可能没有 provider，沿用当前 provider。
+      const resolved = { ...candidate, provider: candidate.provider || currentProvider }
+      if (!resolved.provider) continue
+      if (routeKey(resolved) === currentKey) continue
       nextIndex = i
+      to = resolved
       break
     }
     if (nextIndex < 0) return
 
     const from = currentSelection ?? state.routes[state.index]
-    const to = state.routes[nextIndex]
     state.pendingSwitch = {
       nextIndex,
       from,
