@@ -208,6 +208,65 @@ async function abandonIncompleteWorktree(repo, wt) {
   return false
 }
 
+function parseWorktreeList(out) {
+  const records = []
+  let rec = { path: '', branch: '', prunable: false }
+  const flush = () => {
+    if (rec.path) records.push(rec)
+    rec = { path: '', branch: '', prunable: false }
+  }
+  for (const field of out.split('\0')) {
+    if (field === '') {
+      flush()
+      continue
+    }
+    if (field.startsWith('worktree ')) rec.path = field.slice(9)
+    else if (field.startsWith('branch ')) rec.branch = field.slice(7)
+    else if (field === 'prunable' || field.startsWith('prunable ')) rec.prunable = true
+  }
+  flush()
+  return records
+}
+
+function requestedWorktreeBranch(args) {
+  if (args.includes('--detach')) return null
+  const flag = args.includes('-b') ? args.indexOf('-b') : args.indexOf('--create-branch')
+  if (flag >= 0 && args[flag + 1]) {
+    const name = args[flag + 1]
+    return name.startsWith('refs/heads/') ? name : 'refs/heads/' + name
+  }
+  const sep = args.indexOf('--')
+  const commitish = sep >= 0 ? args[sep + 2] : null
+  if (!commitish || oidPattern.test(commitish)) return null
+  return commitish.startsWith('refs/heads/') ? commitish : 'refs/heads/' + commitish
+}
+
+// A manually deleted checkout stays in `worktree list` as prunable and still
+// holds its branch. add then fails with "missing but already registered" or
+// "already used by worktree". If this path or branch has a prunable
+// registration, prune inside the add lock so a concurrent add cannot reuse
+// the path or branch in between. prune without -f never touches live worktrees.
+async function pruneStaleWorktreeRegistration(repo, wt, args) {
+  let records
+  try {
+    records = parseWorktreeList(await git(repo, 'worktree', 'list', '--porcelain', '-z'))
+  } catch {
+    // list can hit the same commondir race as add; let add report it.
+    return
+  }
+  const wanted = await pathKey(wt)
+  const branch = requestedWorktreeBranch(args)
+  let stale = false
+  for (const rec of records) {
+    if (!rec.prunable || !rec.path) continue
+    if ((await pathKey(rec.path)) === wanted || (branch && rec.branch === branch)) {
+      stale = true
+      break
+    }
+  }
+  if (stale) await git(repo, 'worktree', 'prune').catch(() => {})
+}
+
 /**
  * `git worktree add`, serialized per repository. A commondir race is retried
  * here only when the add does not create a branch: git 2.47's `add -b` creates
@@ -224,6 +283,7 @@ async function worktreeAdd(repo, wt, ...args) {
     try {
       await withWorktreeAddLock(repo, async () => {
         if (worktreeAddHook) await worktreeAddHook({ repo, path: wt, args, attempt })
+        await pruneStaleWorktreeRegistration(repo, wt, args)
         await git(repo, 'worktree', 'add', ...args)
       })
       return
