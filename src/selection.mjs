@@ -3,21 +3,39 @@
 // dashboard, the simulation and the tests share one rule set.
 
 /**
- * A path glob as an anchored RegExp over '/'-separated repository paths.
- * Supports ** (any depth, including none when followed by /), * and ? (within
- * one path segment) and {a,b} alternatives. Written here instead of
+ * Compile a path glob into a matcher over '/'-separated repository paths:
+ * (path) => boolean, true when the whole path matches. Supports ** (any
+ * depth, including none when followed by /), * and ? (within one path
+ * segment) and {a,b} alternatives (nestable). Written here instead of
  * path.matchesGlob, which still prints an experimental warning on Node 22.
  * A glob without a slash matches only at the repository root (*.md is not
  * docs/a.md); write **\/*.md for any depth.
+ *
+ * The matcher simulates an NFA over the path, so it runs in O(path length x
+ * glob length) whatever the wildcards: no regular expression, no backtracking.
+ * Only the glob's length is capped, to keep a pasted blob from being compiled.
  */
-export function globToRegExp(glob) {
+const globLengthLimit = 200
+
+export function compileGlob(glob) {
   if (typeof glob !== 'string' || !glob.trim() || glob.includes('\0'))
     throw new TypeError('a file glob must be non-empty text')
-  return new RegExp('^' + translate(glob) + '$')
+  if (glob.length > globLengthLimit)
+    throw new TypeError('a file glob must be at most ' + globLengthLimit + ' characters')
+  const states = []
+  const start = build(glob, states.push({ op: 'match' }) - 1, states)
+  return (path) => run(states, start, String(path))
 }
 
-function translate(glob) {
-  let out = ''
+// NFA states: { op: 'char', c, next } | { op: 'any', slash, next } (one code
+// unit; slash=false excludes '/', as ? and * do) | { op: 'dot', next } (one
+// code unit but not a line terminator, as . in a regular expression: what **
+// has always matched) | { op: 'split', a, b } | { op: 'match' }. Built back to
+// front so every piece knows what follows it; a {} group shares that
+// continuation across its alternatives, so the NFA stays linear in the glob.
+function build(glob, next, states) {
+  const add = (state) => states.push(state) - 1
+  const items = []
   for (let i = 0; i < glob.length; i++) {
     const c = glob[i]
     if (c === '*') {
@@ -25,22 +43,74 @@ function translate(glob) {
         i++
         if (glob[i + 1] === '/') {
           i++
-          out += '(?:.*/)?'
-        } else out += '.*'
-      } else out += '[^/]*'
-    } else if (c === '?') out += '[^/]'
+          items.push({ kind: 'dirs' })
+        } else items.push({ kind: 'dots' })
+      } else items.push({ kind: 'star' })
+    } else if (c === '?') items.push({ kind: 'one' })
     else if (c === '{') {
       const end = closing(glob, i)
       // An unmatched brace is a literal character, as in most shells.
-      if (end < 0) {
-        out += '\\{'
-        continue
+      if (end < 0) items.push({ kind: 'char', c })
+      else {
+        items.push({ kind: 'group', parts: alternatives(glob.slice(i + 1, end)) })
+        i = end
       }
-      out += '(?:' + alternatives(glob.slice(i + 1, end)).map(translate).join('|') + ')'
-      i = end
-    } else out += c.replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    } else items.push({ kind: 'char', c })
   }
-  return out
+  let entry = next
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i]
+    if (item.kind === 'char') entry = add({ op: 'char', c: item.c, next: entry })
+    else if (item.kind === 'one') entry = add({ op: 'any', slash: false, next: entry })
+    else if (item.kind === 'star') {
+      const loop = add(null)
+      states[loop] = { op: 'split', a: add({ op: 'any', slash: false, next: loop }), b: entry }
+      entry = loop
+    } else if (item.kind === 'dots') {
+      const loop = add(null)
+      states[loop] = { op: 'split', a: add({ op: 'dot', next: loop }), b: entry }
+      entry = loop
+    } else if (item.kind === 'dirs') {
+      // (?:.*/)?  — any run of directories, or none.
+      const loop = add(null)
+      states[loop] = { op: 'split', a: add({ op: 'dot', next: loop }), b: add({ op: 'char', c: '/', next: entry }) }
+      entry = add({ op: 'split', a: loop, b: entry })
+    } else {
+      const tails = item.parts.map((part) => build(part, entry, states))
+      entry = tails.reduceRight((rest, head) => (rest === null ? head : add({ op: 'split', a: head, b: rest })), null)
+    }
+  }
+  return entry
+}
+
+function run(states, start, path) {
+  const mark = new Int32Array(states.length).fill(-1)
+  let now = [], later = []
+  // Follow split states (no input consumed) and keep the rest in the set.
+  const enter = (id, set, stamp) => {
+    const stack = [id]
+    while (stack.length) {
+      const at = stack.pop()
+      if (mark[at] === stamp) continue
+      mark[at] = stamp
+      const state = states[at]
+      if (state.op === 'split') stack.push(state.b, state.a)
+      else set.push(at)
+    }
+  }
+  enter(start, now, 0)
+  for (let i = 0; i < path.length && now.length; i++) {
+    const c = path[i]
+    later.length = 0
+    for (const at of now) {
+      const state = states[at]
+      if (state.op === 'char' ? state.c === c
+        : state.op === 'any' ? state.slash || c !== '/'
+        : state.op === 'dot' && c !== '\n' && c !== '\r' && c !== '\u2028' && c !== '\u2029') enter(state.next, later, i + 1)
+    }
+    ;[now, later] = [later, now]
+  }
+  return now.some((at) => states[at].op === 'match')
 }
 
 function closing(glob, open) {
@@ -102,8 +172,8 @@ function segmentsMeet(a, b) {
   const aw = wild.test(a),
     bw = wild.test(b)
   if (!aw && !bw) return a === b
-  if (!aw) return globToRegExp(b).test(a)
-  if (!bw) return globToRegExp(a).test(b)
+  if (!aw) return compileGlob(b)(a)
+  if (!bw) return compileGlob(a)(b)
   const head = (s) => s.slice(0, s.search(/[*?]/))
   const tail = (s) => s.slice(Math.max(s.lastIndexOf('*'), s.lastIndexOf('?')) + 1)
   const [ha, hb, ta, tb] = [head(a), head(b), tail(a), tail(b)]
@@ -130,7 +200,7 @@ function pathsMeet(a, b) {
   return meet(0, 0)
 }
 
-/** Whether two file globs (globToRegExp syntax) can name a common path. */
+/** Whether two file globs (compileGlob syntax) can name a common path. */
 export function globsOverlap(a, b) {
   if (a === b) return true
   const left = expand(a),
@@ -187,8 +257,8 @@ export function fileOverlaps(tickets) {
 
 /** Changed paths no glob in files covers, in changed order. */
 export function undeclaredFiles(files, changed) {
-  const patterns = files.map(globToRegExp)
-  return changed.filter((f) => !patterns.some((p) => p.test(f)))
+  const patterns = files.map(compileGlob)
+  return changed.filter((f) => !patterns.some((p) => p(f)))
 }
 
 /**
@@ -205,9 +275,9 @@ export function selectChecks(checkIds, checkMeta, changedFiles) {
   const scoped = new Map()
   for (const id of ids) {
     const files = checkMeta && Object.hasOwn(checkMeta, id) ? checkMeta[id]?.files : undefined
-    if (Array.isArray(files) && files.length) scoped.set(id, files.map(globToRegExp))
+    if (Array.isArray(files) && files.length) scoped.set(id, files.map(compileGlob))
   }
-  const claims = (patterns, file) => patterns.some((p) => p.test(file))
+  const claims = (patterns, file) => patterns.some((p) => p(file))
   // With no check that always runs, a change no declared glob covers would go
   // entirely unverified: run everything instead.
   if (ids.length && scoped.size === ids.length) {
