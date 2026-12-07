@@ -2587,6 +2587,82 @@ test('a paused, completed or cancelled run freezes its elapsed time', () => {
   }
 })
 
+
+function backoffBoard({ retryAt, now, receivedAt, clockNow, listOpen = true }) {
+  const clock = { now: clockNow }
+  const tickets = [
+    { id: 'A', title: 'Greeting', status: 'INTEGRATED', attempt: 1 },
+    { id: 'R', title: 'Retry', status: 'PENDING', dependsOn: [], attempt: 2, retryAt },
+  ]
+  const selected = {
+    key: 'k'.repeat(64),
+    runId: 'hello-01',
+    mode: 'active',
+    complete: false,
+    total: tickets.length,
+    counts: { INTEGRATED: 1, PENDING: 1 },
+    tickets: tickets.map((t) => ({ dependsOn: [], attempt: 0, ...t })),
+    now,
+    receivedAt,
+  }
+  const host = loadHost([{ runs: [selected], selected }, selected.key, '', null, null, 'all', listOpen], { clock })
+  const Dashboard = host.slots['sidebar.right.pane.tab'].component
+  const paint = () => (host.seed([{ runs: [selected], selected }, selected.key, '', null, null, 'all', listOpen]), render({ type: Dashboard, props: {}, children: [] }))
+  return { clock, selected, host, paint }
+}
+const retryRow = (root) => find(root, (n) => n.props['data-dag-ticket'] === 'R')
+
+test('a pending ticket stays in backoff when the page clock is minutes fast', () => {
+  // Server says retryAt is 60s away; the page clock is 5 minutes ahead, which
+  // would already have passed retryAt if the two clocks were compared directly.
+  const serverNow = startedAt
+  const retryAt = startedAt + 60_000
+  const root = backoffBoard({
+    retryAt,
+    now: serverNow,
+    receivedAt: startedAt + 300_000,
+    clockNow: startedAt + 300_000,
+  }).paint()
+  assert.match(text(retryRow(root)), /等待退避重试/)
+  assert.match(text(retryRow(root)), /下次可重试/)
+  assert.doesNotMatch(text(retryRow(root)), /可派工/)
+})
+
+test('a pending ticket leaves backoff when the page clock is minutes slow', () => {
+  // Server says retryAt has already passed; the page clock is 5 minutes behind,
+  // which would still show backoff if Date.now() were used.
+  const serverNow = startedAt + 300_000
+  const retryAt = startedAt + 240_000
+  const root = backoffBoard({
+    retryAt,
+    now: serverNow,
+    receivedAt: startedAt,
+    clockNow: startedAt,
+  }).paint()
+  assert.match(text(retryRow(root)), /可派工/)
+  assert.doesNotMatch(text(retryRow(root)), /等待退避重试/)
+  assert.doesNotMatch(text(retryRow(root)), /下次可重试/)
+})
+
+test('backoff ends once the local time since the snapshot passes retryAt', () => {
+  // The page clock is 5 minutes behind the server, so Date.now() stays before
+  // retryAt even after 16s; only adding the time since the snapshot arrived
+  // should end the backoff.
+  const serverNow = startedAt
+  const retryAt = startedAt + 15_000
+  const board = backoffBoard({
+    retryAt,
+    now: serverNow,
+    receivedAt: startedAt - 300_000,
+    clockNow: startedAt - 300_000,
+  })
+  assert.match(text(retryRow(board.paint())), /等待退避重试/)
+  board.clock.now += 16_000
+  const later = board.paint()
+  assert.match(text(retryRow(later)), /可派工/)
+  assert.doesNotMatch(text(retryRow(later)), /等待退避重试/)
+})
+
 test('a run without timing shows no elapsed time', () => {
   const { host, paint } = elapsedBoard(null)
   const root = paint()

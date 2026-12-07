@@ -1391,7 +1391,20 @@ window.__ModuleLoader__.load({
       return null
     }
 
-    function ticketView(ticket, byId, mode) {
+    // retryAt is a server timestamp. Compare it with the snapshot's server
+    // clock plus the time since that reading arrived, the same way elapsed
+    // time is counted, so a page clock that is minutes off does not flip
+    // the backoff state. A snapshot without `now` falls back to Date.now().
+    function snapshotNow(run) {
+      const receivedAt = run?.receivedAt
+      const elapsed = Number.isFinite(receivedAt) ? Math.max(0, Date.now() - receivedAt) : 0
+      return Number.isFinite(run?.now) ? run.now + elapsed : Date.now()
+    }
+    function stillBackingOff(ticket, run) {
+      return Number.isFinite(ticket.retryAt) && ticket.retryAt > snapshotNow(run)
+    }
+
+    function ticketView(ticket, byId, mode, run) {
       const missing = ticket.dependsOn.filter((id) => byId.get(id)?.status !== 'INTEGRATED')
       let [label, tone] = states[ticket.status] ?? [ticket.status, 'neutral']
       let glyph = ticket.status === 'CANCELLED' ? 'cancelled' : tone
@@ -1401,7 +1414,7 @@ window.__ModuleLoader__.load({
         if (mode === 'cancelled') [label, tone, glyph] = ['运行已取消', 'neutral', 'cancelled']
         else if (missing.length) [label, glyph] = ['等待依赖', 'locked']
         else if (mode === 'paused') label = '暂停派工'
-        else if (ticket.retryAt > Date.now()) label = '等待退避重试'
+        else if (stillBackingOff(ticket, run)) label = '等待退避重试'
         // In a live run a ready ticket waits for a slot; in a plan under review it is merely startable.
         else [label, tone, glyph] = ['可派工', mode === 'staged' ? 'neutral' : 'wait', mode === 'staged' ? null : 'wait']
       }
@@ -1573,7 +1586,7 @@ window.__ModuleLoader__.load({
         '派工：' + (outcomes[d.outcome] || phases[d.phase] || '状态未知'))
     }
 
-    function Ticket({ ticket, view, open, captain, member, timing }) {
+    function Ticket({ ticket, view, open, captain, member, timing, run }) {
       const worker = view.worker
       const { id, title, status, dependsOn, attempt, retryAt, message } = ticket
       const info = [
@@ -1601,7 +1614,7 @@ window.__ModuleLoader__.load({
           chatButton(ticket, open),
         ),
         status === 'PENDING' &&
-          retryAt > Date.now() &&
+          stillBackingOff(ticket, run) &&
           h('p', { className: 'dtd-phase' }, '下次可重试：' + new Date(retryAt).toLocaleTimeString('zh-CN')),
         worker &&
           h(
@@ -1678,7 +1691,7 @@ window.__ModuleLoader__.load({
     function RunProgress({ run, openChild, initialTicket, openTicket }) {
       const [filter, setFilter] = useState('all')
       const byId = new Map(run.tickets.map((t) => [t.id, t]))
-      const rows = run.tickets.map((ticket) => ({ ticket, view: ticketView(ticket, byId, run.mode) }))
+      const rows = run.tickets.map((ticket) => ({ ticket, view: ticketView(ticket, byId, run.mode, run) }))
       const [listOpen, setListOpen] = useState(false)
       const [mapOpen, setMapOpen] = useState(true)
       // The map node under the pointer or keyboard focus; null shows the default ticket.
@@ -1751,6 +1764,7 @@ window.__ModuleLoader__.load({
                   captain: run.captain,
                   member: memberOf(ticket),
                   timing: run.timing,
+                  run,
                 }),
               ),
             )
@@ -2655,7 +2669,7 @@ window.__ModuleLoader__.load({
       const colorOf = (id) => memberColor(allIds, id)
       const edges = run.tickets.reduce((n, t) => n + t.dependsOn.length, 0)
       const byId = new Map(run.tickets.map((t) => [t.id, t]))
-      const rows = run.tickets.map((ticket) => ({ ticket, view: ticketView(ticket, byId, 'staged') }))
+      const rows = run.tickets.map((ticket) => ({ ticket, view: ticketView(ticket, byId, 'staged', run) }))
       // Every check the plan runs or later tickets may use, with its commands and the tasks that use it.
       const ownChecks = new Set(run.planChecks ?? [])
       const checkRows = Object.entries(run.checks ?? {}).map(([id, commands]) => ({
