@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'node:child_process'
 import { constants } from 'node:fs'
-import { access, lstat, mkdir, readdir, readFile, realpath, stat, writeFile } from 'node:fs/promises'
+import { access, lstat, mkdir, readdir, readFile, realpath, rmdir, stat, writeFile } from 'node:fs/promises'
 import { basename, delimiter, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
 
@@ -536,19 +536,17 @@ export async function unpinCandidate(repo, sha) {
   await git(repo, 'update-ref', '-d', candidatePin(sha), oid(sha))
 }
 
-/** Remove only a clean plugin-owned trial at the requested SHA. Never force deletion. */
+/**
+ * Remove only a clean plugin-owned trial at the requested SHA. Never force
+ * deletion. Ignored regenerable output (node_modules, build/) goes with the
+ * checkout; untracked files, credentials and other ignored files keep it, and
+ * the error names them (the same rule as cleanupWorktree).
+ */
 export async function releaseCandidate(repo, path, expectedSha) {
   const wt = checkoutPath(path)
   await assertCandidate(repo, wt, expectedSha)
-  const leftovers = await git(
-    wt,
-    'status',
-    '--porcelain=v1',
-    '--ignored=matching',
-    '--untracked-files=all',
-    '-z',
-  )
-  verify(!leftovers, 'Candidate contains ignored or untracked files; retained at ' + wt)
+  const reason = await localFilesReason(wt)
+  verify(!reason, 'Candidate retained: ' + reason)
   await git(repo, 'worktree', 'remove', '--', wt)
 }
 
@@ -579,12 +577,12 @@ export async function addProbe(repo, path, sha) {
   return wt
 }
 
-/** Remove only a clean probe this plugin created, at the expected commit. Never forces. */
+/** Remove only a clean probe this plugin created, at the expected commit. Never forces; keeps local files like releaseCandidate. */
 export async function releaseProbe(repo, path, sha) {
   const wt = checkoutPath(path)
   await assertProbe(repo, wt, oid(sha))
-  const leftovers = await git(wt, 'status', '--porcelain=v1', '--ignored=matching', '--untracked-files=all', '-z')
-  verify(!leftovers, 'Probe contains ignored or untracked files; retained at ' + wt)
+  const reason = await localFilesReason(wt)
+  verify(!reason, 'Probe retained: ' + reason)
   await git(repo, 'worktree', 'remove', '--', wt)
 }
 
@@ -937,6 +935,73 @@ export async function cleanupWorktree(repo, { path, branch, target, baseRef, roo
   }
   await git(repo, 'worktree', 'prune')
   return { status: 'cleaned' }
+}
+
+/**
+ * Whether a leftover checkout under probes/ or candidates/ may go: plugin-owned
+ * (the private marker), detached, with no unfinished operation, every commit
+ * still reachable from some ref, and no local files (localFilesReason). The
+ * answer is { status: 'removed' } or { status: 'skipped', reason }.
+ */
+async function sweepCheckout(repo, wt, kind, registered) {
+  const st = await exists(wt)
+  if (!st) return { status: 'removed' }
+  if (st.isSymbolicLink() || !st.isDirectory()) return { status: 'skipped', reason: 'not a real directory' }
+  if (!registered.has(await pathKey(wt))) {
+    // A directory Git no longer knows holds nothing of the plugin's: only an empty one is removed.
+    if ((await readdir(wt)).length) return { status: 'skipped', reason: 'not a registered worktree: ' + wt }
+    await rmdir(wt)
+    return { status: 'removed' }
+  }
+  try {
+    await checkoutInfo(repo, wt)
+    await candidateOwner(wt, false, kind)
+    const state = await workState(wt)
+    if (state.branch !== null) return { status: 'skipped', reason: 'checkout is on a branch: ' + wt }
+    if (state.inProgress) return { status: 'skipped', reason: 'unfinished Git operation: ' + wt }
+    if (!state.clean) return { status: 'skipped', reason: 'worktree has uncommitted local files: ' + wt }
+    const refs = await git(repo, 'for-each-ref', '--count=1', '--format=%(refname)', '--contains', state.head, 'refs/')
+    if (!refs) return { status: 'skipped', reason: 'HEAD is not reachable from any ref: ' + wt }
+    const reason = await localFilesReason(wt)
+    if (reason) return { status: 'skipped', reason }
+    await git(repo, 'worktree', 'remove', '--', wt)
+    return { status: 'removed' }
+  } catch (err) {
+    return { status: 'skipped', reason: 'refused: ' + String(err?.message ?? err).slice(-500) }
+  }
+}
+
+/**
+ * Remove probe and candidate checkouts left under a run's probes/ and
+ * candidates/ directories (an interrupted process, or a release that was
+ * refused while ignored files were there). Checkouts that are not plugin-owned,
+ * hold local files or credentials, or could lose a commit stay. The caller must
+ * make sure no probe or candidate of that run is in use. Never forces.
+ * @returns [{ kind, path, status: 'removed' | 'skipped', reason? }]
+ */
+export async function sweepCheckouts(repo, runRoot) {
+  verify(typeof runRoot === 'string' && isAbsolute(runRoot), 'The run worktree root must be absolute')
+  const results = []
+  const rootKey = await pathKey(runRoot)
+  const registered = new Set((await worktreeList(repo)).map((w) => w.key))
+  for (const [dir, kind] of [['probes', 'probe'], ['candidates', 'candidate']]) {
+    const parent = join(runRoot, dir)
+    let names
+    try {
+      names = await readdir(parent)
+    } catch (err) {
+      if (err.code === 'ENOENT' || err.code === 'ENOTDIR') continue
+      throw err
+    }
+    for (const name of names.sort()) {
+      const wt = join(parent, name)
+      if (!inside(rootKey, await pathKey(wt)))
+        results.push({ kind, path: wt, status: 'skipped', reason: 'outside the run worktree root' })
+      else results.push({ kind, path: wt, ...(await sweepCheckout(repo, wt, kind, registered)) })
+    }
+  }
+  if (results.some((r) => r.status === 'removed')) await git(repo, 'worktree', 'prune')
+  return results
 }
 
 const isWindows = process.platform === 'win32'

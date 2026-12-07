@@ -869,6 +869,45 @@ export class Coordinator {
       run.haltError ||= message(err)
     }
   }
+  // A probe or candidate checkout that release refused stays on disk. That is
+  // safe (local files are never deleted) but not silent: it goes to the ledger.
+  _releaseKept(run, kind, path, err) {
+    try {
+      run.db.recordCheckoutRelease('checkout_release_kept', kind + ' checkout kept: ' + message(err), { kind, path })
+    } catch {
+      // The ledger is closing; the checkout is still there for the next cleanup sweep.
+    }
+  }
+  // Leftover probe and candidate checkouts of a run, removed under the same
+  // rules as release. Skipped while this run has a probe or candidate in use;
+  // that cannot change during the call, because jobs start inside the same serial queue.
+  async _sweepCheckouts(run) {
+    if (this.stopping) return []
+    if (run.integration || run.verifying.size)
+      return [{ kind: 'run', path: run.root, status: 'skipped', reason: 'checks are running; sweep deferred' }]
+    let results
+    try {
+      results = await git.sweepCheckouts(run.db.meta().repo, run.root)
+    } catch (err) {
+      return [{ kind: 'run', path: run.root, status: 'skipped', reason: 'refused: ' + message(err) }]
+    }
+    if (results.length) {
+      const skipped = results.filter((r) => r.status === 'skipped')
+      try {
+        run.db.recordCheckoutRelease(
+          'checkout_swept',
+          'Swept ' + (results.length - skipped.length) + ' leftover checkout(s); kept ' + skipped.length,
+          {
+            removed: results.length - skipped.length,
+            skipped: skipped.slice(0, 20).map((r) => ({ path: r.path, reason: String(r.reason).slice(0, 500) })),
+          },
+        )
+      } catch {
+        // Recording is best effort; the result still reaches the caller.
+      }
+    }
+    return results
+  }
   _setMode(run, mode) {
     run.db.setMode(mode)
     run.trust.mode = run.db.meta().mode
@@ -1343,7 +1382,8 @@ export class Coordinator {
   async cleanup(q) {
     const run = await this._open(q)
     const results = await serial(run, () => this._cleanup(run, true))
-    return { ...this._snapshot(run), results }
+    const leftovers = results.leftovers ?? []
+    return { ...this._snapshot(run), results: [...results], leftovers }
   }
 
   /**
@@ -1448,6 +1488,8 @@ export class Coordinator {
       run.db.recordCleanup(t.id, result.status, result.reason ?? null)
       results.push({ id: t.id, ...result })
     }
+    // Leftover probes and candidates, whatever the tickets did; results stay per ticket.
+    results.leftovers = await this._sweepCheckouts(run)
     return results
   }
 
@@ -2184,7 +2226,8 @@ export class Coordinator {
       candidate = await git.buildCandidate(m.repo, candidatePath, tip, row.sourceSha)
     } catch (err) {
       // The conflicted trial was aborted back to the tip; drop the clean checkout.
-      if (err.conflicts) await git.releaseCandidate(m.repo, candidatePath, tip).catch(() => {})
+      if (err.conflicts)
+        await git.releaseCandidate(m.repo, candidatePath, tip).catch((e) => this._releaseKept(run, 'candidate', candidatePath, e))
       throw err
     }
     let checkIds = usedChecks([row, ...run.db.tickets().filter((t) => t.status === 'INTEGRATED')])
@@ -2259,8 +2302,9 @@ export class Coordinator {
       this._writeback(run, row.id)
       try {
         await git.releaseCandidate(m.repo, candidatePath, candidate)
-      } catch {
-        /* Preserve checkout if cleanup cannot be proven safe. */
+      } catch (err) {
+        // Preserve the checkout if cleanup cannot be proven safe, and say so.
+        this._releaseKept(run, 'candidate', candidatePath, err)
       }
     }
   }
@@ -2283,9 +2327,8 @@ export class Coordinator {
     try {
       return await this._checksIn(run, job, path, checkIds, stage, phase, ticketId)
     } finally {
-      await git.releaseProbe(m.repo, path, sha).catch(() => {
-        /* A probe the checks dirtied stays for inspection. */
-      })
+      // A probe the checks left local files in stays for inspection, and the ledger says so.
+      await git.releaseProbe(m.repo, path, sha).catch((err) => this._releaseKept(run, 'probe', path, err))
     }
   }
 
@@ -2441,9 +2484,8 @@ export class Coordinator {
       const open = new Set(run.db.intents().map((i) => i.candidateSha))
       for (const x of merges.filter((x) => !published.includes(carOf.get(x.sourceSha).id) && !open.has(x.sha)))
         await git.unpinCandidate(m.repo, x.sha).catch(() => {})
-      await git.releaseCandidate(m.repo, path, at).catch(() => {
-        /* Preserve the train checkout if cleanup cannot be proven safe. */
-      })
+      // Preserve the train checkout if cleanup cannot be proven safe, and say so.
+      await git.releaseCandidate(m.repo, path, at).catch((err) => this._releaseKept(run, 'candidate', path, err))
     }
   }
 
