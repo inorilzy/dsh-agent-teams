@@ -1659,7 +1659,7 @@ export class Coordinator {
       await this._pump(run)
       this._watchRunDiagnosis(run)
     })
-      .catch((err) => this._hold(run, err))
+      .catch((err) => this._holdQuietly(run, err))
       .finally(() => {
         run.pump = null
         if (run.again) {
