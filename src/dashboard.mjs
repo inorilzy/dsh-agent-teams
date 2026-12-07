@@ -316,6 +316,10 @@ export class RunCatalog {
         integrationRef: data.integrationRef ?? null,
         maxWorkers: capWorkers(data.rawMaxWorkers ?? data.maxWorkers, coordinator.maxWorkers),
         diagnostic: displayDiagnostic(data.diagnostic),
+        // In-memory only: true when this process has a halt reason. If mode is
+        // still active, the hold was not written to the ledger. Unattached or
+        // history rows have no process memory, so this is false.
+        halted: Boolean(data.halted),
         // The final full check or its bisection while the live coordinator runs it.
         finalPhase: data.finalPhase ?? null,
       }

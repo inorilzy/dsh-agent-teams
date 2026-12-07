@@ -113,7 +113,7 @@
 | 工具 | 入参 | 行为 |
 | --- | --- | --- |
 | `dag_run` | `manifest`、可选 `runId` | 清单可传 JSON 对象或 JSON 字符串。默认 ID 由原队长会话和 spec ID 派生。同一 ID、同一清单重复提交会返回已有运行 |
-| `dag_status` | `runId` | 返回各票状态、执行代次、工作目录、分支、基线、成果 SHA、落地 SHA、待投递通知及阻塞原因 |
+| `dag_status` | `runId` | 返回各票状态、执行代次、工作目录、分支、基线、成果 SHA、落地 SHA、待投递通知、阻塞原因，以及 `halted`（本进程内存里记着停住原因时为 true；mode 仍为 active 说明 hold 没写进账本） |
 | `dag_pause` | `runId` | 暂停新工单和新的发布动作；在途 worker 可以提交成果 |
 | `dag_resume` | `runId` | 核对发布记录和真实 Git 后继续就绪队列 |
 | `dag_retry` | `runId, id`，可选 `isolated` | 对指定阻塞工单核对旧现场，接回带当前代次完成标记的新提交（包括队长解决冲突后的提交），否则启动新尝试。无法确认旧 worker 退出时可显式选择 `isolated: true` |
