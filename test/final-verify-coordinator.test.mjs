@@ -101,11 +101,20 @@ const blocking = (gate) => check(
 )
 
 async function phaseOf(co, q, stage, checkId) {
+  let last
   return until(async () => {
-    const { finalPhase, diagnostic } = await co.status(q)
+    const { finalPhase, diagnostic, mode, tickets } = await co.status(q)
     if (diagnostic) throw Error(diagnostic)
+    last = {
+      mode,
+      phase: finalPhase ? { stage: finalPhase.stage, checkId: finalPhase.checkId } : null,
+      tickets: tickets?.map(({ id, status, attempt }) => ({ id, status, attempt })),
+    }
     return finalPhase?.stage === stage && finalPhase.checkId === checkId && finalPhase
-  }, stage + ' check ' + checkId)
+  }, stage + ' check ' + checkId).catch((error) => {
+    if (error.message !== 'Timeout: ' + stage + ' check ' + checkId) throw error
+    throw Error(error.message + '; last fixture state=' + JSON.stringify(last), { cause: error })
+  })
 }
 
 function assertPhase(phase, expected, earliest) {

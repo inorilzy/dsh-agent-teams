@@ -29,8 +29,10 @@ test('each and f finish the 8-ticket simulation with sensible numbers', { timeou
   assert.ok(f.checkRuns < each.checkRuns + f.skippedChecks)
 })
 
-test('a and af catch the logic error in the final check and locate ticket L', { timeout: 300000 }, async () => {
-  for (const name of ['a', 'af']) {
+// Each simulation can use up to 240 seconds. Give each its own test timeout,
+// so elapsed time from one mode cannot cancel another mode's valid run.
+for (const name of ['a', 'af']) {
+  test(name + ' catches the logic error in the final check and locates ticket L', { timeout: 300000 }, async () => {
     const r = await simulate(name, { slowSeconds: 0.2, timeoutS: 240 })
     assert.equal(r.outcome, 'completed', JSON.stringify(r))
     assert.deepEqual(r.integration, { mode: 'end', selectChecksByFiles: name === 'af' })
@@ -42,8 +44,8 @@ test('a and af catch the logic error in the final check and locate ticket L', { 
     assert.equal(r.located, 'L')
     assert.equal(r.finalLogic, 'ok')
     assert.ok(r.conflicts >= 1)
-  }
-})
+  })
+}
 
 test('e and aef catch the logic error on the worker side or in the final check and locate ticket L', { timeout: 300000 }, async () => {
   for (const name of ['e', 'aef']) {
