@@ -186,7 +186,15 @@ function fileGlob(value, field) {
   const parts = value.split('/')
   if (value.startsWith('/') || value.includes('\\') || parts.some((p) => p === '' || p === '.' || p === '..'))
     throw new TypeError(field + ' must hold repository-relative paths or globs: ' + value)
-  compileGlob(value)
+  try {
+    compileGlob(value)
+  } catch (err) {
+    if (err instanceof TypeError && /at most \d+ characters/.test(err.message)) {
+      const shown = value.length > 40 ? value.slice(0, 40) + '…' : value
+      throw new TypeError(field + ': ' + err.message + ' (' + shown + ')')
+    }
+    throw err
+  }
   return value
 }
 
