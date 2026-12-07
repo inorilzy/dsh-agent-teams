@@ -227,6 +227,33 @@ test('prepareWorktree attaches a branch left behind by a failed add -b after a c
   )
 })
 
+test('a leftover worktree that holds only a .git file is cleared so the same path can be added', async (t) => {
+  const { root, main, repo, base } = await fixture(t)
+  t.after(() => setWorktreeAddHook(null))
+  const wt = join(root, 'task-A')
+  const branch = 'ticket/test-run/A'
+  const commondir = () => {
+    const err = new Error('Command failed: git worktree add: fatal: failed to read .git/worktrees/other/commondir: No error')
+    err.stderr = 'fatal: failed to read .git/worktrees/other/commondir: No error\n'
+    err.code = 128
+    return err
+  }
+  let planted = false
+  setWorktreeAddHook(async ({ path }) => {
+    if (planted) return
+    planted = true
+    // A mid-add leftover: the admin dir is still registered, the checkout holds
+    // only .git, and commondir is gone so the plugin will not treat it as live.
+    await g(main, 'worktree', 'add', '-b', branch, '--', path, base)
+    const admin = (await readFile(join(path, '.git'), 'utf8')).replace(/^gitdir:\s*/i, '').trim()
+    for (const name of await readdir(path)) if (name !== '.git') await rm(join(path, name), { recursive: true, force: true })
+    await rm(join(admin, 'commondir'))
+    throw commondir()
+  })
+  await prepareWorktree(repo, wt, branch, base)
+  assert.deepEqual(await inspectWorktree(repo, wt, branch, base), { head: base, clean: true })
+})
+
 test('a checkout replaced by another clone after a passed identity check is still rejected', async (t) => {
   const { root, main, repo, base } = await fixture(t)
   // Pass (and remember) the identity check first.

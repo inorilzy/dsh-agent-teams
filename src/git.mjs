@@ -182,6 +182,10 @@ async function isRegisteredWorktree(repo, wt) {
 
 // A failed add may leave an empty directory or a lone .git gitfile. Remove only
 // those leftovers so a retry can use the same path; never delete other files.
+// If the directory holds only .git, remove it first and prune afterwards:
+// prune will not drop a registration while the gitfile still points at the
+// admin directory, and a later add to the same path would fail with "missing
+// but already registered".
 async function abandonIncompleteWorktree(repo, wt) {
   if (await isRegisteredWorktree(repo, wt)) return false
   const st = await exists(wt)
@@ -197,8 +201,8 @@ async function abandonIncompleteWorktree(repo, wt) {
     return true
   }
   if (names.length === 1 && names[0] === '.git') {
-    await git(repo, 'worktree', 'prune').catch(() => {})
     await rm(wt, { recursive: true, force: true }).catch(() => {})
+    await git(repo, 'worktree', 'prune').catch(() => {})
     return true
   }
   return false
@@ -209,7 +213,8 @@ async function abandonIncompleteWorktree(repo, wt) {
  * here only when the add does not create a branch: git 2.47's `add -b` creates
  * the branch first, so a retry with `-b` would fail with "already exists".
  * Callers that pass `-b` must retry themselves and re-check whether the branch
- * now exists.
+ * now exists. prepareWorktree already retries commondir errors on the outside,
+ * so the worst case is worktreeAddAttempts nested in worktreeAddAttempts (4×4).
  */
 async function worktreeAdd(repo, wt, ...args) {
   const retryable = !args.includes('-b') && !args.includes('--create-branch')
@@ -393,6 +398,9 @@ export async function prepareWorktree(repo, path, branch, baseSha, { resume = fa
   return inspectWorktree(repo, wt, name, base, { resume })
 }
 
+// Retries a commondir race, re-checking the branch each time. When the retry
+// uses worktree add without -b, worktreeAdd may retry too; the worst case is
+// worktreeAddAttempts × worktreeAddAttempts (4×4) attempts.
 async function attachTicketWorktree(repo, wt, name, base, resume) {
   const ref = 'refs/heads/' + name
   let last
