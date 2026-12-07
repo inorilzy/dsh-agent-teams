@@ -82,20 +82,29 @@ function loadHost(seeds, { expanded = false, config = { status: 'loading' }, res
       const signal = init?.signal
       if (!signal) return pending
       const aborted = () => Object.assign(new Error('aborted'), { name: 'AbortError' })
-      if (signal.aborted) return Promise.reject(aborted())
-      return new Promise((resolve, reject) => {
-        const onAbort = () => reject(aborted())
-        signal.addEventListener('abort', onAbort, { once: true })
-        Promise.resolve(pending).then(
-          (value) => {
-            signal.removeEventListener('abort', onAbort)
-            resolve(value)
-          },
-          (error) => {
-            signal.removeEventListener('abort', onAbort)
-            reject(error)
-          },
-        )
+      const untilAborted = (promise) => {
+        if (signal.aborted) return Promise.reject(aborted())
+        return new Promise((resolve, reject) => {
+          const onAbort = () => reject(aborted())
+          signal.addEventListener('abort', onAbort, { once: true })
+          Promise.resolve(promise).then(
+            (value) => {
+              signal.removeEventListener('abort', onAbort)
+              resolve(value)
+            },
+            (error) => {
+              signal.removeEventListener('abort', onAbort)
+              reject(error)
+            },
+          )
+        })
+      }
+      // Headers can arrive before the body. Aborting the request must also
+      // reject a still-pending json(), the same way a browser does.
+      return untilAborted(pending).then((value) => {
+        if (!value || typeof value.json !== 'function') return value
+        const orig = value.json.bind(value)
+        return { ...value, json: () => untilAborted(orig()) }
       })
     },
     setTimeout: (fn, ms) => timers.push({ fn, ms, cleared: false }),
@@ -2295,6 +2304,34 @@ test('a slow event-cursor read does not shorten the timeout of the full snapshot
   const snapshotTimeout = host.pending().find((t) => t.ms === 12000)
   assert.ok(snapshotTimeout, 'the full snapshot starts a fresh 12-second limit')
   assert.notEqual(snapshotTimeout, cursorTimeout)
+})
+
+test('a snapshot body that never arrives times out after 12 seconds and polling resumes', async () => {
+  let reads = 0
+  const view = snapshot()
+  const host = loadHost([], {
+    respond: () => {
+      reads++
+      return reads === 1
+        ? { ok: true, status: 200, json: () => new Promise(() => {}) }
+        : answer(200, view)
+    },
+  })
+  host.renderSlot('sidebar.right.pane.tab', { sessionId: 's1' })
+  await settle()
+  assert.equal(host.urls.length, 1)
+  const limit = host.pending().filter((t) => t.ms === 12000)
+  assert.equal(limit.length, 1, 'the hung body still has a 12-second limit')
+  host.fire(limit[0])
+  await settle()
+  const retry = host.pending().filter((t) => t.ms !== 12000)
+  assert.equal(retry.length, 1, 'polling is not stuck after the hung body')
+  assert.equal(retry[0].ms, 4000, 'a timed-out body backs off like any other failed snapshot')
+  assert.ok(host.indexed.some(([at, v]) => at === ERROR && /超时/.test(v)))
+  host.fire(retry[0])
+  await settle()
+  assert.equal(host.urls.length, 2, 'the poller issues another read after the timeout')
+  assert.ok(host.indexed.some(([at, v]) => at === DATA && v?.selected?.runId === 'poll'))
 })
 
 test('a completed run still refreshes promptly while cleanup is pending', async () => {

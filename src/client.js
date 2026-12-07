@@ -3479,16 +3479,41 @@ window.__ModuleLoader__.load({
           // Each request has its own 12s limit, still aborted if the page is
           // left or the tab's target changes. A timed-out event-cursor read
           // must not abort the snapshot that follows it.
-          const read = (url) => {
+          const read = async (url) => {
             const req = new AbortController()
             const timeout = setTimeout(() => req.abort(), 12000)
             const onOuter = () => req.abort()
             if (active.signal.aborted) req.abort()
             else active.signal.addEventListener('abort', onOuter)
-            return Promise.resolve(fetch(url, { signal: req.signal, cache: 'no-store' })).finally(() => {
+            const aborted = () => Object.assign(new Error('aborted'), { name: 'AbortError' })
+            // The 12s limit covers the body, not just the response headers.
+            // A browser aborts the body when the signal fires; this race does
+            // the same if json() ignores the signal (as the test harness did).
+            const untilAborted = (promise) => {
+              if (req.signal.aborted) return Promise.reject(aborted())
+              return new Promise((resolve, reject) => {
+                const onAbort = () => reject(aborted())
+                req.signal.addEventListener('abort', onAbort, { once: true })
+                Promise.resolve(promise).then(
+                  (value) => {
+                    req.signal.removeEventListener('abort', onAbort)
+                    resolve(value)
+                  },
+                  (error) => {
+                    req.signal.removeEventListener('abort', onAbort)
+                    reject(error)
+                  },
+                )
+              })
+            }
+            try {
+              const response = await untilAborted(fetch(url, { signal: req.signal, cache: 'no-store' }))
+              const body = response.ok ? await untilAborted(response.json()) : undefined
+              return { ok: response.ok, status: response.status, json: async () => body }
+            } finally {
               clearTimeout(timeout)
               active.signal.removeEventListener('abort', onOuter)
-            })
+            }
           }
           try {
             if (!force && eventPolling && !staged && !cleanupPending && key && key === cursorKey && cursor &&
