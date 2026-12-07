@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process'
 import { readdir, readFile, stat } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
-import { captureSpecSnapshot } from './spec-snapshot.mjs'
+import { captureSpecSnapshot, fitSpecBody } from './spec-snapshot.mjs'
 
 // Reads the spec and tickets that /to-spec and /to-tickets publish, and turns
 // them into a dag_run manifest draft. GitHub: the spec is a parent issue, the
@@ -123,7 +123,14 @@ function promptFor(header, body) {
 
 function result({ source, spec, tickets, edges, skipped, warnings }) {
   const dependencyMode = !tickets.length ? 'no-tickets' : edges ? 'declared' : 'none'
-  const snapshot = spec.ref && spec.body !== undefined ? captureSpecSnapshot(spec.ref, spec.body) : undefined
+  let snapshot
+  if (spec.ref && spec.body !== undefined) {
+    const fit = fitSpecBody(spec.body)
+    snapshot = captureSpecSnapshot(spec.ref, fit.body)
+    if (fit.truncated) {
+      warnings = [...warnings, 'Spec body is ' + fit.originalBytes + ' UTF-8 bytes, over the 64 KiB snapshot limit; the frozen snapshot keeps only its beginning and says so. Split the spec or put the details in ticket prompts.']
+    }
+  }
   // Keep the preview compact; the immutable run manifest receives the snapshot.
   const specOut =
     dependencyMode === 'no-tickets'
