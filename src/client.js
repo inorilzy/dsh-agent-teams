@@ -3648,12 +3648,16 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         let disposed = false,
           known = null,
-          failures = 0
-        const ctrl = new AbortController()
+          failures = 0,
+          active = null
         // A failed read keeps the button's last known state and retries with backoff.
+        // A hung read is aborted after 12s so the poller can try again; leaving
+        // the page still aborts the request that is in flight.
         async function tick() {
+          active = new AbortController()
+          const timeout = setTimeout(() => active?.abort(), 12000)
           try {
-            const response = await fetch(dashboardUrl('', sessionId), { signal: ctrl.signal, cache: 'no-store' })
+            const response = await fetch(dashboardUrl('', sessionId), { signal: active.signal, cache: 'no-store' })
             if (response.status === 404) return null
             if (!response.ok) throw new Error('HTTP ' + response.status)
             const view = await response.json()
@@ -3667,13 +3671,16 @@ window.__ModuleLoader__.load({
             return entryPollMs
           } catch {
             return disposed ? null : backoff(entryPollMs, ++failures)
+          } finally {
+            clearTimeout(timeout)
+            active = null
           }
         }
         const polling = poller(tick)
         return () => {
           disposed = true
           polling.stop()
-          ctrl.abort()
+          active?.abort()
         }
       }, [sessionId])
       if (!runs?.length) return null
