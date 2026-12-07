@@ -157,14 +157,13 @@ test('the run mailbox cap still applies to live threads', (t) => {
   })
   for (const ticket of tickets) db.claim(ticket.id, { baseSha: 'base', childId: 'child-' + ticket.id, path: '/work/' + ticket.id, branch: 'ticket/' + ticket.id })
   let n = 0
-  let firstActor
   for (const ticket of tickets) {
     const actor = db.mailbox.actor({ parentId: 'captain', childId: 'child-' + ticket.id })
-    firstActor ??= actor
     for (let j = 0; j < mailboxLimits.pending; j++) db.mailbox.ask(actor, ask('captain', 'k-' + n++))
   }
   assert.equal(n, mailboxLimits.threads)
-  assert.throws(() => db.mailbox.ask(firstActor, ask('captain', 'overflow')), /thread limit/)
+  const idleActor = db.mailbox.actor({ parentId: 'captain' })
+  assert.throws(() => db.mailbox.ask(idleActor, ask('T0', 'overflow')), /thread limit/)
 })
 
 test('old ledgers remain readable without migration and upgrade only when the writer opens them', (t) => {
