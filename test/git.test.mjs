@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { mkdtemp, mkdir, writeFile, readFile, readdir, rename, rm, access } from 'node:fs/promises'
+import { mkdtemp, mkdir, writeFile, readFile, readdir, rename, rm, access, chmod } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import {
@@ -11,6 +11,7 @@ import {
   initIntegration,
   localRefExists,
   prepareWorktree,
+  setWorktreeAddHook,
   inspectWorktree,
   isAncestor,
   verifySource,
@@ -127,6 +128,130 @@ test('first dispatch is idempotent; a resume may keep dirty files but never the 
   assert.equal((await prepareWorktree(repo, slot, branch, base, { resume: true })).head, committed)
   await mkdir(join(slot, 'nested'))
   await assert.rejects(inspectWorktree(repo, join(slot, 'nested'), branch, base, { resume: true }))
+})
+
+
+test('concurrent prepareWorktree calls on one repository are serialized and all succeed', async (t) => {
+  const { root, repo, base } = await fixture(t)
+  t.after(() => setWorktreeAddHook(null))
+  let inflight = 0,
+    peak = 0,
+    adds = 0
+  setWorktreeAddHook(async () => {
+    inflight++
+    peak = Math.max(peak, inflight)
+    adds++
+    await new Promise((r) => setTimeout(r, 15))
+    inflight--
+  })
+  const owned = join(root, 'tickets')
+  const ids = Array.from({ length: 16 }, (_, i) => 'T' + i)
+  await Promise.all(ids.map((id) => prepareWorktree(repo, join(owned, id), 'ticket/test-run/' + id, base)))
+  assert.equal(adds, 16)
+  assert.equal(peak, 1, 'git worktree add must not overlap in one repository')
+  for (const id of ids)
+    assert.deepEqual(await inspectWorktree(repo, join(owned, id), 'ticket/test-run/' + id, base), { head: base, clean: true })
+})
+
+test('a commondir race during worktree add is retried; other errors are not', async (t) => {
+  const { root, repo, base } = await fixture(t)
+  t.after(() => setWorktreeAddHook(null))
+  const commondir = (wording) => {
+    const err = new Error('Command failed: git worktree add: fatal: failed to read .git/worktrees/other/commondir: ' + wording)
+    err.stderr = 'fatal: failed to read .git/worktrees/other/commondir: ' + wording + '\n'
+    err.code = 128
+    return err
+  }
+  let attempts = 0
+  setWorktreeAddHook(async () => {
+    attempts++
+    if (attempts < 3) throw commondir('No error')
+  })
+  await prepareWorktree(repo, join(root, 'ok'), 'ticket/test-run/Ok', base)
+  assert.equal(attempts, 3)
+  assert.deepEqual(await inspectWorktree(repo, join(root, 'ok'), 'ticket/test-run/Ok', base), { head: base, clean: true })
+
+  attempts = 0
+  setWorktreeAddHook(async () => {
+    attempts++
+    const err = new Error('Command failed: git worktree add: fatal: not a git repository')
+    err.stderr = 'fatal: not a git repository\n'
+    err.code = 128
+    throw err
+  })
+  await assert.rejects(prepareWorktree(repo, join(root, 'bad'), 'ticket/test-run/Bad', base), /not a git repository/)
+  assert.equal(attempts, 1)
+  await assert.rejects(access(join(root, 'bad')))
+
+  attempts = 0
+  setWorktreeAddHook(async () => {
+    attempts++
+    throw commondir('Undefined error: 0')
+  })
+  await assert.rejects(prepareWorktree(repo, join(root, 'giveup'), 'ticket/test-run/Giveup', base), /commondir/)
+  assert.equal(attempts, 4)
+  await assert.rejects(access(join(root, 'giveup')))
+})
+
+test('prepareWorktree attaches a branch left behind by a failed add -b after a commondir race', async (t) => {
+  const { root, main, repo, base } = await fixture(t)
+  const commondir = join(main, '.git', 'worktrees', 'bogus', 'commondir')
+  t.after(async () => {
+    setWorktreeAddHook(null)
+    await chmod(commondir, 0o644).catch(() => {})
+  })
+  // Same shape as git 2.47: add -b creates the branch, then fails reading a
+  // sibling worktree's commondir, and leaves no worktree. The next try must
+  // attach the existing branch without -b.
+  const bogus = join(main, '.git', 'worktrees', 'bogus')
+  await mkdir(bogus, { recursive: true })
+  await mkdir(join(root, 'bogus'))
+  await writeFile(join(root, 'bogus', '.git'), 'gitdir: ' + bogus + '\n')
+  await writeFile(join(bogus, 'gitdir'), join(root, 'bogus', '.git') + '\n')
+  await writeFile(join(bogus, 'HEAD'), 'ref: refs/heads/main\n')
+  await writeFile(commondir, '../..\n')
+  const calls = []
+  setWorktreeAddHook(async ({ attempt, args }) => {
+    calls.push({ attempt, create: args.includes('-b') })
+    await chmod(commondir, attempt === 0 ? 0o000 : 0o644)
+  })
+  const wt = join(root, 'task-A')
+  const branch = 'ticket/test-run/A'
+  await prepareWorktree(repo, wt, branch, base)
+  assert.deepEqual(await inspectWorktree(repo, wt, branch, base), { head: base, clean: true })
+  assert.equal(await localRefExists(repo, 'refs/heads/' + branch), true)
+  assert.equal(calls[0].create, true, 'first add used -b')
+  assert.ok(
+    calls.slice(1).some((c) => c.create === false),
+    'retry attached the existing branch without -b: ' + JSON.stringify(calls),
+  )
+})
+
+test('a leftover worktree that holds only a .git file is cleared so the same path can be added', async (t) => {
+  const { root, main, repo, base } = await fixture(t)
+  t.after(() => setWorktreeAddHook(null))
+  const wt = join(root, 'task-A')
+  const branch = 'ticket/test-run/A'
+  const commondir = () => {
+    const err = new Error('Command failed: git worktree add: fatal: failed to read .git/worktrees/other/commondir: No error')
+    err.stderr = 'fatal: failed to read .git/worktrees/other/commondir: No error\n'
+    err.code = 128
+    return err
+  }
+  let planted = false
+  setWorktreeAddHook(async ({ path }) => {
+    if (planted) return
+    planted = true
+    // A mid-add leftover: the admin dir is still registered, the checkout holds
+    // only .git, and commondir is gone so the plugin will not treat it as live.
+    await g(main, 'worktree', 'add', '-b', branch, '--', path, base)
+    const admin = (await readFile(join(path, '.git'), 'utf8')).replace(/^gitdir:\s*/i, '').trim()
+    for (const name of await readdir(path)) if (name !== '.git') await rm(join(path, name), { recursive: true, force: true })
+    await rm(join(admin, 'commondir'))
+    throw commondir()
+  })
+  await prepareWorktree(repo, wt, branch, base)
+  assert.deepEqual(await inspectWorktree(repo, wt, branch, base), { head: base, clean: true })
 })
 
 test('a checkout replaced by another clone after a passed identity check is still rejected', async (t) => {
