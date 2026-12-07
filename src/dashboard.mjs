@@ -312,6 +312,8 @@ export class RunCatalog {
         mode: data.mode,
         complete: data.complete,
         counts: data.counts,
+        // The indexed total reflects dag_run, not tickets later added by dag_add.
+        total: Object.values(data.counts ?? {}).reduce((sum, count) => sum + count, 0) || entry.total,
         verifiedSha: data.verifiedSha ?? null,
         integrationRef: data.integrationRef ?? null,
         maxWorkers: capWorkers(data.rawMaxWorkers ?? data.maxWorkers, coordinator.maxWorkers),
