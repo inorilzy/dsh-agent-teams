@@ -192,7 +192,7 @@ worker 的完成回复会在 Git 完成提交通过核对后，与 `SUBMITTED` �
 
 ## 从 spec 和工单导入（`dag_import`）
 
-> 用 `import_from` 启动时，运行账本固定父 spec 原文（UTF-8 64 KiB 上限）、来源、SHA-256 和抓取时间。worker 首次执行和重试均使用这份快照；修改源需求后要启用新 run ID，不覆盖旧运行。已有运行及无父 spec 的清单不受影响。
+> 用 `import_from` 启动时，运行账本固定父 spec 原文（UTF-8 64 KiB 上限；超过时不再导入失败，而是按字符边界截断到上限以内，正文末尾写明“已截断、保留了多少字节”，同时 `dag_import` 的 `warnings` 给出原始大小，建议拆分 spec 或把细节写进工单提示词）、来源、SHA-256 和抓取时间。worker 首次执行和重试均使用这份快照；修改源需求后要启用新 run ID，不覆盖旧运行。已有运行及无父 spec 的清单不受影响。
 
 插件可以直接读取 `/to-spec` 和 `/to-tickets` 发布的 spec 和工单，生成一份 `dag_run` 清单草稿。这一步只读：不启动运行，不写 GitHub，也不改文件。
 
