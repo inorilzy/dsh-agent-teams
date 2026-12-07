@@ -538,3 +538,29 @@ test('a failed model.select does not advance the chain, so the skipped route is 
   assert.equal(ctrl.get('c1').index, 1)
   assert.equal(followups.length, 1)
 })
+
+
+test('a fallback route that only names a model inherits the current provider', () => {
+  const ctrl = new ModelFallbackController({ createUserMessage: (v) => v })
+  ctrl.register('c1', { routes: [
+    { provider: 'p', model: 'm1' },
+    { model: 'm2' },
+    { provider: 'q', model: 'm3' },
+  ] })
+  let cur = { provider: 'p', model: 'm1' }
+  const selected = []
+  const agent = {
+    id: 'c1',
+    model: { current: () => cur, select: (next) => { cur = next; selected.push(next) } },
+    followup: () => {},
+  }
+  const err = Object.assign(new Error('rate limited'), { name: 'LlmError' })
+  ctrl.onError({ agent, turn: 1, step: 1, error: err })
+  ctrl.onStatus({ agent, status: 'idle' })
+  assert.deepEqual(selected, [{ model: 'm2', provider: 'p' }])
+  assert.equal(ctrl.get('c1').index, 1)
+
+  ctrl.onError({ agent, turn: 2, step: 1, error: err })
+  ctrl.onStatus({ agent, status: 'idle' })
+  assert.deepEqual(selected[1], { provider: 'q', model: 'm3' })
+})

@@ -585,8 +585,6 @@ export class Coordinator {
         cleaningTicket: null,
         // Worker-side checks in flight, by ticket ID; at most run.limit of them.
         verifying: new Map(),
-        // Probe checkouts that could not be created, by ticket: { tries, at } for a bounded delayed retry.
-        probeRetry: new Map(),
         notifier: null,
         mailDeliveries: new Map(),
         timer: null,
@@ -996,13 +994,8 @@ export class Coordinator {
       id, at: live.get(id)?.lease === job.row?.lease ? live.get(id)?.lastActivityAt : undefined,
     }))
     const submitted = rows.filter((r) => r.status === 'SUBMITTED')
-    const retryTimes = submitted.map((r) => {
-      const probe = run.probeRetry.get(r.id)
-      return probe?.sha === r.sourceSha && probe.at > now ? probe.at : 0
-    })
-    const checkCooldownAt = submitted.length && !verificationJobs.length
-      ? trainMode(m.manifest) && run.trainAt > now ? run.trainAt
-        : retryTimes.every(Boolean) ? Math.min(...retryTimes) : 0
+    const checkCooldownAt = submitted.length && !verificationJobs.length && trainMode(m.manifest) && run.trainAt > now
+      ? run.trainAt
       : 0
     return diagnoseRun({
       mode: m.mode, rows, review: run.db.reviewStatus(), alive, now, checkCooldownAt,
@@ -1788,15 +1781,7 @@ export class Coordinator {
       return r?.sourceSha === t.sourceSha ? r : null
     }
     const waiting = worker ? rows.filter((t) => t.status === 'SUBMITTED' && !run.verifying.has(t.id)) : []
-    const unverified = waiting.filter((t) => {
-      if (resultOf(t)) return false
-      const again = run.probeRetry.get(t.id)
-      if (again?.sha === t.sourceSha && again.at > Date.now()) {
-        this._later(run, again.at)
-        return false
-      }
-      return true
-    })
+    const unverified = waiting.filter((t) => !resultOf(t))
     // A failure recorded just before a crash still has to send its ticket back.
     const rejected = waiting.filter((t) => resultOf(t)?.ok === false)
     // A merge train takes the oldest submissions first (by their submitted event)
@@ -1832,14 +1817,8 @@ export class Coordinator {
       job.promise = this._workerVerify(run, fresh, job)
         .catch((err) => {
           if (job.ctrl.signal.aborted || this.stopping || err.ledger) return
-          // Creating the probe races with concurrent git worktree add (a git commondir
-          // read error); that is no verdict on the commit, so try again a few times.
-          const tries = run.probeRetry.get(t.id)?.sha === t.sourceSha ? run.probeRetry.get(t.id).tries : 0
-          if (err.probeSetup && tries < 3) {
-            run.probeRetry.set(t.id, { sha: t.sourceSha, tries: tries + 1, at: Date.now() + 300 * (tries + 1) })
-            return
-          }
           // A probe that cannot even run is the ticket's problem to look at, not the run's.
+          // Transient git worktree add races are retried inside addProbe.
           return serial(run, () => {
             const now = run.db.get(t.id)
             if (now.status !== 'SUBMITTED' || now.lease !== t.lease || now.sourceSha !== t.sourceSha) return
@@ -2343,12 +2322,7 @@ export class Coordinator {
     const m = run.db.meta()
     // A fresh path each time: a probe an interrupted check left dirty is kept, never reused.
     const path = join(run.root, 'probes', sha.slice(0, 12) + '-' + randomUUID().slice(0, 8))
-    try {
-      await git.addProbe(m.repo, path, sha)
-    } catch (err) {
-      err.probeSetup = true
-      throw err
-    }
+    await git.addProbe(m.repo, path, sha)
     try {
       return await this._checksIn(run, job, path, checkIds, stage, phase, ticketId)
     } finally {
