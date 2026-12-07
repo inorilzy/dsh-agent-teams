@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { globToRegExp, selectChecks } from '../src/selection.mjs'
+import { compileGlob, selectChecks } from '../src/selection.mjs'
 
-const matches = (glob, path) => globToRegExp(glob).test(path)
+const matches = (glob, path) => compileGlob(glob)(path)
 
 test('globs: ** spans directories, * and ? stay within one segment, braces list alternatives', () => {
   assert.ok(matches('**', 'a/b/c.js'))
@@ -31,8 +31,8 @@ test('globs treat regex characters literally and refuse empty patterns', () => {
   assert.ok(matches('x(1)+[y]$.txt', 'x(1)+[y]$.txt'))
   assert.ok(matches('a{b', 'a{b'), 'an unmatched brace is literal')
   assert.ok(matches('logic-bug.txt', 'logic-bug.txt'))
-  assert.throws(() => globToRegExp(''), /non-empty/)
-  assert.throws(() => globToRegExp(42), /non-empty/)
+  assert.throws(() => compileGlob(''), /non-empty/)
+  assert.throws(() => compileGlob(42), /non-empty/)
 })
 
 const meta = {
@@ -79,19 +79,32 @@ test('no diff, or a change no declared check claims, runs everything', () => {
   assert.deepEqual(selectChecks([], scoped, ['src/x.js']), { run: [], skipped: [], fallback: null })
 })
 
+test('oversized globs are rejected, wildcard-heavy ones are not', () => {
+  assert.throws(() => compileGlob('a'.repeat(201)), /at most 200 characters/)
+  assert.doesNotThrow(() => compileGlob('a'.repeat(200)))
+  assert.doesNotThrow(() => compileGlob('*a*a*a*a*a*a*b'))
+  assert.doesNotThrow(() => compileGlob('{**/,}{**/,}{**/,}{**/,}{**/,}x'))
+  assert.doesNotThrow(() => compileGlob('{src,lib}/**/*.{js,mjs}'))
+})
 
-test('consecutive **/ folds to one, so a deep miss returns immediately, and oversized globs are rejected', () => {
-  const deep = 'a/'.repeat(40) + 'y'
-  const folded = globToRegExp('**/**/**/**/**/**/**/**/x')
-  const started = Date.now()
-  assert.equal(folded.test('a/b/c/x'), true)
-  assert.equal(folded.test(deep), false)
-  assert.ok(Date.now() - started < 50)
-  assert.equal(folded.source, globToRegExp('**/x').source)
-  assert.ok(globToRegExp('src/**/**/test.js').test('src/x/y/test.js'))
-  assert.throws(() => globToRegExp('a'.repeat(201)), /at most 200 characters/)
-  assert.throws(() => globToRegExp('*a*a*a*a*a*a*b'), /at most 4 \*\* and 5 \* wildcards/)
-  assert.throws(() => globToRegExp('{**/,}{**/,}{**/,}{**/,}{**/,}x'), /wildcards/)
-  assert.doesNotThrow(() => globToRegExp('*a*a*a*a*b'))
-  assert.doesNotThrow(() => globToRegExp('{src,lib}/**/*.{js,mjs}'))
+// A backtracking matcher takes seconds to hours on these; the matcher here is
+// linear in path length, so a generous bound is only there to avoid CI flakes.
+test('pathological globs finish quickly on long non-matching paths and still match correctly', () => {
+  const slow = (glob, miss, hit) => {
+    const match = compileGlob(glob)
+    const started = process.hrtime.bigint()
+    assert.equal(match(miss), false, glob)
+    const ms = Number(process.hrtime.bigint() - started) / 1e6
+    assert.ok(ms < 200, glob + ' took ' + ms + 'ms')
+    assert.equal(match(hit), true, glob)
+  }
+  const stars = 'a**a**a**a**a*a*a*a*a*q'
+  slow(stars, 'a'.repeat(50), 'a'.repeat(1000) + 'q')
+  slow(stars, 'a'.repeat(1000), 'a'.repeat(9) + 'q')
+  slow('**/a/**/a/**/a/**/a/*b', 'a/'.repeat(500) + 'c', 'a/'.repeat(500) + 'a/a/a/a/xb')
+  slow('**/x**/x**/x**/x*y*y*y*y*z', 'x'.repeat(1000), 'x/' + 'x'.repeat(600) + 'xyyyyz')
+  slow('**/**/**/**/**/**/**/**/x', 'a/'.repeat(500) + 'y', 'a/'.repeat(500) + 'x')
+  slow('{**/,}{**/,}{**/,}{**/,}{**/,}x', 'a/'.repeat(500) + 'y', 'a/b/x')
+  assert.equal(matches('a**a*b', 'a/x/ayb'), true, '** inside a segment crosses /')
+  assert.equal(matches('a**a*b', 'a/x/a/y/b'), false, '* stops at /')
 })
