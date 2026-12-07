@@ -19,7 +19,8 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
         node: ['22.19.0', '24.14.1']
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    # Windows spawns git and node far slower; the full suite there takes well over 20 minutes.
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 60 || 20 }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
