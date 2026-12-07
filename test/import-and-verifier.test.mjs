@@ -239,13 +239,20 @@ test('dag_run with import_from surfaces truncation warnings from an oversized sp
   }
   apply(ctx, {})
 
+  const execOpts = { agent: rootAgent, signal: new AbortController().signal }
+  const imported = await tools.get('dag_import').execute({ spec: '.scratch/big' }, execOpts)
+  assert.ok(Array.isArray(imported.warnings))
+  const importWarning = imported.warnings.find((w) => /over the 64 KiB snapshot limit/.test(w))
+  assert.equal(typeof importWarning, 'string')
+
   const out = await tools.get('dag_run').execute(
     { manifest: { import_from: '.scratch/big' } },
     { agent: rootAgent, signal: new AbortController().signal },
   )
   assert.ok(Array.isArray(out.warnings) && out.warnings.length)
-  assert.match(JSON.stringify(out), /spec truncated|over the 64 KiB snapshot limit/)
-  assert.ok(out.warnings.some((w) => /spec truncated|over the 64 KiB snapshot limit/.test(w)))
+  assert.ok(out.warnings.includes(importWarning))
+  const runWarning = out.warnings.find((w) => /over the 64 KiB snapshot limit/.test(w))
+  assert.strictEqual(runWarning, importWarning)
 })
 
 test('coordinator injects main-repo acceptance artifact dir into verifier prompt and names integration branch on completion', async (t) => {
