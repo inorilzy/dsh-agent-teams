@@ -495,6 +495,67 @@ window.__ModuleLoader__.load({
       return changed
     }
 
+    // The host model catalog behind the preset and plan-review pickers. null while
+    // loading; { error: true } (plus timeout: true) when the read failed or took
+    // longer than catalogTimeoutMs; otherwise { providers, failures }. reload()
+    // asks again. Leaving the page aborts a read still in flight.
+    const catalogTimeoutMs = 12000
+    function useModelCatalog() {
+      const [catalog, setCatalog] = useState(null)
+      const live = useRef(null)
+      const load = () => {
+        live.current?.abort()
+        const ctrl = new AbortController()
+        const mine = { abort: () => ctrl.abort() }
+        live.current = mine
+        const current = () => live.current === mine
+        const timer = setTimeout(() => {
+          if (!current()) return
+          live.current = null
+          ctrl.abort()
+          setCatalog({ error: true, timeout: true })
+        }, catalogTimeoutMs)
+        fetch('api/agent-teams.models', { signal: ctrl.signal, cache: 'no-store' })
+          .then((r) => (r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status))))
+          .then((data) => current() && setCatalog(Array.isArray(data?.providers) ? data : { error: true }))
+          .catch(() => current() && setCatalog({ error: true }))
+          .finally(() => clearTimeout(timer))
+      }
+      useEffect(() => {
+        load()
+        return () => {
+          live.current?.abort()
+          live.current = null
+        }
+      }, [])
+      const reload = () => {
+        setCatalog(null)
+        load()
+      }
+      return [catalog, reload]
+    }
+
+    function catalogNotice(catalog, reload, errorText) {
+      return [
+        catalog === null && h('p', { key: 'loading', className: 'dtd-hint', role: 'status' }, '正在读取模型列表…'),
+        catalog?.error &&
+          h(
+            'p',
+            { key: 'error', className: 'dtd-alert', role: 'status' },
+            (catalog.timeout ? '模型列表读取超时。' : '模型列表暂不可用。') + errorText,
+            ' ',
+            button('重试', reload, { 'aria-label': '重新读取模型列表' }),
+          ),
+        catalog?.failures?.length > 0 &&
+          h(
+            'p',
+            { key: 'failures', className: 'dtd-alert', role: 'status' },
+            '以下 provider 的模型列表读取失败或超时：' + catalog.failures.join('、') + ' ',
+            button('重试', reload, { 'aria-label': '重新读取模型列表' }),
+          ),
+      ]
+    }
+
     function button(title, onClick, extra = {}) {
       return h('button', { type: 'button', onClick, ...extra }, title)
     }
@@ -917,20 +978,12 @@ window.__ModuleLoader__.load({
       const [edit, setEdit] = useState(null)
       const [notice, setNotice] = useState(null)
       const [busy, setBusy] = useState(false)
-      const [catalog, setCatalog] = useState(null)
+      const [catalog, reloadCatalog] = useModelCatalog()
       // Indices of preset rows being edited; saved presets show collapsed.
       const [open, setOpen] = useState(() => new Set())
       const inFlight = useRef(false)
       const pendingFocus = useRef(null)
       const presetNodes = useRef(new Map())
-      useEffect(() => {
-        const ctrl = new AbortController()
-        fetch('api/agent-teams.models', { signal: ctrl.signal, cache: 'no-store' })
-          .then((r) => (r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status))))
-          .then((data) => setCatalog(Array.isArray(data?.providers) ? data : { error: true }))
-          .catch((error) => error.name !== 'AbortError' && setCatalog({ error: true }))
-        return () => ctrl.abort()
-      }, [])
       const { value, writable, revision } = form.state
       const current = draftFor(value)
       const draft = edit?.draft ?? current
@@ -1200,15 +1253,7 @@ window.__ModuleLoader__.load({
               { className: 'dtd-hint' },
               '工单用 agent 引用预设 ID，子会话按该预设的角色说明和模型工作。模型选“宿主默认”时沿用宿主的模型路由。dag_run 开始时会冻结所用预设，之后修改只影响新的运行。',
             ),
-            catalog === null && h('p', { className: 'dtd-hint', role: 'status' }, '正在读取模型列表…'),
-            catalog?.error &&
-              h('p', { className: 'dtd-alert', role: 'status' }, '模型列表暂不可用。已保存的选择会保留。'),
-            catalog?.failures?.length > 0 &&
-              h(
-                'p',
-                { className: 'dtd-alert', role: 'status' },
-                '以下 provider 的模型列表读取失败：' + catalog.failures.join('、'),
-              ),
+            ...catalogNotice(catalog, reloadCatalog, '已保存的选择会保留。'),
             h(
               'div',
               { className: 'dtd-actions' },
@@ -2601,7 +2646,7 @@ window.__ModuleLoader__.load({
     function PlanReview({ run, refresh }) {
       const [owners, setOwners] = useState(null)
       const [routes, setRoutes] = useState(null)
-      const [catalog, setCatalog] = useState(null)
+      const [catalog, reloadCatalog] = useModelCatalog()
       const [busy, setBusy] = useState(false)
       const [error, setError] = useState('')
       const [confirmDiscard, setConfirmDiscard] = useState(false)
@@ -2620,14 +2665,6 @@ window.__ModuleLoader__.load({
       // enables approval again after the user reconfirms the current plan.
       const [pinnedRevision, setPinnedRevision] = useState(run.revision)
       const [pinnedIds, setPinnedIds] = useState(() => run.tickets.map((t) => t.id))
-      useEffect(() => {
-        const ctrl = new AbortController()
-        fetch('api/agent-teams.models', { signal: ctrl.signal, cache: 'no-store' })
-          .then((r) => (r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status))))
-          .then((data) => setCatalog(Array.isArray(data?.providers) ? data : { error: true }))
-          .catch((e) => e.name !== 'AbortError' && setCatalog({ error: true }))
-        return () => ctrl.abort()
-      }, [])
       const models = catalog?.error ? null : catalog
       const presets = run.presets ?? []
       const presetOf = (id) => presets.find((p) => p.id === id)
@@ -2848,7 +2885,7 @@ window.__ModuleLoader__.load({
         ),
         run.attached === false &&
           h('p', { className: 'dtd-alert', role: 'status' }, '这轮计划的队长对话当前未打开。请先打开发起它的对话，再在这里确认。'),
-        catalog?.error && h('p', { className: 'dtd-alert', role: 'status' }, '模型列表暂不可用，仍可保留预设里的模型。'),
+        ...catalogNotice(catalog, reloadCatalog, '仍可保留预设里的模型。'),
         h(
           'section',
           { className: 'dtd-block', 'aria-label': '成员与模型' },

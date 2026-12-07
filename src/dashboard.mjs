@@ -534,33 +534,113 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
 }
 
 // Provider/model/effort choices for the settings form. Read-only: it never
-// changes any session's model. A provider whose catalog fails is named in
-// failures and its models are omitted.
-async function modelCatalog(llm) {
-  const providers = []
-  const failures = []
-  for (const provider of llm?.listProviders?.() ?? []) {
-    try {
-      const models = []
-      for (const model of await llm.listModels(provider.id)) {
-        let reasoning
-        try {
-          reasoning = (await llm.resolveModelInfo?.(provider.id, model.id))?.reasoning
-        } catch {
-          // Effort metadata is optional; the model stays selectable without it.
-        }
-        models.push({
-          id: model.id,
-          name: model.name || model.id,
-          efforts: (reasoning?.efforts ?? []).map(({ id, name }) => ({ id, name: name || id })),
-          defaultEffort: reasoning?.defaultEffort ?? null,
-        })
-      }
-      if (models.length) providers.push({ id: provider.id, name: provider.name || provider.id, models })
-    } catch {
-      failures.push(provider.id)
+// changes any session's model. A provider whose catalog fails or times out is
+// named in failures and its models are omitted; the other providers still answer.
+//
+// Each provider is read on its own, concurrently, under a time limit, and the
+// result is cached per provider so the settings form, the plan review and the
+// approval check do not each redo the whole read.
+//   - A good read is reused for catalogTtlMs, a failed or timed-out one only for
+//     failureTtlMs, so a provider that comes back is picked up quickly.
+//   - Reads already in flight are shared, so concurrent requests cost one read.
+//   - Approval-time validation passes validateMaxAgeMs: an answer older than that
+//     is read again, so a model removed (or added) a moment ago does not decide a
+//     user's approval from a 45-second-old list.
+export const catalogTtlMs = 45_000
+export const failureTtlMs = 5_000
+export const validateMaxAgeMs = 5_000
+export const providerTimeoutMs = 8_000
+const modelInfoConcurrency = 8
+
+// llm service -> provider id -> { promise, ok, settledAt }
+const providerCache = new WeakMap()
+
+async function mapLimit(items, limit, fn) {
+  const out = new Array(items.length)
+  let next = 0
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++
+      out[i] = await fn(items[i])
     }
   }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker))
+  return out
+}
+
+async function readProviderModels(llm, provider) {
+  const listed = await llm.listModels(provider.id)
+  return mapLimit([...listed], modelInfoConcurrency, async (model) => {
+    let reasoning
+    try {
+      reasoning = (await llm.resolveModelInfo?.(provider.id, model.id))?.reasoning
+    } catch {
+      // Effort metadata is optional; the model stays selectable without it.
+    }
+    return {
+      id: model.id,
+      name: model.name || model.id,
+      efforts: (reasoning?.efforts ?? []).map(({ id, name }) => ({ id, name: name || id })),
+      defaultEffort: reasoning?.defaultEffort ?? null,
+    }
+  })
+}
+
+function withTimeout(promise, ms) {
+  let timer
+  const limit = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error('provider catalog timed out')), ms)
+    timer.unref?.()
+  })
+  return Promise.race([promise, limit]).finally(() => clearTimeout(timer))
+}
+
+// Models of one provider: an array, or null when the read failed or timed out.
+function providerModels(llm, provider, maxAgeMs) {
+  let entries = providerCache.get(llm)
+  if (!entries) providerCache.set(llm, (entries = new Map()))
+  const entry = entries.get(provider.id)
+  if (entry) {
+    if (entry.settledAt === null) return entry.promise
+    const ttl = entry.ok ? catalogTtlMs : failureTtlMs
+    if (Date.now() - entry.settledAt < Math.min(ttl, maxAgeMs)) return entry.promise
+  }
+  const fresh = { settledAt: null, ok: false, promise: null }
+  fresh.promise = withTimeout(readProviderModels(llm, provider), providerTimeoutMs).then(
+    (models) => {
+      fresh.ok = true
+      fresh.settledAt = Date.now()
+      return models
+    },
+    () => {
+      fresh.settledAt = Date.now()
+      return null
+    },
+  )
+  entries.set(provider.id, fresh)
+  return fresh.promise
+}
+
+async function modelCatalog(llm, { maxAgeMs = Infinity } = {}) {
+  const providers = []
+  const failures = []
+  const known = llm?.listProviders?.() ?? []
+  const entries = llm && providerCache.get(llm)
+  if (entries) for (const id of [...entries.keys()]) if (!known.some((p) => p.id === id)) entries.delete(id)
+  const results = await Promise.all(
+    known.map(async (provider) => {
+      try {
+        return await providerModels(llm, provider, maxAgeMs)
+      } catch {
+        return null
+      }
+    }),
+  )
+  known.forEach((provider, i) => {
+    const models = results[i]
+    if (!models) failures.push(provider.id)
+    else if (models.length) providers.push({ id: provider.id, name: provider.name || provider.id, models })
+  })
   return { providers, failures }
 }
 
@@ -621,7 +701,7 @@ async function checkChoices(choices, getLlm) {
       model = (c.model ?? '').trim(),
       effort = (c.reasoningEffort ?? '').trim()
     if (!model) continue
-    models ??= await modelCatalog(getLlm?.())
+    models ??= await modelCatalog(getLlm?.(), { maxAgeMs: validateMaxAgeMs })
     const listed = models.providers.filter((p) => !provider || p.id === provider)
     const found = listed.flatMap((p) => p.models).find((m) => m.id === model)
     if (!found) {
@@ -700,7 +780,7 @@ export async function resolveRouteChain(spec, getLlm, { label = 'agent', inherit
     throw new ChoiceError(label + ' sets a provider or reasoning effort without a model')
   }
   const needsCatalog = Boolean(primaryModel) || fallbacks.some((f) => String(f?.model ?? '').trim())
-  const catalog = models ?? (needsCatalog ? await modelCatalog(getLlm?.()) : { providers: [], failures: [] })
+  const catalog = models ?? (needsCatalog ? await modelCatalog(getLlm?.(), { maxAgeMs: validateMaxAgeMs }) : { providers: [], failures: [] })
 
   const routes = []
   const skipped = []
@@ -772,7 +852,7 @@ export async function validateTicketRoutes(tickets, getLlm) {
     const hasExplicit =
       Boolean(String(spec.model ?? '').trim()) ||
       (Array.isArray(spec.fallbackModels) && spec.fallbackModels.some((f) => String(f?.model ?? '').trim()))
-    if (hasExplicit && !models) models = await modelCatalog(getLlm?.())
+    if (hasExplicit && !models) models = await modelCatalog(getLlm?.(), { maxAgeMs: validateMaxAgeMs })
     await resolveRouteChain(spec, getLlm, { label: ticket.id, models })
   }
 }
