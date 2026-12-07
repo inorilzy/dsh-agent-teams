@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { mkdtemp, mkdir, writeFile, readFile, readdir, rename, rm, access } from 'node:fs/promises'
+import { mkdtemp, mkdir, writeFile, readFile, readdir, rename, rm, access, chmod } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import {
@@ -163,9 +163,9 @@ test('a commondir race during worktree add is retried; other errors are not', as
     return err
   }
   let attempts = 0
-  setWorktreeAddHook(async ({ attempt }) => {
+  setWorktreeAddHook(async () => {
     attempts++
-    if (attempt < 2) throw commondir('No error')
+    if (attempts < 3) throw commondir('No error')
   })
   await prepareWorktree(repo, join(root, 'ok'), 'ticket/test-run/Ok', base)
   assert.equal(attempts, 3)
@@ -191,6 +191,40 @@ test('a commondir race during worktree add is retried; other errors are not', as
   await assert.rejects(prepareWorktree(repo, join(root, 'giveup'), 'ticket/test-run/Giveup', base), /commondir/)
   assert.equal(attempts, 4)
   await assert.rejects(access(join(root, 'giveup')))
+})
+
+test('prepareWorktree attaches a branch left behind by a failed add -b after a commondir race', async (t) => {
+  const { root, main, repo, base } = await fixture(t)
+  const commondir = join(main, '.git', 'worktrees', 'bogus', 'commondir')
+  t.after(async () => {
+    setWorktreeAddHook(null)
+    await chmod(commondir, 0o644).catch(() => {})
+  })
+  // Same shape as git 2.47: add -b creates the branch, then fails reading a
+  // sibling worktree's commondir, and leaves no worktree. The next try must
+  // attach the existing branch without -b.
+  const bogus = join(main, '.git', 'worktrees', 'bogus')
+  await mkdir(bogus, { recursive: true })
+  await mkdir(join(root, 'bogus'))
+  await writeFile(join(root, 'bogus', '.git'), 'gitdir: ' + bogus + '\n')
+  await writeFile(join(bogus, 'gitdir'), join(root, 'bogus', '.git') + '\n')
+  await writeFile(join(bogus, 'HEAD'), 'ref: refs/heads/main\n')
+  await writeFile(commondir, '../..\n')
+  const calls = []
+  setWorktreeAddHook(async ({ attempt, args }) => {
+    calls.push({ attempt, create: args.includes('-b') })
+    await chmod(commondir, attempt === 0 ? 0o000 : 0o644)
+  })
+  const wt = join(root, 'task-A')
+  const branch = 'ticket/test-run/A'
+  await prepareWorktree(repo, wt, branch, base)
+  assert.deepEqual(await inspectWorktree(repo, wt, branch, base), { head: base, clean: true })
+  assert.equal(await localRefExists(repo, 'refs/heads/' + branch), true)
+  assert.equal(calls[0].create, true, 'first add used -b')
+  assert.ok(
+    calls.slice(1).some((c) => c.create === false),
+    'retry attached the existing branch without -b: ' + JSON.stringify(calls),
+  )
 })
 
 test('a checkout replaced by another clone after a passed identity check is still rejected', async (t) => {

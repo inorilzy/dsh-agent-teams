@@ -204,10 +204,18 @@ async function abandonIncompleteWorktree(repo, wt) {
   return false
 }
 
-/** `git worktree add`, serialized per repository and retried on a commondir race. */
+/**
+ * `git worktree add`, serialized per repository. A commondir race is retried
+ * here only when the add does not create a branch: git 2.47's `add -b` creates
+ * the branch first, so a retry with `-b` would fail with "already exists".
+ * Callers that pass `-b` must retry themselves and re-check whether the branch
+ * now exists.
+ */
 async function worktreeAdd(repo, wt, ...args) {
+  const retryable = !args.includes('-b') && !args.includes('--create-branch')
+  const attempts = retryable ? worktreeAddAttempts : 1
   let last
-  for (let attempt = 0; attempt < worktreeAddAttempts; attempt++) {
+  for (let attempt = 0; attempt < attempts; attempt++) {
     try {
       await withWorktreeAddLock(repo, async () => {
         if (worktreeAddHook) await worktreeAddHook({ repo, path: wt, args, attempt })
@@ -217,7 +225,7 @@ async function worktreeAdd(repo, wt, ...args) {
     } catch (err) {
       last = err
       if (await isRegisteredWorktree(repo, wt)) return
-      if (!isCommondirRace(err) || attempt === worktreeAddAttempts - 1) throw err
+      if (!retryable || !isCommondirRace(err) || attempt === attempts - 1) throw err
       if (!(await abandonIncompleteWorktree(repo, wt))) throw err
       await sleep(20 * 2 ** attempt)
     }
@@ -367,27 +375,50 @@ export async function inspectWorktree(repo, path, branch, baseSha, { resume = fa
   return { head: state.head, clean: state.clean }
 }
 
-/** Create or reattach only the assigned ticket branch; never reset it or remove an existing checkout. */
+/**
+ * Create or reattach only the assigned ticket branch; never reset it or remove
+ * an existing checkout. A commondir race is retried here, re-checking whether
+ * the branch already exists: git 2.47's `worktree add -b` may create the branch
+ * and then fail before the worktree exists. A leftover branch is kept so a
+ * later call can attach it; it is never deleted.
+ */
 export async function prepareWorktree(repo, path, branch, baseSha, { resume = false } = {}) {
   const wt = checkoutPath(path)
   const name = await ticketBranch(repo, branch)
   const base = await resolveRef(repo, oid(baseSha))
   if (!(await exists(wt))) {
     await mkdir(dirname(wt), { recursive: true })
-    const ref = 'refs/heads/' + name
-    if (await localRefExists(repo, ref)) {
-      const existing = await resolveRef(repo, ref)
-      verify(
-        resume ? await isAncestor(repo, base, existing) : existing === base,
-        'Existing ticket branch has an unexpected base or HEAD',
-      )
-      await worktreeAdd(repo, wt, '--', wt, name)
-    } else {
-      verify(!resume, 'Cannot resume a missing ticket branch')
-      await worktreeAdd(repo, wt, '-b', name, '--', wt, base)
-    }
+    await attachTicketWorktree(repo, wt, name, base, resume)
   }
   return inspectWorktree(repo, wt, name, base, { resume })
+}
+
+async function attachTicketWorktree(repo, wt, name, base, resume) {
+  const ref = 'refs/heads/' + name
+  let last
+  for (let attempt = 0; attempt < worktreeAddAttempts; attempt++) {
+    try {
+      if (await localRefExists(repo, ref)) {
+        const existing = await resolveRef(repo, ref)
+        verify(
+          resume ? await isAncestor(repo, base, existing) : existing === base,
+          'Existing ticket branch has an unexpected base or HEAD',
+        )
+        await worktreeAdd(repo, wt, '--', wt, name)
+      } else {
+        verify(!resume, 'Cannot resume a missing ticket branch')
+        await worktreeAdd(repo, wt, '-b', name, '--', wt, base)
+      }
+      return
+    } catch (err) {
+      last = err
+      if (await isRegisteredWorktree(repo, wt)) return
+      if (!isCommondirRace(err) || attempt === worktreeAddAttempts - 1) throw err
+      if (!(await abandonIncompleteWorktree(repo, wt))) throw err
+      await sleep(20 * 2 ** attempt)
+    }
+  }
+  throw last
 }
 
 /** Verify a completed worker's clean checkout and freeze its non-empty commit history. */
