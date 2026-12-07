@@ -27,7 +27,10 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
       - name: node --test
-        run: node --test
+        # A hung test or file reports itself instead of eating the job timeout.
+        # Node 24 applies this per test, Node 22 per file, so it is sized for the
+        # slowest file on Windows (coordinator.test.mjs, about 16 minutes).
+        run: node --test --test-timeout=1500000
 
   harness:
     name: Harness rc.5 on ${{ matrix.os }}
