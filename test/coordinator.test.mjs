@@ -997,7 +997,12 @@ test('a hold failure after a pump error does not surface as an unhandled rejecti
     })
     const run = [...co.runs.values()][0]
     await until(() => run.work.size === 1, 'worker running')
+    const before = await co.status(q)
+    assert.equal(before.mode, 'active')
+    assert.equal(before.halted, false)
     // The next pump still has a ready ticket, so it will call _trustedTip.
+    const tip = await git(cwd, 'rev-parse', 'refs/heads/integration/wk')
+    const hold = run.db.hold.bind(run.db)
     run.db.hold = () => {
       throw new Error('SQLITE_FULL: database or disk is full')
     }
@@ -1013,8 +1018,19 @@ test('a hold failure after a pump error does not surface as an unhandled rejecti
       /Integration ref changed outside the verified ledger.*\(ledger write failed: SQLITE_FULL: database or disk is full\)/,
     )
     assert.ok(held.tickets.length === 2, 'the run is still attached and tickets are readable')
+    // Real post-failure state: the ledger was never held, but memory is halted.
+    assert.equal(run.db.meta().mode, 'active')
+    assert.equal(held.mode, 'active')
+    assert.ok(run.haltError)
+    assert.equal(held.halted, true)
     await sleep(200)
     assert.deepEqual(unhandled, [])
+    await git(cwd, 'update-ref', 'refs/heads/integration/wk', tip)
+    run.db.hold = hold
+    const resumed = await co.resume(q)
+    assert.equal(run.haltError, '')
+    assert.equal(resumed.halted, false)
+    assert.equal(resumed.mode, 'active')
   } finally {
     worker.release()
     await co.close()
