@@ -104,14 +104,27 @@ test('manifest files: kept when given, omitted otherwise, repository-relative on
     assert.throws(() => plan([ticket('A', [], [bad])]), /files/, bad)
   assert.throws(() => plan([ticket('A', [], ['a.js', 'a.js'])]), /duplicate/)
   assert.throws(() => plan([ticket('A', [], 'a.js')]), /array/)
+  const long = 'src/' + 'a'.repeat(200)
+  assert.throws(
+    () => plan([ticket('A', [], [long])]),
+    (err) => {
+      assert.match(err.message, /A/)
+      assert.match(err.message, /files/)
+      assert.ok(err.message.includes(long.slice(0, 40)))
+      return true
+    },
+  )
   assert.deepEqual(normalizeAppend([ticket('C', [], ['c.js'])], checks)[0].files, ['c.js'])
 })
 
 test('RunStore keeps the latest undeclared-files note per ticket', (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'dag-overlap-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
   const db = new RunStore(join(dir, 'run.sqlite'))
-  t.after(() => db.close())
+  // Close before removing: Windows refuses to delete an open SQLite file.
+  t.after(() => {
+    db.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
   db.init({
     runId: 'run-1',
     repo: { root: '/work', commonDir: '/work/.git' },

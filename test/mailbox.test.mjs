@@ -14,15 +14,22 @@ import { RunStore, normalizeManifest } from '../src/store.mjs'
 
 function directory(t) {
   const root = mkdtempSync(join(tmpdir(), 'dag-mailbox-'))
-  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }))
-  return root
+  const releases = []
+  t.after(async () => {
+    try {
+      for (const release of releases.reverse()) await release()
+    } finally {
+      rmSync(root, { recursive: true, force: true, maxRetries: 3 })
+    }
+  })
+  return { root, defer: (release) => releases.push(release) }
 }
 const spec = { spec_id: 'mailbox', tickets: ['A', 'B', 'C'].map((id) => ({ id, title: id })) }
 const assigned = (id, childId = 'child-' + id) => ({ baseSha: 'base', childId, path: '/work/' + id, branch: 'ticket/' + id })
 function fixture(t) {
-  const root = directory(t), file = join(root, 'state.sqlite')
+  const { root, defer } = directory(t), file = join(root, 'state.sqlite')
   let db = new RunStore(file)
-  t.after(() => db.close())
+  defer(() => db.close())
   db.init({ runId: 'mailbox', parentId: 'captain', repo: { root, commonDir: join(root, '.git') }, ref: 'refs/heads/integration/mailbox', baseSha: 'base', policyHash: 'policy', manifest: normalizeManifest(spec) })
   for (const ticket of spec.tickets) db.claim(ticket.id, assigned(ticket.id))
   const actor = (childId) => db.mailbox.actor({ parentId: 'captain', childId })
@@ -64,8 +71,7 @@ test('mailbox persists request/reply and delivery IDs, deduplicates commands, an
   assert.equal(f.db.revision(), revision)
   assert.deepEqual(f.db.integrity(), integrity)
   const reader = new DatabaseSync(f.file, { readOnly: true })
-  assert.deepEqual(readMailbox(reader), f.db.mailbox.list(captain).threads)
-  reader.close()
+  try { assert.deepEqual(readMailbox(reader), f.db.mailbox.list(captain).threads) } finally { reader.close() }
 })
 
 test('old attempts cannot read, answer, or receive old threads after either participant is retried', (t) => {
@@ -104,8 +110,7 @@ test('expiry and cancellation stop delivery; text, per-attempt pending counts an
   const expiring = f.db.mailbox.ask(a, { ...ask('captain'), ttlMs: 1000 }, now)
   const [delivery] = f.db.mailbox.pending(now)
   const reader = new DatabaseSync(f.file, { readOnly: true })
-  assert.equal(readMailbox(reader, now + 1000)[0].status, 'expired')
-  reader.close()
+  try { assert.equal(readMailbox(reader, now + 1000)[0].status, 'expired') } finally { reader.close() }
   assert.equal(f.db.mailbox.current(delivery.id, now + 1000), false)
   assert.equal(f.db.mailbox.acknowledge(delivery.id, now + 1000), false)
   assert.throws(() => f.db.mailbox.reply(captain, { id: expiring.id, answer: 'late' }, now + 1000), /expired/)
@@ -146,10 +151,10 @@ test('answered and delivered threads no longer consume the run mailbox cap', (t)
 })
 
 test('the run mailbox cap still applies to live threads', (t) => {
-  const root = directory(t), file = join(root, 'state.sqlite')
+  const { root, defer } = directory(t), file = join(root, 'state.sqlite')
   const tickets = Array.from({ length: 32 }, (_, i) => ({ id: 'T' + i, title: 'T' + i }))
   const db = new RunStore(file)
-  t.after(() => db.close())
+  defer(() => db.close())
   db.init({
     runId: 'mailbox', parentId: 'captain', repo: { root, commonDir: join(root, '.git') },
     ref: 'refs/heads/integration/mailbox', baseSha: 'base', policyHash: 'policy',
@@ -169,10 +174,11 @@ test('the run mailbox cap still applies to live threads', (t) => {
 test('old ledgers remain readable without migration and upgrade only when the writer opens them', (t) => {
   const f = fixture(t)
   const legacy = new DatabaseSync(f.file)
-  legacy.exec('DROP TABLE mailbox_deliveries; DROP TABLE mailbox')
-  assert.deepEqual(readLedger(f.file, { runId: 'mailbox', parentId: 'captain' }, true, 16).tickets.map((row) => row.mailbox), [[], [], []])
-  assert.equal(legacy.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE name LIKE 'mailbox%'").get().n, 0, 'read-only dashboard did not mutate the old ledger')
-  legacy.close()
+  try {
+    legacy.exec('DROP TABLE mailbox_deliveries; DROP TABLE mailbox')
+    assert.deepEqual(readLedger(f.file, { runId: 'mailbox', parentId: 'captain' }, true, 16).tickets.map((row) => row.mailbox), [[], [], []])
+    assert.equal(legacy.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE name LIKE 'mailbox%'").get().n, 0, 'read-only dashboard did not mutate the old ledger')
+  } finally { legacy.close() }
   f.reopen()
   const thread = f.db.mailbox.ask(f.actor('child-A'), ask('captain'))
   assert.equal(thread.status, 'pending')
@@ -283,7 +289,7 @@ async function until(fn) {
   assert.fail('Timed out waiting for mailbox delivery')
 }
 test('Coordinator resolves worker identity, delivers asynchronously, and keeps cold dashboard/restart history consistent', async (t) => {
-  const cwd = directory(t)
+  const { root: cwd, defer } = directory(t)
   const git = (...args) => execFileSync('git', args, { cwd, encoding: 'utf8', env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null' } }).trim()
   git('init', '-q', '-b', 'main')
   git('-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-qm', 'seed')
@@ -299,7 +305,7 @@ test('Coordinator resolves worker identity, delivers asynchronously, and keeps c
     jobs.set(job.ticketId, job)
     return { childId: job.childId, result, dispose: async () => finish({ ok: false, detail: 'stopped' }) }
   } })
-  t.after(() => { releaseCaptain?.(false); return co.close() })
+  defer(() => { releaseCaptain?.(false); return co.close() })
   const q = { cwd, parentId: 'captain', runId: 'mailbox' }
   await co.start({ ...q, manifest: spec })
   await until(() => jobs.size === 3)
@@ -331,7 +337,7 @@ test('Coordinator resolves worker identity, delivers asynchronously, and keeps c
   assert.deepEqual(catalog.read(co, null).selected.tickets[0].mailbox, live.tickets[0].mailbox)
   await co.close()
   const restarted = new Coordinator({ launch: async () => assert.fail('restart must not relaunch old work') })
-  t.after(() => restarted.close())
+  defer(() => restarted.close())
   const restored = await restarted.status(q)
   assert.equal(restored.tickets[0].mailbox[0].status, 'closed')
   assert.equal(restored.tickets[0].mailbox[0].answer, 'Keep the field.')
@@ -340,7 +346,7 @@ test('Coordinator resolves worker identity, delivers asynchronously, and keeps c
 })
 
 test('Coordinator shutdown does not await a pending mailbox delivery or acknowledge its late success', async (t) => {
-  const cwd = directory(t)
+  const { root: cwd, defer } = directory(t)
   const git = (...args) => execFileSync('git', args, { cwd, encoding: 'utf8', env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null' } }).trim()
   git('init', '-q', '-b', 'main')
   git('-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-qm', 'seed')
@@ -359,7 +365,7 @@ test('Coordinator shutdown does not await a pending mailbox delivery or acknowle
       return { result: completion.promise, dispose: async () => completion.resolve({ ok: false, detail: 'stopped' }) }
     },
   })
-  t.after(() => { release.resolve(); return co.close() })
+  defer(() => { release.resolve(); return co.close() })
   const q = { cwd, parentId: 'captain', runId: 'mailbox-close' }
   await co.start({ ...q, manifest: { spec_id: 'mailbox-close', tickets: [{ id: 'A', title: 'A' }] } })
   await until(() => job)

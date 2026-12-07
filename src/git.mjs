@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'node:child_process'
 import { constants } from 'node:fs'
-import { access, lstat, mkdir, readdir, readFile, realpath, rm, rmdir, stat, writeFile } from 'node:fs/promises'
+import { access, lstat, mkdir, readdir, readFile, realpath, rm, rmdir, stat, unlink, writeFile } from 'node:fs/promises'
 import { basename, delimiter, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { promisify } from 'node:util'
@@ -180,32 +180,47 @@ async function isRegisteredWorktree(repo, wt) {
   }
 }
 
-// A failed add may leave an empty directory or a lone .git gitfile. Remove only
-// those leftovers so a retry can use the same path; never delete other files.
-// If the directory holds only .git, remove it first and prune afterwards:
-// prune will not drop a registration while the gitfile still points at the
-// admin directory, and a later add to the same path would fail with "missing
-// but already registered".
+// Windows may hold a temporary handle on a failed checkout. Do not report
+// successful cleanup until the path is gone, and never recursively delete it.
+async function removeIncompleteEntry(operation) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await operation()
+      return
+    } catch (error) {
+      if (error.code === 'ENOENT') return
+      if (process.platform !== 'win32' || attempt === 3 || !['EBUSY', 'EPERM', 'EACCES'].includes(error.code)) throw error
+      await sleep(50 * (attempt + 1))
+    }
+  }
+}
+
 async function abandonIncompleteWorktree(repo, wt) {
   if (await isRegisteredWorktree(repo, wt)) return false
   const st = await exists(wt)
   if (!st) return true
-  let names
-  try {
-    names = await readdir(wt)
-  } catch {
-    return true
+  if (!st.isDirectory() || st.isSymbolicLink()) return false
+  const names = await readdir(wt)
+  if (names.length > 1 || (names.length === 1 && names[0] !== '.git')) return false
+  if (names.length === 1) {
+    const gitfile = join(wt, '.git')
+    // A lone gitfile is not proof that a worktree is ours or broken. Only
+    // remove an ordinary gitfile pointing to this repository's admin area
+    // when that registration is missing commondir.
+    if (!(await exists(gitfile))?.isFile()) return false
+    const target = /^gitdir: (.+)$/i.exec((await readFile(gitfile, 'utf8')).trim())?.[1]
+    if (!target) return false
+    const admin = resolve(wt, target)
+    const common = (typeof repo === 'object' && repo?.commonDir) || (await repoInfo(rootOf(repo))).commonDir
+    if ((await pathKey(dirname(admin))) !== (await pathKey(join(common, 'worktrees')))) return false
+    if (await exists(join(admin, 'commondir'))) return false
+    await removeIncompleteEntry(() => unlink(gitfile))
   }
-  if (names.length === 0) {
-    await rmdir(wt).catch(() => {})
-    return true
-  }
-  if (names.length === 1 && names[0] === '.git') {
-    await rm(wt, { recursive: true, force: true }).catch(() => {})
-    await git(repo, 'worktree', 'prune').catch(() => {})
-    return true
-  }
-  return false
+  // If another process planted a file, rmdir refuses and retains its data.
+  await removeIncompleteEntry(() => rmdir(wt))
+  if (await exists(wt)) return false
+  if (names.length === 1) await git(repo, 'worktree', 'prune')
+  return true
 }
 
 function parseWorktreeList(out) {
