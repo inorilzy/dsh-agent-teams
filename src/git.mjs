@@ -1,7 +1,8 @@
 import { execFile, spawn } from 'node:child_process'
 import { constants } from 'node:fs'
-import { access, lstat, mkdir, readdir, readFile, realpath, rmdir, stat, writeFile } from 'node:fs/promises'
+import { access, lstat, mkdir, readdir, readFile, realpath, rm, rmdir, stat, writeFile } from 'node:fs/promises'
 import { basename, delimiter, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { promisify } from 'node:util'
 
 const exec = promisify(execFile)
@@ -136,6 +137,92 @@ async function optionalGit(repo, ...args) {
     if (err.code === 1) return null
     throw err
   }
+}
+
+// git worktree add writes .git/worktrees/<name>/commondir and then others try to
+// read every sibling's commondir. Concurrent adds in the same repository race
+// that file, especially on Windows ("No error") and macOS ("Undefined error: 0").
+const worktreeAddLocks = new Map()
+const worktreeAddAttempts = 4
+let worktreeAddHook = null
+
+/** Test-only: called inside the lock before each `git worktree add`. */
+export function setWorktreeAddHook(hook) {
+  worktreeAddHook = hook ?? null
+}
+
+function isCommondirRace(err) {
+  const text = [err?.stderr, err?.message, err].filter(Boolean).join('\n')
+  return /failed to read .*\bcommondir\b/i.test(text)
+}
+
+async function worktreeAddLockKey(repo) {
+  const common =
+    typeof repo === 'object' && repo?.commonDir
+      ? repo.commonDir
+      : await git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir')
+  return pathKey(common)
+}
+
+async function withWorktreeAddLock(repo, fn) {
+  const key = await worktreeAddLockKey(repo)
+  const run = (worktreeAddLocks.get(key) ?? Promise.resolve()).then(fn, fn)
+  worktreeAddLocks.set(key, run.then(() => {}, () => {}))
+  return run
+}
+
+async function isRegisteredWorktree(repo, wt) {
+  try {
+    await checkoutInfo(repo, wt)
+    return true
+  } catch {
+    return false
+  }
+}
+
+// A failed add may leave an empty directory or a lone .git gitfile. Remove only
+// those leftovers so a retry can use the same path; never delete other files.
+async function abandonIncompleteWorktree(repo, wt) {
+  if (await isRegisteredWorktree(repo, wt)) return false
+  const st = await exists(wt)
+  if (!st) return true
+  let names
+  try {
+    names = await readdir(wt)
+  } catch {
+    return true
+  }
+  if (names.length === 0) {
+    await rmdir(wt).catch(() => {})
+    return true
+  }
+  if (names.length === 1 && names[0] === '.git') {
+    await git(repo, 'worktree', 'prune').catch(() => {})
+    await rm(wt, { recursive: true, force: true }).catch(() => {})
+    return true
+  }
+  return false
+}
+
+/** `git worktree add`, serialized per repository and retried on a commondir race. */
+async function worktreeAdd(repo, wt, ...args) {
+  let last
+  for (let attempt = 0; attempt < worktreeAddAttempts; attempt++) {
+    try {
+      await withWorktreeAddLock(repo, async () => {
+        if (worktreeAddHook) await worktreeAddHook({ repo, path: wt, args, attempt })
+        await git(repo, 'worktree', 'add', ...args)
+      })
+      return
+    } catch (err) {
+      last = err
+      if (await isRegisteredWorktree(repo, wt)) return
+      if (!isCommondirRace(err) || attempt === worktreeAddAttempts - 1) throw err
+      if (!(await abandonIncompleteWorktree(repo, wt))) throw err
+      await sleep(20 * 2 ** attempt)
+    }
+  }
+  throw last
 }
 
 function oid(value) {
@@ -294,10 +381,10 @@ export async function prepareWorktree(repo, path, branch, baseSha, { resume = fa
         resume ? await isAncestor(repo, base, existing) : existing === base,
         'Existing ticket branch has an unexpected base or HEAD',
       )
-      await git(repo, 'worktree', 'add', '--', wt, name)
+      await worktreeAdd(repo, wt, '--', wt, name)
     } else {
       verify(!resume, 'Cannot resume a missing ticket branch')
-      await git(repo, 'worktree', 'add', '-b', name, '--', wt, base)
+      await worktreeAdd(repo, wt, '-b', name, '--', wt, base)
     }
   }
   return inspectWorktree(repo, wt, name, base, { resume })
@@ -391,7 +478,7 @@ export async function buildCandidate(repo, path, oldTip, sourceSha) {
   )
   if (!(await exists(wt))) {
     await mkdir(dirname(wt), { recursive: true })
-    await git(repo, 'worktree', 'add', '--detach', '--', wt, old)
+    await worktreeAdd(repo, wt, '--detach', '--', wt, old)
     await candidateOwner(wt, true)
   }
   await checkoutInfo(repo, wt)
@@ -473,7 +560,7 @@ export async function buildTrain(repo, path, oldTip, sources) {
   verify(!(await exists(wt)), 'Merge train checkout already exists: ' + wt)
   await mkdir(dirname(wt), { recursive: true })
   try {
-    await git(repo, 'worktree', 'add', '--detach', '--', wt, old)
+    await worktreeAdd(repo, wt, '--detach', '--', wt, old)
     await candidateOwner(wt, true)
   } catch (err) {
     err.trainSetup = true
@@ -570,7 +657,7 @@ export async function addProbe(repo, path, sha) {
   const commit = await resolveRef(repo, oid(sha))
   if (!(await exists(wt))) {
     await mkdir(dirname(wt), { recursive: true })
-    await git(repo, 'worktree', 'add', '--detach', '--', wt, commit)
+    await worktreeAdd(repo, wt, '--detach', '--', wt, commit)
     await candidateOwner(wt, true, 'probe')
   }
   await assertProbe(repo, wt, commit)

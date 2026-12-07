@@ -11,6 +11,7 @@ import {
   initIntegration,
   localRefExists,
   prepareWorktree,
+  setWorktreeAddHook,
   inspectWorktree,
   isAncestor,
   verifySource,
@@ -124,6 +125,69 @@ test('first dispatch is idempotent; a resume may keep dirty files but never the 
   assert.equal((await prepareWorktree(repo, slot, branch, base, { resume: true })).head, committed)
   await mkdir(join(slot, 'nested'))
   await assert.rejects(inspectWorktree(repo, join(slot, 'nested'), branch, base, { resume: true }))
+})
+
+
+test('concurrent prepareWorktree calls on one repository are serialized and all succeed', async (t) => {
+  const { root, repo, base } = await fixture(t)
+  t.after(() => setWorktreeAddHook(null))
+  let inflight = 0,
+    peak = 0,
+    adds = 0
+  setWorktreeAddHook(async () => {
+    inflight++
+    peak = Math.max(peak, inflight)
+    adds++
+    await new Promise((r) => setTimeout(r, 15))
+    inflight--
+  })
+  const owned = join(root, 'tickets')
+  const ids = Array.from({ length: 16 }, (_, i) => 'T' + i)
+  await Promise.all(ids.map((id) => prepareWorktree(repo, join(owned, id), 'ticket/test-run/' + id, base)))
+  assert.equal(adds, 16)
+  assert.equal(peak, 1, 'git worktree add must not overlap in one repository')
+  for (const id of ids)
+    assert.deepEqual(await inspectWorktree(repo, join(owned, id), 'ticket/test-run/' + id, base), { head: base, clean: true })
+})
+
+test('a commondir race during worktree add is retried; other errors are not', async (t) => {
+  const { root, repo, base } = await fixture(t)
+  t.after(() => setWorktreeAddHook(null))
+  const commondir = (wording) => {
+    const err = new Error('Command failed: git worktree add: fatal: failed to read .git/worktrees/other/commondir: ' + wording)
+    err.stderr = 'fatal: failed to read .git/worktrees/other/commondir: ' + wording + '\n'
+    err.code = 128
+    return err
+  }
+  let attempts = 0
+  setWorktreeAddHook(async ({ attempt }) => {
+    attempts++
+    if (attempt < 2) throw commondir('No error')
+  })
+  await prepareWorktree(repo, join(root, 'ok'), 'ticket/test-run/Ok', base)
+  assert.equal(attempts, 3)
+  assert.deepEqual(await inspectWorktree(repo, join(root, 'ok'), 'ticket/test-run/Ok', base), { head: base, clean: true })
+
+  attempts = 0
+  setWorktreeAddHook(async () => {
+    attempts++
+    const err = new Error('Command failed: git worktree add: fatal: not a git repository')
+    err.stderr = 'fatal: not a git repository\n'
+    err.code = 128
+    throw err
+  })
+  await assert.rejects(prepareWorktree(repo, join(root, 'bad'), 'ticket/test-run/Bad', base), /not a git repository/)
+  assert.equal(attempts, 1)
+  await assert.rejects(access(join(root, 'bad')))
+
+  attempts = 0
+  setWorktreeAddHook(async () => {
+    attempts++
+    throw commondir('Undefined error: 0')
+  })
+  await assert.rejects(prepareWorktree(repo, join(root, 'giveup'), 'ticket/test-run/Giveup', base), /commondir/)
+  assert.equal(attempts, 4)
+  await assert.rejects(access(join(root, 'giveup')))
 })
 
 test('a checkout replaced by another clone after a passed identity check is still rejected', async (t) => {
