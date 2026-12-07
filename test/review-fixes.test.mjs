@@ -54,10 +54,12 @@ test('an unmatched brace is literal and later groups still expand, as in compile
 
 test('a malformed files_undeclared row is skipped instead of failing the read (C-4)', (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'dag-review-fixes-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  let db
+  t.after(() => {
+    try { db?.close() } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }) }
+  })
   const file = join(dir, 'run.sqlite')
-  const db = new RunStore(file)
-  t.after(() => db.close())
+  db = new RunStore(file)
   db.init({
     runId: 'run-1',
     repo: { root: '/work', commonDir: '/work/.git' },
@@ -69,11 +71,12 @@ test('a malformed files_undeclared row is skipped instead of failing the read (C
   })
   db.recordUndeclared('A', { sourceSha: 'one', files: ['b.js'] })
   const raw = new DatabaseSync(file)
-  raw
-    .prepare('INSERT INTO events(id,type,ticketId,attempt,message,details,createdAt) VALUES (?,?,?,?,?,?,?)')
-    .run('bad', 'files_undeclared', 'A', 1, 'bad row', 'not-json{', Date.now())
-  assert.deepEqual(latestUndeclared(raw).get('A'), { sourceSha: 'one', files: ['b.js'] })
-  raw.close()
+  try {
+    raw
+      .prepare('INSERT INTO events(id,type,ticketId,attempt,message,details,createdAt) VALUES (?,?,?,?,?,?,?)')
+      .run('bad', 'files_undeclared', 'A', 1, 'bad row', 'not-json{', Date.now())
+    assert.deepEqual(latestUndeclared(raw).get('A'), { sourceSha: 'one', files: ['b.js'] })
+  } finally { raw.close() }
 })
 
 // A fake run ledger for _repairOwner: tickets in plan order, appended batches and the approval.

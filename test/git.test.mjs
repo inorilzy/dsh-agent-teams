@@ -193,7 +193,9 @@ test('a commondir race during worktree add is retried; other errors are not', as
   await assert.rejects(access(join(root, 'giveup')))
 })
 
-test('prepareWorktree attaches a branch left behind by a failed add -b after a commondir race', async (t) => {
+// chmod cannot make a file unreadable on Windows, so the commondir race this
+// test stages never happens there.
+test('prepareWorktree attaches a branch left behind by a failed add -b after a commondir race', { skip: process.platform === 'win32' && 'chmod 000 does not block reads on Windows' }, async (t) => {
   const { root, main, repo, base } = await fixture(t)
   const commondir = join(main, '.git', 'worktrees', 'bogus', 'commondir')
   t.after(async () => {
@@ -250,8 +252,37 @@ test('a leftover worktree that holds only a .git file is cleared so the same pat
     await rm(join(admin, 'commondir'))
     throw commondir()
   })
-  await prepareWorktree(repo, wt, branch, base)
+  try {
+    await prepareWorktree(repo, wt, branch, base)
+  } catch (error) {
+    const files = await readdir(wt).catch((err) => [err.code])
+    const worktrees = await g(main, 'worktree', 'list', '--porcelain').catch((err) => err.message)
+    t.diagnostic(JSON.stringify({ files, worktrees }))
+    throw error
+  }
   assert.deepEqual(await inspectWorktree(repo, wt, branch, base), { head: base, clean: true })
+})
+
+test('commondir cleanup preserves a lone gitfile pointing outside this repository', async (t) => {
+  const { root, repo, base } = await fixture(t)
+  const other = await fixture(t)
+  const wt = join(root, 'task-A')
+  const gitfile = join(wt, '.git')
+  const branch = 'ticket/test-run/A'
+  const contents = 'gitdir: ' + join(other.main, '.git', 'worktrees', 'unknown') + '\n'
+  t.after(() => setWorktreeAddHook(null))
+  let planted = false
+  setWorktreeAddHook(async () => {
+    if (planted) return
+    planted = true
+    await mkdir(wt)
+    await writeFile(gitfile, contents)
+    const error = new Error('fatal: failed to read .git/worktrees/other/commondir: No error')
+    error.stderr = error.message
+    throw error
+  })
+  await assert.rejects(prepareWorktree(repo, wt, branch, base), /commondir/)
+  assert.equal(await readFile(gitfile, 'utf8'), contents)
 })
 
 test('a ticket worktree deleted by hand is pruned and reattached on resume', async (t) => {

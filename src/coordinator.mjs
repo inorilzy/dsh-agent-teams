@@ -1741,7 +1741,10 @@ export class Coordinator {
     this._drainOutbox(run)
     this._checkLedger(run)
     const m = run.db.meta()
-    if (m.mode !== 'active') return
+    // An in-memory halt (for example after a failed ledger write) must not
+    // keep advancing work. Housekeeping above still runs, as it does for a
+    // held run whose mode is no longer active.
+    if (m.mode !== 'active' || run.haltError) return
     if (run.db.intents().length) await this._reconcile(run)
     const rows = run.db.tickets(),
       byId = new Map(rows.map((t) => [t.id, t]))
@@ -1806,7 +1809,11 @@ export class Coordinator {
     )
     if (!submitted && !ready.length && !unverified.length && !rejected.length) return
     this._checkPolicy(run)
-    const tip = await this._trustedTip(run)
+    // Reading the integration ref costs git processes on every pump. Only the
+    // paths below that act on it need it up front; a run whose ready tickets are
+    // all waiting (full lane, backoff, preset limit) skips the read, and the
+    // ready loop reads it just before the first dispatch instead.
+    let tip = submitted || unverified.length || rejected.length ? await this._trustedTip(run) : null
     for (const t of rejected) {
       const fresh = run.db.get(t.id)
       if (fresh.status === 'SUBMITTED' && fresh.lease === t.lease && fresh.sourceSha === t.sourceSha)
@@ -1918,6 +1925,7 @@ export class Coordinator {
         this._later(run, wait)
         continue
       }
+      tip ??= await this._trustedTip(run)
       const base = old.baseSha ?? tip
       for (const dep of old.dependsOn) {
         requireValue(
