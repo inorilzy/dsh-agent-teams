@@ -1008,7 +1008,10 @@ test('a hold failure after a pump error does not surface as an unhandled rejecti
       const s = await co.status(q)
       return s.diagnostic && s
     }, 'pump error recorded on the run')
-    assert.match(held.diagnostic, /Integration ref changed outside the verified ledger/)
+    assert.match(
+      held.diagnostic,
+      /Integration ref changed outside the verified ledger.*\(ledger write failed: SQLITE_FULL: database or disk is full\)/,
+    )
     assert.ok(held.tickets.length === 2, 'the run is still attached and tickets are readable')
     await sleep(200)
     assert.deepEqual(unhandled, [])

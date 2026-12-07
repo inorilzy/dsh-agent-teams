@@ -859,12 +859,16 @@ export class Coordinator {
     this._drainOutbox(run)
   }
   // Last resort for detached job promises: a failure while recording a failure
-  // holds the run instead of surfacing as an unhandled rejection.
+  // holds the run instead of surfacing as an unhandled rejection. A ledger
+  // write error is appended to the in-memory diagnostic so the failure is
+  // visible on status, not silent.
   _holdQuietly(run, err) {
     try {
       this._hold(run, err)
-    } catch {
-      run.haltError ||= message(err)
+    } catch (holdErr) {
+      const marker = ' (ledger write failed: '
+      const base = run.haltError || message(err)
+      if (!base.includes(marker)) run.haltError = base + marker + message(holdErr) + ')'
     }
   }
   // A probe or candidate checkout that release refused stays on disk. That is
