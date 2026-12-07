@@ -413,8 +413,9 @@ export async function ownChangedFiles(repo, tipSha, sourceSha) {
   return changedFiles(repo, base, sourceSha)
 }
 
+const pinPrefix = 'refs/dsh-agent-teams/candidates/'
 function candidatePin(candidate) {
-  return 'refs/dsh-agent-teams/candidates/' + oid(candidate)
+  return pinPrefix + oid(candidate)
 }
 
 /** Full message of the precise immutable commit, including its completion metadata. */
@@ -574,7 +575,8 @@ export async function buildTrain(repo, path, oldTip, sources) {
     if (await isAncestor(repo, source, head)) {
       const error = new Error('Source ' + source + ' already belongs to the merge train base; inspect the ticket branch')
       error.sourceSha = source
-      for (const x of merges) await git(repo, 'update-ref', '-d', candidatePin(x.sha), x.sha).catch(() => {})
+      error.headSha = head
+      error.unpinFailures = await unpinAll(repo, merges)
       throw error
     }
     try {
@@ -592,8 +594,10 @@ export async function buildTrain(repo, path, oldTip, sources) {
         { cause: err },
       )
       error.sourceSha = source
-      // The merges before it will not be published from this train.
-      for (const x of merges) await git(repo, 'update-ref', '-d', candidatePin(x.sha), x.sha).catch(() => {})
+      error.headSha = head
+      // The merges before it will not be published from this train. A pin that
+      // cannot be dropped is reported on the error, never swallowed.
+      error.unpinFailures = await unpinAll(repo, merges)
       throw error
     }
     const sha = await resolveRef(wt, 'HEAD')
@@ -618,9 +622,29 @@ export async function switchCandidate(repo, path, fromSha, toSha) {
   return assertCandidate(repo, wt, to)
 }
 
-/** Drop the reachability pin of a train merge that will not be published. */
+/**
+ * Drop the reachability pin of a candidate or train merge that will not be
+ * published. Idempotent: a pin that is already gone (publication deletes it) is
+ * not an error. @returns whether a pin was deleted.
+ */
 export async function unpinCandidate(repo, sha) {
-  await git(repo, 'update-ref', '-d', candidatePin(sha), oid(sha))
+  const ref = candidatePin(sha)
+  if ((await optionalGit(repo, 'show-ref', '--verify', '--quiet', ref)) === null) return false
+  await git(repo, 'update-ref', '-d', ref, oid(sha))
+  return true
+}
+
+/** Unpin every merge, collecting failures as [{ sha, message }] so the caller can report them. */
+async function unpinAll(repo, merges) {
+  const failed = []
+  for (const x of merges) {
+    try {
+      await unpinCandidate(repo, x.sha)
+    } catch (err) {
+      failed.push({ sha: x.sha, message: String(err?.message ?? err).slice(-500) })
+    }
+  }
+  return failed
 }
 
 /**
@@ -693,7 +717,7 @@ export async function publishCandidate(repo, ref, oldTip, candidateSha) {
   try {
     await git(repo, 'update-ref', '-d', candidatePin(candidate), candidate)
   } catch {
-    /* safe to retain */
+    /* Retained pin: its commit is on the target now, and sweepCandidatePins drops it later. */
   }
   return candidate
 }
@@ -1088,6 +1112,55 @@ export async function sweepCheckouts(repo, runRoot) {
     }
   }
   if (results.some((r) => r.status === 'removed')) await git(repo, 'worktree', 'prune')
+  return results
+}
+
+/** HEAD commits of every registered worktree of the repository, main one included. */
+async function worktreeHeads(repo) {
+  const heads = new Set()
+  for (const record of (await git(repo, 'worktree', 'list', '--porcelain', '-z')).split('\0\0')) {
+    const head = record.split('\0').find((f) => f.startsWith('HEAD '))?.slice('HEAD '.length)
+    if (head && oidPattern.test(head)) heads.add(head)
+  }
+  return heads
+}
+
+/**
+ * Drop candidate pins nothing needs any more. A pin is dropped only when its
+ * commit is reachable from a branch, tag or remote ref (so no commit can be
+ * lost: an integrated candidate whose pin deletion failed at publication) and
+ * no registered worktree is checked out at it. A pin whose commit is not
+ * reachable elsewhere may be a live candidate, an open publication intent or
+ * unpublished work: it is reported and kept. Pins held by a checkout are left
+ * to that checkout's own result. Never forces.
+ * @returns [{ kind: 'pin', path: ref, status: 'removed' | 'skipped', reason? }]
+ */
+export async function sweepCandidatePins(repo) {
+  const listed = await git(repo, 'for-each-ref', '--format=%(refname) %(objectname)', pinPrefix)
+  const heads = await worktreeHeads(repo)
+  const results = []
+  for (const line of listed.split(/\r?\n/).filter(Boolean)) {
+    const [ref, sha] = line.split(' ')
+    if (ref !== pinPrefix + sha || !oidPattern.test(sha)) {
+      results.push({ kind: 'pin', path: ref, status: 'skipped', reason: 'not a pin this plugin created' })
+      continue
+    }
+    if (heads.has(sha)) continue
+    try {
+      const elsewhere = await git(
+        repo, 'for-each-ref', '--count=1', '--format=%(refname)', '--contains', sha,
+        'refs/heads', 'refs/tags', 'refs/remotes',
+      )
+      if (!elsewhere) {
+        results.push({ kind: 'pin', path: ref, status: 'skipped', reason: 'commit is not reachable from any branch or tag; kept' })
+        continue
+      }
+      await git(repo, 'update-ref', '-d', ref, sha)
+      results.push({ kind: 'pin', path: ref, status: 'removed' })
+    } catch (err) {
+      results.push({ kind: 'pin', path: ref, status: 'skipped', reason: 'refused: ' + String(err?.message ?? err).slice(-500) })
+    }
+  }
   return results
 }
 
