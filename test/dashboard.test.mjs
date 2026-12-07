@@ -421,6 +421,71 @@ test('approval route approves or discards only an attached staged run named by i
   assert.match(await refused.text(), /not waiting for approval/)
 })
 
+test('approval answers 404 for an unknown run and 409 for a detached run before it checks the chosen models', async () => {
+  resetProviderCache()
+  let route
+  const calls = []
+  let llmReads = 0
+  const key = 'b'.repeat(64)
+  const catalog = { entries: () => [{ key, file: '/runs/a/state.sqlite' }] }
+  const coordinator = {
+    runs: new Map([['/runs/a/state.sqlite', {}]]),
+    async approve(file, choices) {
+      calls.push(['approve', choices])
+      return { mode: 'active' }
+    },
+  }
+  mountApproval(
+    { connection: { fetch: { register: (r) => (route = r) } } },
+    catalog,
+    coordinator,
+    () => {
+      llmReads++
+      return llm
+    },
+  )
+  const post = (body) =>
+    route.fetch(new Request('http://localhost' + route.path, { method: 'POST', headers: approvalHeaders, body: JSON.stringify(body) }))
+  // A choice that would be refused with 400 must not hide that the run is gone.
+  const badChoices = [{ id: 'A', agent: 'docs', provider: 'acme', model: 'missing-9' }]
+  const unknown = await post({ key: 'c'.repeat(64), action: 'approve', choices: badChoices })
+  assert.equal(unknown.status, 404)
+  assert.equal(llmReads, 0, 'an unknown run never reads the model catalog')
+  coordinator.runs.clear()
+  const detached = await post({ key, action: 'approve', choices: badChoices })
+  assert.equal(detached.status, 409)
+  assert.match(await detached.text(), /captain conversation/)
+  assert.equal(llmReads, 0, 'a detached run never reads the model catalog')
+  // Once attached, the same bad choice is refused on its own merits.
+  coordinator.runs.set('/runs/a/state.sqlite', {})
+  const refused = await post({ key, action: 'approve', choices: badChoices })
+  assert.equal(refused.status, 400)
+  assert.match(await refused.text(), /missing-9/)
+  assert.deepEqual(calls, [])
+})
+
+test('approval turns an unexpected failure while checking the models into a readable 503', async () => {
+  resetProviderCache()
+  const choices = [{ id: 'A', agent: 'docs', provider: 'acme', model: 'fast-1' }]
+  for (const getLlm of [
+    () => {
+      throw new Error('host llm service is not ready')
+    },
+    () => ({ ...llm, listProviders: () => null.missing }),
+  ]) {
+    resetProviderCache()
+    const { post, calls } = approvalRoute(getLlm)
+    const response = await post({ action: 'approve', choices })
+    assert.equal(response.status, 503)
+    assert.match(response.headers.get('cache-control'), /no-store/)
+    const text = await response.text()
+    assert.match(text, /暂时无法校验所选模型/)
+    assert.match(text, /请稍后重试/)
+    assert.doesNotMatch(text, /\n\s+at /, 'no stack trace in the answer')
+    assert.deepEqual(calls, [], 'the coordinator is not reached')
+  }
+})
+
 test('approval forwards the plan revision and refuses a malformed one before the coordinator', async () => {
   resetProviderCache()
   let route

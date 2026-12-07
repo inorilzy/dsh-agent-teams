@@ -899,18 +899,22 @@ export function mountApproval(ctx, catalog, coordinator, getLlm = () => undefine
       ) {
         return new Response('Invalid approval request', { status: 400, headers: noStore })
       }
-      if (action === 'approve') {
-        try {
-          await checkChoices(choices, getLlm)
-        } catch (error) {
-          if (!(error instanceof ChoiceError)) throw error
-          return refuse(error.status, error.message)
-        }
-      }
+      // Name the run first: an unknown or detached run must answer 404/409 before
+      // any choice validation, so a bad choice never masks "this run is gone".
       const entry = catalog.entries().find((row) => row.key === key)
       if (!entry) return new Response('Unknown run', { status: 404, headers: noStore })
       if (!coordinator.runs.has(entry.file)) {
         return new Response('Open the captain conversation of this run first', { status: 409, headers: noStore })
+      }
+      if (action === 'approve') {
+        try {
+          await checkChoices(choices, getLlm)
+        } catch (error) {
+          if (error instanceof ChoiceError) return refuse(error.status, error.message)
+          // Not a refusal of the user's choices: the model catalog or host broke.
+          // Answer with readable text, never a raw stack.
+          return refuse(503, '暂时无法校验所选模型：' + (displayDiagnostic(error?.message)?.slice(0, 200) || '模型目录出错') + '。请稍后重试。')
+        }
       }
       try {
         const snapshot =
