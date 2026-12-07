@@ -1882,8 +1882,8 @@ export class Coordinator {
       run.integration = job
       job.promise = this._integrate(run, submitted, tip, job)
         .catch((err) => {
-          // A held ledger leaves the submission as it was for inspection.
-          if (err.ledger) return
+          // Cancel and shutdown leave the submission in place so restart can re-verify; a held ledger already says why.
+          if (err.ledger || job.ctrl.signal.aborted || this.stopping) return
           // A failure belongs only to the submission it tried; a newer one (same lease) stays.
           if (run.db.get(submitted.id)?.sourceSha !== submitted.sourceSha) return
           // A content conflict goes back to the ticket's own worker, a bounded number of times.
