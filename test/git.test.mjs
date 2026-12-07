@@ -193,7 +193,9 @@ test('a commondir race during worktree add is retried; other errors are not', as
   await assert.rejects(access(join(root, 'giveup')))
 })
 
-test('prepareWorktree attaches a branch left behind by a failed add -b after a commondir race', async (t) => {
+// chmod cannot make a file unreadable on Windows, so the commondir race this
+// test stages never happens there.
+test('prepareWorktree attaches a branch left behind by a failed add -b after a commondir race', { skip: process.platform === 'win32' && 'chmod 000 does not block reads on Windows' }, async (t) => {
   const { root, main, repo, base } = await fixture(t)
   const commondir = join(main, '.git', 'worktrees', 'bogus', 'commondir')
   t.after(async () => {
@@ -250,7 +252,14 @@ test('a leftover worktree that holds only a .git file is cleared so the same pat
     await rm(join(admin, 'commondir'))
     throw commondir()
   })
-  await prepareWorktree(repo, wt, branch, base)
+  try {
+    await prepareWorktree(repo, wt, branch, base)
+  } catch (error) {
+    const files = await readdir(wt).catch((err) => [err.code])
+    const worktrees = await g(main, 'worktree', 'list', '--porcelain').catch((err) => err.message)
+    t.diagnostic(JSON.stringify({ files, worktrees }))
+    throw error
+  }
   assert.deepEqual(await inspectWorktree(repo, wt, branch, base), { head: base, clean: true })
 })
 

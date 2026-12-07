@@ -119,9 +119,12 @@ test('manifest files: kept when given, omitted otherwise, repository-relative on
 
 test('RunStore keeps the latest undeclared-files note per ticket', (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'dag-overlap-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
   const db = new RunStore(join(dir, 'run.sqlite'))
-  t.after(() => db.close())
+  // Close before removing: Windows refuses to delete an open SQLite file.
+  t.after(() => {
+    db.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
   db.init({
     runId: 'run-1',
     repo: { root: '/work', commonDir: '/work/.git' },
