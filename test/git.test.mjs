@@ -254,6 +254,23 @@ test('a leftover worktree that holds only a .git file is cleared so the same pat
   assert.deepEqual(await inspectWorktree(repo, wt, branch, base), { head: base, clean: true })
 })
 
+test('a ticket worktree deleted by hand is pruned and reattached on resume', async (t) => {
+  const { root, main, repo, base } = await fixture(t)
+  const wt = join(root, 'task-A')
+  const branch = 'ticket/test-run/A'
+  await prepareWorktree(repo, wt, branch, base)
+  const tip = await finish(wt, 'A.txt', 'done\n', 'Work')
+  await rm(wt, { recursive: true, force: true })
+  const stale = await g(main, 'worktree', 'list', '--porcelain')
+  assert.match(stale, /prunable/)
+  assert.match(stale, /branch refs\/heads\/ticket\/test-run\/A/)
+  const state = await prepareWorktree(repo, wt, branch, base, { resume: true })
+  assert.deepEqual(state, { head: tip, clean: true })
+  assert.deepEqual(await inspectWorktree(repo, wt, branch, base, { resume: true }), { head: tip, clean: true })
+  assert.equal(await g(wt, 'symbolic-ref', 'HEAD'), 'refs/heads/' + branch)
+  assert.equal(await g(wt, 'rev-parse', 'HEAD'), tip)
+})
+
 test('a checkout replaced by another clone after a passed identity check is still rejected', async (t) => {
   const { root, main, repo, base } = await fixture(t)
   // Pass (and remember) the identity check first.
