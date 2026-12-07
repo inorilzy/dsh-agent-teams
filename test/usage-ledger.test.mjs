@@ -57,3 +57,25 @@ test('ledger deduplicates session settlements and accepts late usage for the his
     assert.equal(db.get('A').status, 'NEEDS_ATTENTION')
   } finally { db.close() }
 })
+
+
+test('a 33rd in-flight request evicts the oldest hanging attempt instead of dropping later usage', () => {
+  const bridge = new UsageStream(), events = []
+  const agent = { id: 'child', model: { current: () => ({ provider: 'p', model: 'm' }) } }
+  bridge.register(agent.id, (data) => events.push(data))
+  const start = (id, step) => bridge.observe(agent, { type: 'start', attemptId: id, turn: 1, step })
+  const end = (id, seq) => bridge.observe(agent, {
+    type: 'end', attemptId: id,
+    outcome: { kind: 'committed', eventType: 'assistant/attempt', seq },
+  })
+  for (let i = 0; i < 32; i++) start('hang-' + i, i + 1)
+  start('fresh', 33)
+  end('fresh', 1)
+  assert.equal(events.length, 1)
+  assert.equal(events[0].seq, 1)
+  end('hang-0', 2)
+  assert.equal(events.length, 1, 'evicted oldest attempt no longer settles')
+  end('hang-1', 3)
+  assert.equal(events.length, 2)
+  assert.equal(events[1].seq, 3)
+})
