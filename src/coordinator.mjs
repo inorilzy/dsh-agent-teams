@@ -1741,7 +1741,10 @@ export class Coordinator {
     this._drainOutbox(run)
     this._checkLedger(run)
     const m = run.db.meta()
-    if (m.mode !== 'active') return
+    // An in-memory halt (for example after a failed ledger write) must not
+    // keep advancing work. Housekeeping above still runs, as it does for a
+    // held run whose mode is no longer active.
+    if (m.mode !== 'active' || run.haltError) return
     if (run.db.intents().length) await this._reconcile(run)
     const rows = run.db.tickets(),
       byId = new Map(rows.map((t) => [t.id, t]))

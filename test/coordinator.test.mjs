@@ -1021,6 +1021,95 @@ test('a hold failure after a pump error does not surface as an unhandled rejecti
   }
 })
 
+test('a hold failure then another wake does not pump', { timeout: limit(60000) }, async (t) => {
+  const cwd = await repo(t)
+  const worker = gate()
+  const launched = []
+  const co = new Coordinator({
+    maxWorkers: 1,
+    checks: noopChecks,
+    autoCleanup: false,
+    launch: async (job) => {
+      launched.push(job.ticketId)
+      return {
+        dispose: async () => {},
+        result: (async () => {
+          await worker.wait
+          return { ok: true }
+        })(),
+      }
+    },
+  })
+  const q = { cwd, parentId: 'captain', runId: 'halt-pump' }
+  let reopened
+  try {
+    await co.start({
+      ...q,
+      manifest: { spec_id: 'halt-pump', tickets: [ticket('A'), ticket('B')] },
+    })
+    const run = [...co.runs.values()][0]
+    await until(() => run.work.size === 1 && launched.length === 1, 'worker running')
+    assert.deepEqual(launched, ['A'])
+    const tip = await git(cwd, 'rev-parse', 'refs/heads/integration/halt-pump')
+    run.db.hold = () => {
+      throw new Error('SQLITE_FULL: database or disk is full')
+    }
+    const foreign = await git(cwd, 'commit-tree', '-m', 'x', 'HEAD^{tree}')
+    await git(cwd, 'update-ref', 'refs/heads/integration/halt-pump', foreign)
+    co._wake(run)
+    if (run.pump) await run.pump
+    const held = await until(async () => {
+      const s = await co.status(q)
+      return s.diagnostic && s
+    }, 'pump error recorded on the run')
+    assert.match(
+      held.diagnostic,
+      /Integration ref changed outside the verified ledger.*\(ledger write failed: SQLITE_FULL: database or disk is full\)/,
+    )
+    assert.equal(held.mode, 'active', 'ledger write failed, so the run stays active on disk')
+    assert.equal(held.tickets.find((row) => row.id === 'B').status, 'PENDING')
+    assert.ok(run.haltError)
+
+    // Restore the tip and raise the cap so a subsequent pump would otherwise claim B.
+    await git(cwd, 'update-ref', 'refs/heads/integration/halt-pump', tip)
+    co.maxWorkers = 2
+    run.limit = 2
+    let claims = 0
+    const claim = run.db.claim.bind(run.db)
+    run.db.claim = (...args) => {
+      claims++
+      return claim(...args)
+    }
+    co._wake(run)
+    if (run.pump) await run.pump
+    await sleep(200)
+    assert.equal(claims, 0, 'no new ticket was claimed')
+    assert.deepEqual(launched, ['A'], 'no new worker launched')
+    assert.equal(run.work.size, 1)
+    const after = await co.status(q)
+    assert.equal(after.tickets.find((row) => row.id === 'B').status, 'PENDING')
+    assert.equal(after.diagnostic, held.diagnostic)
+    assert.ok(run.haltError)
+
+    // A fresh process has no in-memory haltError and recovers from the still-active ledger.
+    await co.close()
+    reopened = new Coordinator({
+      maxWorkers: 2,
+      checks: noopChecks,
+      autoCleanup: false,
+      launch: async () => ({ dispose: async () => {}, result: new Promise(() => {}) }),
+    })
+    const loaded = await reopened.status(q)
+    const fresh = [...reopened.runs.values()][0]
+    assert.equal(fresh.haltError, '')
+    assert.equal(loaded.mode, 'active')
+  } finally {
+    worker.release()
+    await co.close()
+    await reopened?.close()
+  }
+})
+
 const exists = (path) =>
   readFile(path).then(
     () => true,
