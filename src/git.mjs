@@ -758,11 +758,95 @@ async function packageRoots(wt, dirs) {
 }
 
 /**
+ * Ignored output dirs that may hide credentials (build/.env) because git status
+ * --ignored=matching reports only the directory. Cache dirs are not expanded:
+ * a real node_modules can have 10^5 files (listing them overflows the plugin's
+ * 8 MiB git buffer) and routinely contains package fixtures named .env or .pem,
+ * which would block cleanup of almost every JavaScript worktree.
+ */
+function shouldInspectIgnoredDir(entry, isPackageRoot) {
+  if (!entry.endsWith('/')) return false
+  const { dirs } = entrySegments(entry)
+  if (dirs.some((s) => cacheDirs.has(s) || s.endsWith('.egg-info'))) return false
+  return dirs.some((s, i) => outputDirs.has(s) && (i === 0 || isPackageRoot(dirs.slice(0, i).join('/'))))
+}
+
+function repoRelative(dir) {
+  if (typeof dir !== 'string') return null
+  const rel = dir.replace(/\/+$/, '')
+  if (!rel || isAbsolute(rel) || rel.startsWith('-') || rel.split('/').some((s) => s === '' || s === '.' || s === '..'))
+    return null
+  return rel
+}
+
+/** Sensitive-named entries under dir, without following symlinks or entering cache dirs. */
+async function sensitiveNamesUnder(wt, dirEntry) {
+  const rel = repoRelative(dirEntry)
+  if (!rel) return []
+  const start = join(wt, ...rel.split('/'))
+  const st = await exists(start)
+  if (!st || st.isSymbolicLink() || !st.isDirectory()) return []
+  const found = []
+  async function walk(abs, prefix) {
+    let entries
+    try {
+      entries = await readdir(abs, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const ent of entries) {
+      if (ent.name === '.' || ent.name === '..' || /[\0/\\]/.test(ent.name)) continue
+      if (cacheDirs.has(ent.name) || ent.name.endsWith('.egg-info')) continue
+      const next = prefix + '/' + ent.name
+      if (ent.isSymbolicLink() || ent.isFile()) {
+        if (sensitiveFile.test(ent.name)) found.push(next)
+        continue
+      }
+      if (ent.isDirectory()) await walk(join(abs, ent.name), next)
+    }
+  }
+  await walk(start, rel)
+  return found
+}
+
+/**
+ * Ignored credential files inside a regenerable output directory. ls-files
+ * confirms they are ignored (nested .gitignore and negations) without
+ * listing the whole tree; the walk never follows symlinks or leaves wt.
+ */
+async function ignoredSensitiveInDir(wt, dirEntry) {
+  const candidates = await sensitiveNamesUnder(wt, dirEntry)
+  if (!candidates.length) return []
+  const confirmed = []
+  try {
+    for (let i = 0; i < candidates.length; i += 100) {
+      const listed = await git(
+        wt,
+        'ls-files',
+        '--others',
+        '--ignored',
+        '--exclude-standard',
+        '-z',
+        '--',
+        ...candidates.slice(i, i + 100),
+      )
+      confirmed.push(...listed.split('\0').filter(Boolean))
+    }
+    return confirmed
+  } catch {
+    // If Git cannot say, keep the worktree rather than delete credentials.
+    return candidates
+  }
+}
+
+/**
  * Why a worktree must stay, or null when nothing local would be lost. A plain
  * git worktree remove deletes ignored files without complaint, and user config
  * can hide untracked files or submodule changes, so every option is explicit.
  * Ignored build and cache output (isRegenerable) is not local data and does
- * not block; git worktree remove deletes it with the worktree.
+ * not block; git worktree remove deletes it with the worktree. A regenerable
+ * output directory (build/, dist/, target/, coverage/) is still inspected for
+ * ignored credential files, which do block.
  */
 async function localFilesReason(wt) {
   const status = await git(
@@ -780,10 +864,15 @@ async function localFilesReason(wt) {
   const entries = status.split('\0').filter(Boolean)
   const ignoredNames = entries.filter((e) => e.startsWith('!!')).map((e) => e.slice(3))
   const roots = await packageRoots(wt, [...new Set(ignoredNames.flatMap(packageRootCandidates))])
+  const isPackageRoot = (dir) => roots.has(dir)
   for (const entry of entries) {
     const code = entry.slice(0, 2)
     const name = entry.slice(3)
-    if (code === '!!' && isRegenerable(name, (dir) => roots.has(dir))) continue
+    if (code === '!!' && isRegenerable(name, isPackageRoot)) {
+      if (shouldInspectIgnoredDir(name, isPackageRoot))
+        kinds.ignored.push(...(await ignoredSensitiveInDir(wt, name)))
+      continue
+    }
     kinds[code === '!!' ? 'ignored' : code === '??' ? 'untracked' : 'tracked changes'].push(name)
   }
   // Names only, bounded, and quoted so a hostile file name stays one inert token in the diagnostic.

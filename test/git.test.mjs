@@ -452,6 +452,40 @@ test('cleanup keeps a worktree whose ignored output holds credentials or sits ou
   await assert.rejects(access(slot('cleanOutput')))
 })
 
+test('cleanup inspects an ignored output directory for credentials before deleting it', async (t) => {
+  const { root, repo, base } = await fixture(t)
+  await initIntegration(repo, target, base)
+  const owned = join(root, 'worktrees')
+  const slot = (id) => join(owned, 'tickets', id)
+  const branch = (id) => 'ticket/test-run/' + id
+  const ids = ['secretInBuild', 'plainBuild']
+  const tips = []
+  for (const id of ids) {
+    await prepareWorktree(repo, slot(id), branch(id), base)
+    await finish(slot(id), '.gitignore', 'build/\n', 'Ignore the whole build directory ' + id)
+    tips.push(await finish(slot(id), id + '.txt', id, 'Finish ' + id))
+  }
+  await land(repo, root, tips)
+  const request = (id) => ({ path: slot(id), branch: branch(id), target, baseRef: 'main', root: owned })
+  const put = async (id, file, data) => {
+    await mkdir(join(slot(id), file, '..'), { recursive: true })
+    await writeFile(join(slot(id), file), data)
+  }
+  await put('secretInBuild', 'build/out.js', 'bundle')
+  await put('secretInBuild', 'build/.env', 'keep me')
+  await put('plainBuild', 'build/out.js', 'bundle')
+
+  const kept = await cleanupWorktree(repo, request('secretInBuild'))
+  assert.equal(kept.status, 'skipped')
+  assert.match(kept.reason, /ignored: "build\/\.env"/)
+  assert.equal(await readFile(join(slot('secretInBuild'), 'build/.env'), 'utf8'), 'keep me')
+  assert.equal(await readFile(join(slot('secretInBuild'), 'build/out.js'), 'utf8'), 'bundle')
+
+  assert.deepEqual(await cleanupWorktree(repo, request('plainBuild')), { status: 'cleaned' })
+  await assert.rejects(access(slot('plainBuild')))
+})
+
+
 test('cleanup refuses the integration branch, the base branch, foreign checkouts and paths outside its root', async (t) => {
   const { root, repo, base, main } = await fixture(t)
   await initIntegration(repo, target, base)
