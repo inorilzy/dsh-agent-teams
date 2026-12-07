@@ -263,6 +263,28 @@ test('a leftover worktree that holds only a .git file is cleared so the same pat
   assert.deepEqual(await inspectWorktree(repo, wt, branch, base), { head: base, clean: true })
 })
 
+test('commondir cleanup preserves a lone gitfile pointing outside this repository', async (t) => {
+  const { root, repo, base } = await fixture(t)
+  const other = await fixture(t)
+  const wt = join(root, 'task-A')
+  const gitfile = join(wt, '.git')
+  const branch = 'ticket/test-run/A'
+  const contents = 'gitdir: ' + join(other.main, '.git', 'worktrees', 'unknown') + '\n'
+  t.after(() => setWorktreeAddHook(null))
+  let planted = false
+  setWorktreeAddHook(async () => {
+    if (planted) return
+    planted = true
+    await mkdir(wt)
+    await writeFile(gitfile, contents)
+    const error = new Error('fatal: failed to read .git/worktrees/other/commondir: No error')
+    error.stderr = error.message
+    throw error
+  })
+  await assert.rejects(prepareWorktree(repo, wt, branch, base), /commondir/)
+  assert.equal(await readFile(gitfile, 'utf8'), contents)
+})
+
 test('a ticket worktree deleted by hand is pruned and reattached on resume', async (t) => {
   const { root, main, repo, base } = await fixture(t)
   const wt = join(root, 'task-A')
