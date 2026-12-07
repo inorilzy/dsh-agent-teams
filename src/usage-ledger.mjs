@@ -64,7 +64,10 @@ export class UsageStream {
       const record = this.#callbacks.get(agent.id)
       if (!record || !count(frame.turn) || !count(frame.step)) return
       if (!attempts) this.#attempts.set(agent, attempts = new Map())
-      if (attempts.has(frame.attemptId) || attempts.size >= 32) return
+      if (attempts.has(frame.attemptId)) return
+      // 宿主若不对中止/出错的流发 end，悬挂条目会占满 32 个槽。淘汰最旧的一条，而不是拒收之后所有用量。
+      if (attempts.size >= 32) attempts.delete(attempts.keys().next().value)
+
       let route
       const selected = this.#routes.get(agent)
       if (selected?.turn === frame.turn && selected?.step === frame.step) route = selected.route
