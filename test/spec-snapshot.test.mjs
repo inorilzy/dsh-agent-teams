@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { importTickets, mergeImportedManifest } from '../src/tracker.mjs'
 import { normalizeManifest, RunStore } from '../src/store.mjs'
-import { captureSpecSnapshot, manifestReplayKey, specSnapshotPrompt } from '../src/spec-snapshot.mjs'
+import { captureSpecSnapshot, fitSpecBody, manifestReplayKey, specSnapshotPrompt } from '../src/spec-snapshot.mjs'
 
 test('local spec is frozen once per run and can be read from a reopened ledger', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'dag-spec-snapshot-'))
@@ -67,4 +67,52 @@ test('snapshots reject tampering and bound size; old manifests have no synthesiz
   assert.throws(() => normalizeManifest({ ...base, spec_snapshot: { ...snapshot, body: 'tampered' } }), /does not match/)
   assert.throws(() => captureSpecSnapshot('spec.md', '✓'.repeat(23000)), /64 KiB/)
   assert.equal(Object.hasOwn(normalizeManifest(base), 'specSnapshot'), false)
+})
+
+test('fitSpecBody leaves limit-sized text alone and truncates on a character boundary with a notice', () => {
+  const exact = 'a'.repeat(64 * 1024)
+  assert.deepEqual(fitSpecBody(exact), { body: exact, truncated: false, originalBytes: 64 * 1024 })
+  for (const unit of ['汉', '✓', 'a', '😀']) {
+    const text = unit.repeat(Math.ceil(70000 / Buffer.byteLength(unit, 'utf8')))
+    const fit = fitSpecBody(text)
+    assert.equal(fit.truncated, true)
+    assert.equal(fit.originalBytes, Buffer.byteLength(text, 'utf8'))
+    assert.ok(Buffer.byteLength(fit.body, 'utf8') <= 64 * 1024)
+    assert.equal(fit.body.includes('\uFFFD'), false)
+    assert.match(fit.body, /spec truncated by the plugin: kept the first \d+ of \d+ UTF-8 bytes/)
+    assert.doesNotThrow(() => captureSpecSnapshot('spec.md', fit.body))
+  }
+})
+
+test('importing a spec over 64 KiB (Chinese text) succeeds with a warning and a marked snapshot', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'dag-spec-big-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const big = '# 大需求\n\n' + '需求说明。'.repeat(8000)
+  assert.ok(Buffer.byteLength(big, 'utf8') > 64 * 1024)
+  await mkdir(join(dir, '.scratch', 'big', 'issues'), { recursive: true })
+  await writeFile(join(dir, '.scratch', 'big', 'spec.md'), big)
+  await writeFile(join(dir, '.scratch', 'big', 'issues', '01-a.md'),
+    '# 01: A\n\n**What to build:** A\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n')
+  const out = await importTickets({ cwd: dir, spec: '.scratch/big' })
+  const snap = out.manifest.spec_snapshot
+  assert.ok(Buffer.byteLength(snap.body, 'utf8') <= 64 * 1024)
+  assert.ok(snap.body.startsWith('# 大需求'))
+  assert.match(snap.body, /spec truncated by the plugin/)
+  assert.ok(out.warnings.some((w) => /over the 64 KiB snapshot limit/.test(w)))
+  assert.doesNotThrow(() => normalizeManifest(out.manifest))
+  const small = await (async () => { await writeFile(join(dir, '.scratch', 'big', 'spec.md'), '# 小\n\nok'); return importTickets({ cwd: dir, spec: '.scratch/big' }) })()
+  assert.equal(small.manifest.spec_snapshot.body, '# 小\n\nok')
+  assert.equal(small.warnings.some((w) => /64 KiB/.test(w)), false)
+})
+
+test('GitHub import of an oversized issue body no longer fails', async () => {
+  const body = '需'.repeat(30000)
+  const out = await importTickets({ cwd: '.', spec: 'https://github.com/o/r/issues/1',
+    gh: async (_cwd, args) => {
+      if (args.at(-1).includes('sub_issues')) return [[{ number: 2, state: 'open', title: 'Task' }]]
+      if (args.at(-1).includes('blocked_by')) return []
+      return { number: 1, title: 'Spec', body }
+    } })
+  assert.match(out.manifest.spec_snapshot.body, /spec truncated by the plugin/)
+  assert.ok(out.warnings.some((w) => /64 KiB/.test(w)))
 })
