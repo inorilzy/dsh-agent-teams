@@ -110,7 +110,9 @@ test('single-ticket stop revokes before dispose, settles a never-ending result, 
   const q = await fixture(t)
   const late = gate(), jobs = []
   let co
-  co = new Coordinator({ autoCleanup: false, workerStopTimeoutMs: 100, notify: async () => true,
+  // This is the confirmed-stop case: the disposal checks authorization through
+  // real Git processes. Use the production stop budget, not a 100 ms race.
+  co = new Coordinator({ autoCleanup: false, notify: async () => true,
     launch: async (job) => {
       jobs.push(job)
       if (job.ticketId === 'A' && job.attempt === 1) return {
@@ -122,11 +124,13 @@ test('single-ticket stop revokes before dispose, settles a never-ending result, 
   })
   try {
     await co.start({ ...q, manifest: plan(['A', 'B']) })
-    await until(() => jobs.length === 1, 'first worker')
+    const run = [...co.runs.values()][0]
+    await until(() => run.work.get('A')?.handle, 'first worker attached')
+    assert.equal(jobs.length, 1)
     const stopped = await co.stop({ ...q, id: 'A' })
     assert.equal(stopped.mode, 'active')
     assert.equal(stopped.tickets[0].status, 'NEEDS_ATTENTION')
-    assert.ok(stopped.tickets[0].workerLifecycle.stoppedAt)
+    assert.ok(stopped.tickets[0].workerLifecycle.stoppedAt, stopped.tickets[0].workerLifecycle.stopError ?? 'stop was not confirmed')
     await until(async () => (await co.status(q)).tickets[1].status === 'INTEGRATED', 'other ticket integrates')
     const old = jobs[0]
     await co.retry({ ...q, id: 'A' })
@@ -134,7 +138,6 @@ test('single-ticket stop revokes before dispose, settles a never-ending result, 
     const done = await until(async () => { const s = await co.status(q); return s.complete && s }, 'retry completes')
     assert.equal(done.tickets[0].attempt, 2)
     assert.equal(jobs.find((j) => j.ticketId === 'A' && j.attempt === 2).cwd, old.cwd)
-    const run = [...co.runs.values()][0]
     assert.equal(run.db.events().filter((e) => e.type === 'submitted' && e.ticketId === 'A' && e.attempt === 1).length, 0)
   } finally { late.resolve({ ok: false }); await co.close() }
 })
