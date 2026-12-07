@@ -195,10 +195,18 @@ export class ModelFallbackController {
         ? `[Automatic model fallback: ${fromLabel} failed (${sw.reason}). Switched to ${toLabel}.]\n\n${state.initialPromptText}`
         : `[Automatic model fallback: ${fromLabel} failed (${sw.reason}). Switched to ${toLabel}. Continue from the conversation history above and complete the pending task.]`
 
+    // 先 select 成功再推进 index / 记 switches，避免切换失败时静默跳过一条备用路线。
+    try {
+      agent.model.select(selection)
+    } catch (err) {
+      this.logger?.warn?.(
+        `dsh-agent-teams: failed to switch fallback model for ${state.label || agent.id}: ${String(err).slice(0, 300)}`,
+      )
+      return
+    }
     state.index = sw.nextIndex
     state.switches.push({ from: fromLabel, to: toLabel, reason: sw.reason, at: Date.now() })
     try {
-      agent.model.select(selection)
       agent.followup(
         this.createUserMessage({
           content: [{ type: 'text', text: resumeText }],
