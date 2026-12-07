@@ -564,3 +564,35 @@ test('a fallback route that only names a model inherits the current provider', (
   ctrl.onStatus({ agent, status: 'idle' })
   assert.deepEqual(selected[1], { provider: 'q', model: 'm3' })
 })
+
+
+test('a pending fallback is dropped if the agent starts running again before idle', () => {
+  const ctrl = new ModelFallbackController({ createUserMessage: (v) => v })
+  ctrl.register('c1', { routes: [
+    { provider: 'p', model: 'm1' },
+    { provider: 'p', model: 'm2' },
+  ] })
+  let cur = { provider: 'p', model: 'm1' }
+  const selected = []
+  const followups = []
+  const agent = {
+    id: 'c1',
+    model: { current: () => cur, select: (next) => { cur = next; selected.push(next) } },
+    followup: (msg) => followups.push(msg),
+  }
+  const err = Object.assign(new Error('rate limited'), { name: 'LlmError' })
+  ctrl.onError({ agent, turn: 1, step: 1, error: err })
+  assert.ok(ctrl.get('c1').pendingSwitch)
+  ctrl.onStatus({ agent, status: 'running' })
+  assert.equal(ctrl.get('c1').pendingSwitch, null)
+  ctrl.onStatus({ agent, status: 'idle' })
+  assert.deepEqual(selected, [])
+  assert.equal(followups.length, 0)
+  assert.equal(ctrl.get('c1').index, 0)
+
+  // A later real failure still switches on the immediate idle.
+  ctrl.onError({ agent, turn: 2, step: 1, error: err })
+  ctrl.onStatus({ agent, status: 'idle' })
+  assert.deepEqual(selected, [{ provider: 'p', model: 'm2' }])
+  assert.equal(followups.length, 1)
+})
