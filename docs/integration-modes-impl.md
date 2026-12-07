@@ -25,7 +25,7 @@
 **F：按改动文件选测试**
 
 - `src/selection.mjs`（纯函数）：
-  - `globToRegExp(glob)`：支持 `**`、`*`、`?`、`{a,b}`（可嵌套），分隔符 `/`；`**/` 也匹配零层目录；不带 `/` 的 glob 只匹配根目录。没有用 `path.matchesGlob`（Node 22 上有实验特性告警）。
+  - `compileGlob(glob)`：返回 `(path) => boolean` 的匹配函数（NFA 模拟，O(路径长度 × glob 长度)，无回溯，只限制 glob 长度 ≤ 200）；支持 `**`、`*`、`?`、`{a,b}`（可嵌套），分隔符 `/`；`**/` 也匹配零层目录；不带 `/` 的 glob 只匹配根目录。没有用 `path.matchesGlob`（Node 22 上有实验特性告警）。
   - `selectChecks(checkIds, checkMeta, changedFiles)` → `{ run, skipped, fallback }`：changedFiles 为 null 或空 → 全部运行，`fallback: 'no-diff'`；无 files 的 check 总是运行；声明了 files 的 check 只在有改动文件匹配时运行；所有 check 都声明了 files 且有改动文件无人认领 → 全部运行，`fallback: 'unclaimed:<file>'`；保持原顺序。
 - `src/git.mjs`：`changedFiles(repo, fromSha, toSha)` = `git diff --name-only --no-renames -z from to --`。
 - `src/coordinator.mjs`：新方法 `_selectChecks(run, ticketId|null, stage, checkIds, fromSha, toSha)`。冻结配置未开启时原样返回 checkIds、不写任何事件；开启时求 diff（出错为 null）、调用 `selectChecks`、写 `checks_selected` 事件、返回要跑的 ID。`_integrate` 在 `buildCandidate` 之后用 `(tip, candidate)` 调用它，只跑返回的命令，`recordVerifyStart` 记录实际要跑的 ID。
@@ -91,7 +91,7 @@ F 只少跑一次 slow（工单 D 只改 docs/），其余工单都改 `src/**` 
 ### 后续阶段可复用的接口
 
 - 配置/清单：`INTEGRATION_MODES`、`IMPLEMENTED_MODES`（加入新模式即放行）、`integrationOf(manifest)`、`manifest.checkMeta`；`normalizeIntegration` 内加 `trainSize`、`maxFinalRepairs` 字段即可冻结。
-- 选择：`selectChecks`、`globToRegExp`、`git.changedFiles`、`Coordinator#_selectChecks(run, id|null, stage, checkIds, from, to)`。
+- 选择：`selectChecks`、`compileGlob`、`git.changedFiles`、`Coordinator#_selectChecks(run, id|null, stage, checkIds, from, to)`。
 - 事件：`checks_selected {stage, run, skipped, fallback, changed}`、`check_finished` 的可选 `stage`（`lane`/`worker`/`final`/`bisect`/`train`）与 ticketId 为 null 的运行级写法：`store.recordCheck(null, { checkId, ms, ok, stage })`、`store.recordSelection(null, details)`。
 - 计时：`totals.skippedChecks`、`finalVerifyMs`、`workerVerifyMs`，运行级检查已计入 `checkRuns`/`verifyMs`。
 - 模拟：`benchmarks/simulate.mjs` 的 `CONFIGS` 对象（加 `a: { title, settings: { integrationMode: 'end' } }` 等）；`logicBugReport` 已识别 stage 为 final/worker/train 的失败和事件 details 中的 `culprit`、`check_requeued`；`finished()` 判定 run_completed 在最后一次 integrated 之后，适用于 end 类模式；脚本 worker 对不在工单表里的 `fix-*` 工单直接修复。

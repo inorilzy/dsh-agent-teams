@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { normalizeFallbackModels } from './agents.mjs'
-import { globToRegExp } from './selection.mjs'
+import { compileGlob } from './selection.mjs'
 import { decodeWorkerReport, normalizeWorkerReport } from './handoffs.mjs'
 import { readWorkerLifecycles } from './lifecycle.mjs'
 import { dispatchForTicket, dispatchPhases, latestDispatches } from './dispatch.mjs'
@@ -186,7 +186,15 @@ function fileGlob(value, field) {
   const parts = value.split('/')
   if (value.startsWith('/') || value.includes('\\') || parts.some((p) => p === '' || p === '.' || p === '..'))
     throw new TypeError(field + ' must hold repository-relative paths or globs: ' + value)
-  globToRegExp(value)
+  try {
+    compileGlob(value)
+  } catch (err) {
+    if (err instanceof TypeError && /at most \d+ characters/.test(err.message)) {
+      const shown = value.length > 40 ? value.slice(0, 40) + '…' : value
+      throw new TypeError(field + ': ' + err.message + ' (' + shown + ')')
+    }
+    throw err
+  }
   return value
 }
 
