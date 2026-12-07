@@ -3108,3 +3108,112 @@ test('the top warning keeps every root reachable when a failed check and another
   assert.equal(host.sets.findLast(s => typeof s === 'function')(null).id, 'B')
   assert.equal(host.posts.length, 0)
 })
+
+// The model catalog read behind the config page and the plan review: it times
+// out, says so in Chinese with a retry button, and the retry reads again.
+const flush = async () => {
+  for (let i = 0; i < 10; i++) await Promise.resolve()
+}
+const catalogResponse = (body) => ({ ok: true, status: 200, json: async () => body })
+const presetConfig = {
+  status: 'ready',
+  revision: 1,
+  writable: true,
+  value: { agents: { docs: { instructions: 'Docs.', provider: '', model: '', reasoningEffort: '', maxConcurrent: 0 } } },
+}
+// AgentsPage state, then Editor: edit, notice, busy, model catalog, open rows.
+const configSeeds = (state) => [presetConfig, null, null, false, state, new Set()]
+
+test('config page gives up on a model catalog read that never answers and shows a retry button', async () => {
+  const host = loadHost([], { config: presetConfig })
+  host.renderSlot('plugins.bundle.config', {})
+  assert.deepEqual(host.urls, ['api/agent-teams.models'])
+  const limit = host.pending().filter((t) => t.ms >= 10000 && t.ms <= 15000)
+  assert.equal(limit.length, 1, 'one 10-15 second limit on the read')
+  host.fire(limit[0])
+  assert.deepEqual(JSON.parse(JSON.stringify(host.sets.at(-1))), { error: true, timeout: true })
+
+  const page = loadHost(configSeeds({ error: true, timeout: true }), { config: presetConfig }).renderSlot(
+    'plugins.bundle.config',
+    {},
+  )
+  const alert = find(page, (n) => n.props.className === 'dtd-alert' && /读取超时/.test(text(n)))
+  assert.ok(alert, 'a timeout is named as one')
+  assert.ok(find(alert, (n) => n.type === 'button' && text(n) === '重试'))
+})
+
+test('retry on the config page asks for the catalog again and shows the models that come back', async () => {
+  let reads = 0
+  const host = loadHost(configSeeds({ error: true }), {
+    config: presetConfig,
+    respond: () => (++reads === 1 ? Promise.reject(new Error('offline')) : Promise.resolve(catalogResponse(catalog))),
+  })
+  const page = host.renderSlot('plugins.bundle.config', {})
+  await flush()
+  assert.deepEqual(JSON.parse(JSON.stringify(host.sets.at(-1))), { error: true }, 'the first read failed')
+  const alert = find(page, (n) => n.props.className === 'dtd-alert' && /模型列表暂不可用/.test(text(n)))
+  const retry = find(alert, (n) => n.type === 'button' && text(n) === '重试')
+  retry.props.onClick()
+  assert.equal(host.urls.length, 2, 'the retry reads the catalog again')
+  assert.equal(host.sets.at(-1), null, 'and shows the loading state while it waits')
+  await flush()
+  assert.deepEqual(JSON.parse(JSON.stringify(host.sets.at(-1))), catalog)
+})
+
+test('a catalog read left behind by a timeout, a retry or leaving the page cannot overwrite newer state', async () => {
+  const late = []
+  const host = loadHost(configSeeds(null), {
+    config: presetConfig,
+    respond: () => new Promise((resolve) => late.push(resolve)),
+  })
+  host.renderSlot('plugins.bundle.config', {})
+  const timer = host.pending().find((t) => t.ms >= 10000 && t.ms <= 15000)
+  host.fire(timer)
+  const setsAfterTimeout = host.sets.length
+  late[0](catalogResponse(catalog))
+  await flush()
+  assert.equal(host.sets.length, setsAfterTimeout, 'the answer that arrives after the timeout is dropped')
+
+  const gone = loadHost(configSeeds(null), {
+    config: presetConfig,
+    respond: () => new Promise((resolve) => late.push(resolve)),
+  })
+  gone.renderSlot('plugins.bundle.config', {})
+  for (const cleanup of gone.cleanups) cleanup()
+  const before = gone.sets.length
+  late.at(-1)(catalogResponse(catalog))
+  await flush()
+  assert.equal(gone.sets.length, before, 'nothing is set after the page is left')
+
+  // A read the user retried past is dropped; only the newest answer is shown.
+  const reads = []
+  const retried = loadHost(configSeeds({ error: true }), {
+    config: presetConfig,
+    respond: () => new Promise((resolve) => reads.push(resolve)),
+  })
+  const page = retried.renderSlot('plugins.bundle.config', {})
+  find(page, (n) => n.type === 'button' && text(n) === '重试').props.onClick()
+  assert.equal(reads.length, 2)
+  const older = { providers: [], failures: ['old'] }
+  reads[0](catalogResponse(older))
+  await flush()
+  assert.ok(!retried.sets.some((s) => s?.failures?.[0] === 'old'), 'the superseded read is ignored')
+  reads[1](catalogResponse(catalog))
+  await flush()
+  assert.deepEqual(JSON.parse(JSON.stringify(retried.sets.at(-1))), catalog)
+})
+
+test('plan review shows the same retry button when the model catalog is unavailable', () => {
+  const selected = reviewRun()
+  const seeds = changedPlanSeeds(selected, { pinned: selected.revision, pinnedIds: selected.tickets.map((t) => t.id) })
+  seeds[6] = { error: true, timeout: true }
+  const host = loadHost(seeds)
+  const pane = host.renderSlot('sidebar.right.pane.tab', { sessionId: 'session-captain' })
+  const review = find(pane, (n) => n.props['data-dag-review'] !== undefined)
+  const alert = find(review, (n) => n.props.className === 'dtd-alert' && /模型列表读取超时/.test(text(n)))
+  assert.ok(alert)
+  const retry = find(alert, (n) => n.type === 'button' && text(n) === '重试')
+  const before = host.urls.filter((u) => u === 'api/agent-teams.models').length
+  retry.props.onClick()
+  assert.equal(host.urls.filter((u) => u === 'api/agent-teams.models').length, before + 1)
+})

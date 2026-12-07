@@ -1,4 +1,5 @@
-import test from 'node:test'
+import { beforeEach, describe, test } from 'node:test'
+import { resetProviderCache } from '../src/dashboard.mjs'
 import assert from 'node:assert/strict'
 import { registerHooks } from 'node:module'
 
@@ -121,7 +122,10 @@ function harness({ agents, llm, parentOptions } = {}) {
   }
 }
 
-test('dag_preset_subagent injects preset instructions, passes flat 0.2.2 startActivation spec, and returns effective route', async () => {
+describe('preset subagent', { concurrency: 1 }, () => {
+  beforeEach(resetProviderCache)
+
+  test('dag_preset_subagent injects preset instructions, passes flat 0.2.2 startActivation spec, and returns effective route', async () => {
   const llm = mockLlm({
     acme: {
       'reasoner-1': ['low', 'medium', 'high'],
@@ -561,4 +565,5 @@ test('only investigation tools work before DAG submission; accepted plans close 
   assert.equal((await authorize({ agent: investigation, name: 'read' }, next)).kind, 'deny')
   assert.equal((await authorize({ agent: h.root, name: 'read' }, next)).kind, 'allow')
   await h.close()
+})
 })
