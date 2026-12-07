@@ -970,6 +970,57 @@ test('a ledger error while recording a worker or merge failure holds the run wit
   }
 })
 
+test('a hold failure after a pump error does not surface as an unhandled rejection', { timeout: limit(60000) }, async (t) => {
+  const cwd = await repo(t)
+  const unhandled = []
+  const record = (err) => unhandled.push(err)
+  process.on('unhandledRejection', record)
+  t.after(() => process.off('unhandledRejection', record))
+  const worker = gate()
+  const co = new Coordinator({
+    maxWorkers: 1,
+    checks: noopChecks,
+    autoCleanup: false,
+    launch: async () => ({
+      dispose: async () => {},
+      result: (async () => {
+        await worker.wait
+        return { ok: true }
+      })(),
+    }),
+  })
+  const q = { cwd, parentId: 'captain', runId: 'wk' }
+  try {
+    await co.start({
+      ...q,
+      manifest: { spec_id: 'wk', tickets: [ticket('A'), ticket('B')] },
+    })
+    const run = [...co.runs.values()][0]
+    await until(() => run.work.size === 1, 'worker running')
+    // The next pump still has a ready ticket, so it will call _trustedTip.
+    run.db.hold = () => {
+      throw new Error('SQLITE_FULL: database or disk is full')
+    }
+    const foreign = await git(cwd, 'commit-tree', '-m', 'x', 'HEAD^{tree}')
+    await git(cwd, 'update-ref', 'refs/heads/integration/wk', foreign)
+    co._wake(run)
+    const held = await until(async () => {
+      const s = await co.status(q)
+      return s.diagnostic && s
+    }, 'pump error recorded on the run')
+    assert.match(
+      held.diagnostic,
+      /Integration ref changed outside the verified ledger.*\(ledger write failed: SQLITE_FULL: database or disk is full\)/,
+    )
+    assert.ok(held.tickets.length === 2, 'the run is still attached and tickets are readable')
+    await sleep(200)
+    assert.deepEqual(unhandled, [])
+  } finally {
+    worker.release()
+    await co.close()
+  }
+})
+
 const exists = (path) =>
   readFile(path).then(
     () => true,
@@ -2050,3 +2101,63 @@ test('workflow stages: eight workers keep advancing until the only path needs at
     assert.equal(diag().length,1)
   } finally { failRoot.release(); unblock.release(); await co.close() }
 })
+
+test(
+  'closing the host during a lane check leaves the ticket submitted and restart re-verifies without relaunching the worker',
+  { timeout: limit(120000) },
+  async (t) => {
+    const cwd = await repo(t)
+    const gate = join(cwd, '..', 'lane-check-gate')
+    await writeFile(gate, '')
+    const launched = []
+    const settings = {
+      checks: {
+        verify: [[
+          process.execPath,
+          '-e',
+          "const fs = require('node:fs'); const wait = setInterval(() => { if (!fs.existsSync(process.argv[1])) clearInterval(wait) }, 20)",
+          gate,
+        ]],
+      },
+      autoCleanup: false,
+      launch: async (job) => {
+        launched.push([job.ticketId, job.attempt])
+        return {
+          dispose: async () => {},
+          result: (async () => {
+            await commit(job)
+            return { ok: true }
+          })(),
+        }
+      },
+    }
+    const q = { cwd, parentId: 'captain', runId: 'lane-shutdown' }
+    let co = new Coordinator(settings)
+    try {
+      await co.start({ ...q, manifest: { spec_id: 'lane-shutdown', tickets: [ticket('A')] } })
+      const checking = await until(async () => {
+        const row = (await co.status(q)).tickets[0]
+        return row.status === 'SUBMITTED' && row.livePhase?.stage === 'verify' && row
+      }, 'lane check running')
+      assert.equal(checking.attempt, 1)
+      assert.deepEqual(launched, [['A', 1]])
+      await co.close()
+      co = new Coordinator(settings)
+      const after = await co.status(q)
+      assert.equal(after.tickets[0].status, 'SUBMITTED', after.tickets[0].message)
+      assert.equal(after.tickets[0].attempt, 1)
+      await rm(gate, { force: true })
+      const done = await until(async () => {
+        const s = await co.status(q)
+        if (s.counts.NEEDS_ATTENTION) throw Error(JSON.stringify(s.tickets.map((r) => [r.id, r.status, r.message])))
+        return s.complete && s
+      }, 'lane check ran again after restart')
+      assert.equal(done.tickets[0].status, 'INTEGRATED')
+      assert.equal(done.tickets[0].attempt, 1)
+      assert.deepEqual(launched, [['A', 1]])
+    } finally {
+      await rm(gate, { force: true })
+      await co.close()
+    }
+  },
+)

@@ -859,12 +859,16 @@ export class Coordinator {
     this._drainOutbox(run)
   }
   // Last resort for detached job promises: a failure while recording a failure
-  // holds the run instead of surfacing as an unhandled rejection.
+  // holds the run instead of surfacing as an unhandled rejection. A ledger
+  // write error is appended to the in-memory diagnostic so the failure is
+  // visible on status, not silent.
   _holdQuietly(run, err) {
     try {
       this._hold(run, err)
-    } catch {
-      run.haltError ||= message(err)
+    } catch (holdErr) {
+      const marker = ' (ledger write failed: '
+      const base = run.haltError || message(err)
+      if (!base.includes(marker)) run.haltError = base + marker + message(holdErr) + ')'
     }
   }
   // A probe or candidate checkout that release refused stays on disk. That is
@@ -1659,7 +1663,7 @@ export class Coordinator {
       await this._pump(run)
       this._watchRunDiagnosis(run)
     })
-      .catch((err) => this._hold(run, err))
+      .catch((err) => this._holdQuietly(run, err))
       .finally(() => {
         run.pump = null
         if (run.again) {
@@ -1882,8 +1886,8 @@ export class Coordinator {
       run.integration = job
       job.promise = this._integrate(run, submitted, tip, job)
         .catch((err) => {
-          // A held ledger leaves the submission as it was for inspection.
-          if (err.ledger) return
+          // Cancel and shutdown leave the submission in place so restart can re-verify; a held ledger already says why.
+          if (err.ledger || job.ctrl.signal.aborted || this.stopping) return
           // A failure belongs only to the submission it tried; a newer one (same lease) stays.
           if (run.db.get(submitted.id)?.sourceSha !== submitted.sourceSha) return
           // A content conflict goes back to the ticket's own worker, a bounded number of times.

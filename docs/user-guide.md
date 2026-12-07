@@ -186,7 +186,7 @@ worker 的完成回复会在 Git 完成提交通过核对后，与 `SUBMITTED` �
 | `dag_reply` | `id, answer`，可选 `runId` | 仅原收件队长或原收件 worker attempt 可答复；相同答案重复调用幂等，冲突答案被拒绝 |
 | `dag_mailbox` | 可选 `runId, id, offset, limit` | 工人只能查看自己本次执行参与的线程；队长可查看本轮全部线程。默认每页 20 条，最多 50 条；传 `id` 查看完整记录 |
 
-队长必须传 `runId`；worker 可省略，由会话和账本确定，不信任模型传入的身份、路径或 lease。例如 worker 调用 `dag_ask({to: "captain", requestKey: "confirm-api-shape", question: "返回值应保留旧字段吗？"})` 后，队长收到线程 ID，使用 `dag_reply({runId: "…", id: "…", answer: "…"})` 回答。问题和答案每条上限 4,000 字符；默认 15 分钟过期，`ttlMs` 可设 1 秒到 1 小时；每轮最多 256 个线程，每个 worker attempt 同时最多参与 8 个未决请求（包括待投递答案）。超限直接报错，不默默丢弃。
+队长必须传 `runId`；worker 可省略，由会话和账本确定，不信任模型传入的身份、路径或 lease。例如 worker 调用 `dag_ask({to: "captain", requestKey: "confirm-api-shape", question: "返回值应保留旧字段吗？"})` 后，队长收到线程 ID，使用 `dag_reply({runId: "…", id: "…", answer: "…"})` 回答。问题和答案每条上限 4,000 字符；默认 15 分钟过期，`ttlMs` 可设 1 秒到 1 小时；每轮同时最多 256 个未终结线程（待回复，或已回复但答案尚未投递完成的线程）；已回答并投递完成、已过期或已关闭的历史线程不计入上限，仍可通过 `dag_mailbox` 查看。每个 worker attempt 同时最多参与 8 个未决请求（包括待投递答案）。超限直接报错，不默默丢弃。
 
 请求、答复和投递记录保存在 SQLite 中，先落盘再投递；每次投递有固定 ID，宿主入箱记录去重，刷新会话成功且授权仍有效后才确认。消息只送给仍驻留并持有原 attempt、child 和 lease 的 worker，运行中的 worker 在下一步接收；不会恢复冷 worker 或把旧消息转给新 attempt。队长离线时可保留待投递记录，但双方任一 worker 执行结束、运行取消或请求过期后就停止投递。重启时原 RUNNING 工单进入既有恢复流程，其旧线程保留为历史，不自动续投。`dag_status` 和只读看板的工单详情显示有界的问答摘要，完整问题和答复通过 `dag_mailbox` 查询。
 
