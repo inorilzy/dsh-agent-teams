@@ -1635,7 +1635,10 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = useState(false)
       const [error, setError] = useState('')
       const review = run.runReview
+      const inFlight = useRef(false)
       async function decide(action) {
+        if (inFlight.current) return
+        inFlight.current = true
         setBusy(true)
         setError('')
         try {
@@ -1651,9 +1654,16 @@ window.__ModuleLoader__.load({
             if (r.status === 409) refresh()
             throw new Error(details || 'HTTP ' + r.status)
           }
-          refresh()
+          try {
+            await Promise.resolve(refresh?.())
+          } catch {
+            // The decision itself succeeded; a failed re-read just unlocks.
+          }
         } catch (e) { setError(e.message) }
-        finally { setBusy(false) }
+        finally {
+          inFlight.current = false
+          setBusy(false)
+        }
       }
       const blocked = busy || run.attached === false || run.mode !== 'active'
       return h('section', { className: 'dtd-section', 'data-dag-final-review': '' },
@@ -2620,6 +2630,7 @@ window.__ModuleLoader__.load({
       // enables approval again after the user reconfirms the current plan.
       const [pinnedRevision, setPinnedRevision] = useState(run.revision)
       const [pinnedIds, setPinnedIds] = useState(() => run.tickets.map((t) => t.id))
+      const inFlight = useRef(false)
       useEffect(() => {
         const ctrl = new AbortController()
         fetch('api/agent-teams.models', { signal: ctrl.signal, cache: 'no-store' })
@@ -2721,6 +2732,8 @@ window.__ModuleLoader__.load({
         })
       }
       async function send(body) {
+        if (inFlight.current) return
+        inFlight.current = true
         setBusy(true)
         setError('')
         try {
@@ -2755,10 +2768,18 @@ window.__ModuleLoader__.load({
             }
             throw new Error(detail || 'HTTP ' + response.status)
           }
-          refresh()
+          // Stay locked until the next snapshot is in, so a second click
+          // cannot fire before the plan leaves staged (or discard finishes).
+          // A failed refresh still unlocks, so the buttons are not stuck.
+          try {
+            await Promise.resolve(refresh?.())
+          } catch {
+            // The approval itself succeeded; a failed re-read just unlocks.
+          }
         } catch (err) {
           setError(err.message || '操作失败，请重试。')
         } finally {
+          inFlight.current = false
           setBusy(false)
         }
       }
@@ -3415,24 +3436,46 @@ window.__ModuleLoader__.load({
       let timer,
         running = false,
         again = false,
-        stopped = false
-      async function run() {
+        stopped = false,
+        inFlight = Promise.resolve()
+      // run() always returns a promise that settles when this tick (and a
+      // tick that was queued while it ran) has finished, so a caller that
+      // asked for a refresh can wait for the new snapshot.
+      function run() {
         clearTimeout(timer)
-        if (stopped) return
+        if (stopped) return inFlight
         if (running) {
           again = true
-          return
+          return inFlight
         }
-        if (pageHidden()) return
+        if (pageHidden()) return inFlight
         running = true
-        let delay = null
-        try {
-          delay = await tick()
-        } finally {
+        inFlight = (async () => {
+          let delay = null
+          let error
+          try {
+            delay = await tick()
+          } catch (err) {
+            error = err
+          }
           running = false
-          if (!stopped && (again || delay !== null)) timer = setTimeout(run, again ? 0 : delay)
-          again = false
-        }
+          if (stopped) {
+            if (error) throw error
+            return
+          }
+          if (again) {
+            again = false
+            const next = run()
+            if (error) {
+              await next
+              throw error
+            }
+            return next
+          }
+          if (delay !== null) timer = setTimeout(run, delay)
+          if (error) throw error
+        })()
+        return inFlight
       }
       const onVisibility = () => void (!pageHidden() && run())
       if (typeof document !== 'undefined') document.addEventListener?.('visibilitychange', onVisibility)
@@ -3603,10 +3646,10 @@ window.__ModuleLoader__.load({
         selected &&
           selected.available !== false &&
           (selected.mode === 'staged'
-            ? h(PlanReview, { run: selected, key: selected.key, refresh: () => void refresh.current?.() })
+            ? h(PlanReview, { run: selected, key: selected.key, refresh: () => refresh.current?.() })
             : h(RunWorkspace, { run: selected, key: selected.key, openChild })),
         selected?.runReview?.key && h(RunReviewGate, { run: selected, key: selected.runReview.key,
-          refresh: () => void refresh.current?.() }),
+          refresh: () => refresh.current?.() }),
         data?.runs.length > 0 && !selected && !error && h('p', { role: 'status' }, '正在读取所选运行…'),
       )
     }

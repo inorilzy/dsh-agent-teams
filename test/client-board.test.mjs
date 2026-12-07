@@ -1442,6 +1442,174 @@ test('plan review shows the server message for a non-stale approval refusal', as
   )
 })
 
+
+// PlanReview hook 4 after Dashboard's four (data, selectedKey, error, lastRead)
+// is busy: owners, routes, catalog, busy.
+const REVIEW_BUSY = 7
+const reviewSeeds = (selected, busy = false) => [
+  { runs: [selected], selected },
+  selected.key,
+  '',
+  null,
+  null,
+  null,
+  catalog,
+  busy,
+  '',
+  false,
+  new Set(),
+  null,
+  null,
+  null,
+  null,
+  selected.revision,
+  selected.tickets.map((t) => t.id),
+]
+const flush = () => new Promise((resolve) => setImmediate(resolve))
+const settleAll = async () => {
+  for (let i = 0; i < 12; i++) await flush()
+}
+const busySets = (host) => host.indexed.filter(([at]) => at === REVIEW_BUSY).map(([, v]) => v)
+
+test('plan review keeps approve locked until the refresh after a successful approval finishes', async () => {
+  const selected = reviewRun()
+  let releasePost
+  let releaseGet
+  let gets = 0
+  const view = { runs: [selected], selected }
+  const host = loadHost(reviewSeeds(selected), {
+    respond: () =>
+      new Promise((resolve) => {
+        gets++
+        if (gets === 1) resolve({ ok: true, status: 200, json: async () => view })
+        else releaseGet = resolve
+      }),
+    postRespond: () => new Promise((resolve) => { releasePost = resolve }),
+  })
+  const pane = host.renderSlot('sidebar.right.pane.tab', { sessionId: 'session-captain' })
+  await settleAll()
+  const review = find(pane, (n) => n.props['data-dag-review'] !== undefined)
+  const approve = find(review, (n) => n.type === 'button' && text(n) === '确认并启动')
+  assert.equal(approve.props.disabled, false)
+  approve.props.onClick()
+  approve.props.onClick()
+  await settleAll()
+  assert.equal(host.posts.length, 1, 'a second click before the POST returns is ignored')
+  assert.equal(busySets(host).at(-1), true)
+
+  const locked = loadHost(reviewSeeds(selected, true)).renderSlot('sidebar.right.pane.tab', {
+    sessionId: 'session-captain',
+  })
+  assert.equal(
+    find(find(locked, (n) => n.props['data-dag-review'] !== undefined), (n) => n.type === 'button' && text(n) === '确认并启动')
+      .props.disabled,
+    true,
+    'the button stays disabled while the approval is in flight',
+  )
+
+  const busyBeforeRefresh = busySets(host).length
+  releasePost({ ok: true, status: 200, text: async () => '', json: async () => ({}) })
+  await settleAll()
+  assert.equal(host.posts.length, 1)
+  assert.ok(gets >= 2, 'a successful approval re-reads the plan')
+  assert.equal(busySets(host).at(-1), true, 'the button stays locked until the refresh settles')
+  assert.equal(busySets(host).filter((v, i, all) => i >= busyBeforeRefresh && v === false).length, 0)
+
+  releaseGet({ ok: true, status: 200, json: async () => view })
+  await settleAll()
+  assert.equal(busySets(host).at(-1), false, 'a finished refresh unlocks even if the plan is still staged')
+})
+
+test('plan review unlocks the approve button when the approval is refused', async () => {
+  const selected = reviewRun()
+  const view = { runs: [selected], selected }
+  const host = loadHost(reviewSeeds(selected), {
+    respond: async () => ({ ok: true, status: 200, json: async () => view }),
+    postRespond: async () => ({ ok: false, status: 400, text: async () => '选择无效' }),
+  })
+  const pane = host.renderSlot('sidebar.right.pane.tab', { sessionId: 'session-captain' })
+  await settleAll()
+  const approve = find(pane, (n) => n.type === 'button' && text(n) === '确认并启动')
+  approve.props.onClick()
+  await settleAll()
+  assert.equal(host.posts.length, 1)
+  assert.equal(busySets(host).at(-1), false, 'a refused approval unlocks immediately')
+  assert.ok(host.sets.some((v) => typeof v === 'string' && /选择无效/.test(v)))
+  approve.props.onClick()
+  await settleAll()
+  assert.equal(host.posts.length, 2, 'the button can be used again after a failure')
+})
+
+test('final review keeps Accept locked until the refresh after a successful decision finishes', async () => {
+  const selected = {
+    ...reviewRun(),
+    mode: 'active',
+    attached: true,
+    runReview: { key: 'c'.repeat(64), state: 'pending', commit: 'a'.repeat(40), specHash: 'b'.repeat(64) },
+  }
+  const view = { runs: [selected], selected }
+  let releasePost
+  let releaseGet
+  let gets = 0
+  const host = loadHost([{ runs: [selected], selected }, selected.key], {
+    respond: () =>
+      new Promise((resolve) => {
+        gets++
+        if (gets === 1) resolve({ ok: true, status: 200, json: async () => view })
+        else releaseGet = resolve
+      }),
+    postRespond: () => new Promise((resolve) => { releasePost = resolve }),
+  })
+  const pane = host.renderSlot('sidebar.right.pane.tab', { sessionId: 'session-captain' })
+  await settleAll()
+  const gate = find(pane, (n) => n.props['data-dag-final-review'] !== undefined)
+  const accept = find(gate, (n) => n.type === 'button' && text(n) === 'Accept this commit')
+  assert.equal(accept.props.disabled, false)
+  accept.props.onClick()
+  accept.props.onClick()
+  await settleAll()
+  assert.equal(host.posts.length, 1, 'a second click before the POST returns is ignored')
+  assert.equal(host.posts[0][1].action, 'review_approve')
+
+  releasePost({ ok: true, status: 200, text: async () => '', json: async () => ({}) })
+  await settleAll()
+  assert.equal(host.posts.length, 1)
+  assert.ok(gets >= 2, 'a successful decision re-reads the run')
+  accept.props.onClick()
+  await settleAll()
+  assert.equal(host.posts.length, 1, 'a click during the refresh is ignored')
+
+  releaseGet({ ok: true, status: 200, json: async () => view })
+  await settleAll()
+  accept.props.onClick()
+  await settleAll()
+  assert.equal(host.posts.length, 2, 'the button can be used again after the refresh finishes')
+})
+
+test('final review unlocks Accept when the decision is refused', async () => {
+  const selected = {
+    ...reviewRun(),
+    mode: 'active',
+    attached: true,
+    runReview: { key: 'c'.repeat(64), state: 'pending', commit: 'a'.repeat(40), specHash: 'b'.repeat(64) },
+  }
+  const view = { runs: [selected], selected }
+  const host = loadHost([{ runs: [selected], selected }, selected.key], {
+    respond: async () => ({ ok: true, status: 200, json: async () => view }),
+    postRespond: async () => ({ ok: false, status: 409, text: async () => 'already decided' }),
+  })
+  const pane = host.renderSlot('sidebar.right.pane.tab', { sessionId: 'session-captain' })
+  await settleAll()
+  const accept = find(pane, (n) => n.type === 'button' && text(n) === 'Accept this commit')
+  accept.props.onClick()
+  await settleAll()
+  assert.equal(host.posts.length, 1)
+  accept.props.onClick()
+  await settleAll()
+  assert.equal(host.posts.length, 2, 'the button can be used again after a failure')
+  assert.ok(host.sets.some((v) => typeof v === 'string' && /already decided/.test(v)))
+})
+
 test('built-in presets saved without a display name still show their Chinese name', () => {
   const selected = reviewRun()
   selected.presets = selected.presets.map((p) => ({ ...p, name: '' }))
