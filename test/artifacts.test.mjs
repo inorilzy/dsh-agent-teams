@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { RunStore, normalizeManifest } from '../src/store.mjs'
@@ -51,4 +52,44 @@ test('cannot collect undeclared files, paths outside an attempt or unsupported d
   await assert.rejects(collect('report', 'e.json'), SyntaxError)
   await writeFile(join(folder, 'oversized.txt'), Buffer.alloc(1024 * 1024 + 1))
   await assert.rejects(collect('report', 'oversized.txt'), /1 MiB/)
+})
+
+function exportFixture(body = 'x'.repeat(1024 * 1024)) {
+  const bytes = Buffer.from(body)
+  const sha256 = createHash('sha256').update(bytes).digest('hex')
+  return { artifactId: 'a'.repeat(64), name: 'report', relativePath: 'evidence.txt', mediaType: 'text/plain', sha256, size: bytes.length, bytes }
+}
+
+test('concurrent exports of one artifact all succeed and never see a partial file', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dag-artifacts-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  for (let round = 0; round < 10; round++) {
+    const artifact = { ...exportFixture(String(round).repeat(1024 * 1024)), artifactId: round.toString(16).padStart(64, '0') }
+    const results = await Promise.all(Array.from({ length: 5 }, () => exportArtifact(root, artifact)))
+    for (const result of results) {
+      assert.equal(result.path, results[0].path)
+      assert.equal(Object.hasOwn(result, 'bytes'), false)
+    }
+    assert.equal(createHash('sha256').update(await readFile(results[0].path)).digest('hex'), artifact.sha256)
+  }
+  assert.deepEqual((await readdir(join(root, 'artifact-reads'))).filter((name) => name.startsWith('.tmp-')), [])
+})
+
+test('a damaged export left by a crash is repaired instead of failing forever', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dag-artifacts-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const artifact = exportFixture('{"pass":true}')
+  const first = await exportArtifact(root, artifact)
+  await writeFile(first.path, '{"pa')
+  const second = await exportArtifact(root, artifact)
+  assert.equal(second.path, first.path)
+  assert.equal(await readFile(second.path, 'utf8'), '{"pass":true}')
+  await writeFile(first.path, '')
+  assert.equal(await readFile((await exportArtifact(root, artifact)).path, 'utf8'), '{"pass":true}')
+})
+
+test('a stored artifact whose bytes do not match its hash is still refused', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dag-artifacts-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  await assert.rejects(exportArtifact(root, { ...exportFixture('abc'), sha256: '0'.repeat(64) }), /hash does not match/)
 })
