@@ -1,5 +1,5 @@
-import { createHash } from 'node:crypto'
-import { lstat, mkdir, open, realpath } from 'node:fs/promises'
+import { createHash, randomBytes } from 'node:crypto'
+import { lstat, mkdir, open, realpath, rename, rm } from 'node:fs/promises'
 import { extname, isAbsolute, join, relative, sep } from 'node:path'
 
 export const artifactFileLimit = 1024 * 1024
@@ -112,12 +112,24 @@ export async function exportArtifact(root, artifact) {
     throw new Error('Invalid artifact registry record')
   const folder = await prepareDirectory(root, join(root, 'artifact-reads'))
   const file = join(folder, record.artifactId + extname(record.relativePath).toLowerCase())
-  let handle
-  try { handle = await open(file, 'wx', 0o600) } catch (e) { if (e.code !== 'EEXIST') throw e }
-  if (handle) {
-    try { await handle.writeFile(bytes) } finally { await handle.close() }
-  } else if (sha256(await readBounded(folder, file)) !== record.sha256) {
-    throw new Error('Export exists but no longer matches its artifact')
+  const matches = async () => {
+    try { return sha256(await readBounded(folder, file)) === record.sha256 } catch { return false }
   }
+  if (await matches()) return { ...record, path: file }
+  // 先写同目录临时文件再原子 rename：并发读取者永远看不到写了一半的文件；
+  // 目标已损坏（崩溃残留、被改写）时直接覆盖修复，而不是永久报错。
+  const temp = join(folder, `.tmp-${process.pid}-${randomBytes(6).toString('hex')}`)
+  try {
+    const handle = await open(temp, 'wx', 0o600)
+    try { await handle.writeFile(bytes) } finally { await handle.close() }
+    try { await rename(temp, file) } catch (error) {
+      // Windows 上目标正被并发读取者打开时 rename 可能 EPERM/EBUSY；此时若别人已写入正确内容就算成功。
+      for (let attempt = 0; attempt < 5; attempt++) {
+        if (await matches()) return { ...record, path: file }
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      throw error
+    }
+  } finally { await rm(temp, { force: true }).catch(() => {}) }
   return { ...record, path: file }
 }
