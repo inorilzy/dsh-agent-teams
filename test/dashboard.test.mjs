@@ -3,10 +3,20 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { test } from 'node:test'
+import { beforeEach, describe, test } from 'node:test'
 import { pathToFileURL } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
-import { RunCatalog, mountApproval, mountDashboard, mountModels } from '../src/dashboard.mjs'
+import {
+  RunCatalog,
+  catalogTtlMs,
+  failureTtlMs,
+  mountApproval,
+  mountDashboard,
+  mountModels,
+  providerTimeoutMs,
+  resetProviderCache,
+  validateMaxAgeMs,
+} from '../src/dashboard.mjs'
 import { RunStore, normalizeManifest } from '../src/store.mjs'
 
 function addRun(root, name, catalog, at) {
@@ -313,6 +323,7 @@ test('approval POST requires a JSON body, the plugin header and a same-origin ca
 })
 
 test('approval checks each chosen model and reasoning effort against the model catalog', async () => {
+  resetProviderCache()
   const { post, calls } = approvalRoute()
   const approve = (choice) => post({ action: 'approve', choices: [{ id: 'A', agent: 'docs', ...choice }] })
   for (const [choice, pattern] of [
@@ -341,6 +352,7 @@ test('approval checks each chosen model and reasoning effort against the model c
 })
 
 test('without a model catalog approval refuses a chosen model but accepts the host default', async () => {
+  resetProviderCache()
   for (const getLlm of [
     () => undefined,
     () => ({ ...llm, listModels: async () => Promise.reject(Error('offline')) }),
@@ -355,6 +367,7 @@ test('without a model catalog approval refuses a chosen model but accepts the ho
 })
 
 test('approval route approves or discards only an attached staged run named by its opaque key', async () => {
+  resetProviderCache()
   let route
   const calls = []
   const key = 'b'.repeat(64)
@@ -409,6 +422,7 @@ test('approval route approves or discards only an attached staged run named by i
 })
 
 test('approval forwards the plan revision and refuses a malformed one before the coordinator', async () => {
+  resetProviderCache()
   let route
   const calls = []
   const key = 'b'.repeat(64)
@@ -453,6 +467,7 @@ test('approval forwards the plan revision and refuses a malformed one before the
 })
 
 test('model catalog route lists every provider, its models and efforts, and reports a failing provider', async () => {
+  resetProviderCache()
   let route
   const llm = {
     listProviders: () => [
@@ -787,4 +802,163 @@ test('selected dashboard exposes only bounded structured evidence from its own l
   assert.deepEqual(feed.slice(0, 5).map(e => e.checkId ?? e.repairTicket ?? e.sha), ['abort','api','b'.repeat(40),'B','api'])
   assert.ok(!view.runs.some(r => 'verificationActivity' in r))
   assert.doesNotMatch(JSON.stringify(feed), /sensitive|lease|isolated|earlier-0/)
+})
+
+// A catalog host that counts reads. models(provider) decides what each provider
+// answers; delays and hangs are up to the test.
+function countingLlm(ids, models) {
+  const calls = []
+  const llm = {
+    calls,
+    listProviders: () => ids.map((id) => ({ id, name: id.toUpperCase() })),
+    async listModels(provider) {
+      calls.push(provider)
+      return models(provider)
+    },
+    async resolveModelInfo() {
+      return {}
+    },
+  }
+  return llm
+}
+const listOf = (...ids) => ids.map((id) => ({ id, name: id }))
+const catalogRoute = (getLlm) => {
+  let route
+  mountModels({ connection: { fetch: { register: (r) => (route = r) } } }, getLlm)
+  return async () => (await route.fetch(new Request('http://localhost' + route.path))).json()
+}
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms))
+
+describe('model catalog cache', { concurrency: 1 }, () => {
+  beforeEach(resetProviderCache)
+
+  test('model catalog reads each provider once within the cache window and shares reads in flight', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  const llm = countingLlm(['acme', 'beta'], async () => listOf('m1'))
+  const read = catalogRoute(() => llm)
+  // Three overlapping requests cost one read per provider.
+  const burst = await Promise.all([read(), read(), read()])
+  assert.deepEqual(llm.calls.sort(), ['acme', 'beta'])
+  assert.deepEqual(burst[0], burst[2])
+  // A later request inside the TTL is served from the cache.
+  t.mock.timers.tick(catalogTtlMs - 1)
+  await read()
+  assert.equal(llm.calls.length, 2)
+  // After the TTL the provider is read again.
+  t.mock.timers.tick(2)
+  await read()
+  assert.equal(llm.calls.length, 4)
+})
+
+test('model catalog reads providers concurrently, not one after another', async () => {
+  const delay = 120
+  const llm = countingLlm(['a', 'b', 'c', 'd'], async () => {
+    await sleep(delay)
+    return listOf('m1')
+  })
+  const started = Date.now()
+  const body = await catalogRoute(() => llm)()
+  const took = Date.now() - started
+  assert.deepEqual(body.providers.map((p) => p.id), ['a', 'b', 'c', 'd'])
+  assert.ok(took < delay * 2.5, 'four 120ms providers took ' + took + 'ms; serial reads would take 480ms+')
+})
+
+test('model catalog reads a provider\'s model details concurrently and keeps the list order', async () => {
+  let running = 0
+  let peak = 0
+  const llm = countingLlm(['acme'], async () => listOf('m1', 'm2', 'm3', 'm4', 'm5', 'm6'))
+  llm.resolveModelInfo = async (provider, id) => {
+    peak = Math.max(peak, ++running)
+    await sleep(30)
+    running--
+    return id === 'm3' ? { reasoning: { efforts: [{ id: 'high' }], defaultEffort: 'high' } } : {}
+  }
+  const body = await catalogRoute(() => llm)()
+  assert.deepEqual(body.providers[0].models.map((m) => m.id), ['m1', 'm2', 'm3', 'm4', 'm5', 'm6'])
+  assert.equal(body.providers[0].models[2].defaultEffort, 'high')
+  assert.ok(peak > 1, 'model details were read one at a time')
+})
+
+test('a provider that never answers times out without holding back the others', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  const llm = countingLlm(['acme', 'hung', 'beta'], (provider) =>
+    provider === 'hung' ? new Promise(() => {}) : listOf('m1'),
+  )
+  const pending = catalogRoute(() => llm)()
+  // Let the live providers settle, then reach the hung provider's time limit.
+  await new Promise((done) => setImmediate(done))
+  t.mock.timers.tick(providerTimeoutMs)
+  const body = await pending
+  assert.deepEqual(body.providers.map((p) => p.id), ['acme', 'beta'])
+  assert.deepEqual(body.failures, ['hung'])
+})
+
+test('a failed provider read is retried after a short delay, not kept for the full cache window', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  let up = false
+  const llm = countingLlm(['acme', 'flaky'], (provider) => {
+    if (provider === 'flaky' && !up) throw Error('offline')
+    return listOf('m1')
+  })
+  const read = catalogRoute(() => llm)
+  assert.deepEqual((await read()).failures, ['flaky'])
+  up = true
+  // Inside the failure window the failed answer is reused, and the good provider is not re-read.
+  t.mock.timers.tick(failureTtlMs - 1)
+  assert.deepEqual((await read()).failures, ['flaky'])
+  assert.equal(llm.calls.filter((p) => p === 'acme').length, 1)
+  t.mock.timers.tick(2)
+  const body = await read()
+  assert.deepEqual(body.failures, [])
+  assert.deepEqual(body.providers.map((p) => p.id), ['acme', 'flaky'])
+  assert.ok(failureTtlMs < catalogTtlMs)
+})
+
+test('approval validates against a catalog no older than the validation window', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  let models = listOf('fast-1', 'deep-2')
+  const llm = countingLlm(['acme'], async () => models)
+  const getLlm = () => llm
+  const read = catalogRoute(getLlm)
+  const { post } = approvalRoute(getLlm)
+  const choice = (model) => ({ action: 'approve', choices: [{ id: 'A', provider: 'acme', model }] })
+  assert.equal((await read()).providers[0].models.length, 2)
+  // The settings page may keep showing a model for the whole TTL ...
+  models = listOf('deep-2', 'new-3')
+  t.mock.timers.tick(validateMaxAgeMs + 1)
+  assert.equal((await read()).providers[0].models.length, 2)
+  // ... but an approval re-reads, so the removed model is refused and the new one accepted.
+  const removed = await post(choice('fast-1'))
+  assert.equal(removed.status, 400)
+  assert.match(await removed.text(), /Unknown model/)
+  assert.equal((await post(choice('new-3'))).status, 200)
+})
+
+test('model catalog cache still hits when the host returns a new llm object each time', async () => {
+  let calls = 0
+  const service = {
+    listProviders: () => [{ id: 'acme', name: 'Acme' }],
+    async listModels() {
+      calls++
+      // Stay in flight long enough for the overlapping requests to both start.
+      await sleep(40)
+      return listOf('fast-1')
+    },
+    async resolveModelInfo() {
+      return {}
+    },
+  }
+  // The host (cordis getTraceable) returns a new Proxy on every ctx.get('llm').
+  const getLlm = () => new Proxy(service, { get: (target, prop) => target[prop] })
+  const read = catalogRoute(getLlm)
+  const burst = await Promise.all([read(), read()])
+  assert.equal(
+    calls,
+    1,
+    'concurrent reads share the in-flight request even when each getLlm() is a new object',
+  )
+  assert.deepEqual(burst[0], burst[1])
+  await read()
+  assert.equal(calls, 1, 'within the 45s cache window the same provider is not read again')
+})
 })
