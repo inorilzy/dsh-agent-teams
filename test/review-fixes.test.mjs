@@ -46,7 +46,7 @@ test('many ** segments are compared in polynomial time (A-2)', () => {
   assert.ok(performance.now() - started < 500, 'took ' + (performance.now() - started) + ' ms')
 })
 
-test('an unmatched brace is literal and later groups still expand, as in globToRegExp (A-3/B-2)', () => {
+test('an unmatched brace is literal and later groups still expand, as in compileGlob (A-3/B-2)', () => {
   assert.equal(globsOverlap('{x{a,b}', '{xa'), true)
   assert.equal(globsOverlap('a{b/{c,d}.js', 'a{b/c.js'), true)
   assert.equal(globsOverlap('a{b/{c,d}.js', 'a{b/e.js'), false)
