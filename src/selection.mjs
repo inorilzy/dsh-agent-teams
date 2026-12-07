@@ -10,10 +10,36 @@
  * A glob without a slash matches only at the repository root (*.md is not
  * docs/a.md); write **\/*.md for any depth.
  */
+const globLengthLimit = 200
+const globStarLimit = 5
+const globStarstarLimit = 4
+
 export function globToRegExp(glob) {
   if (typeof glob !== 'string' || !glob.trim() || glob.includes('\0'))
     throw new TypeError('a file glob must be non-empty text')
+  if (glob.length > globLengthLimit)
+    throw new TypeError('a file glob must be at most ' + globLengthLimit + ' characters')
+  const { stars, globstars } = globWildcards(glob)
+  if (globstars > globStarstarLimit || stars > globStarLimit)
+    throw new TypeError('a file glob can use at most ' + globStarstarLimit + ' ** and ' + globStarLimit + ' * wildcards')
   return new RegExp('^' + translate(glob) + '$')
+}
+
+// Count * and ** after folding consecutive **/, so **/**/x counts as one **.
+function globWildcards(glob) {
+  let stars = 0, globstars = 0
+  for (let i = 0; i < glob.length; i++) {
+    if (glob[i] !== '*') continue
+    if (glob[i + 1] === '*') {
+      i++
+      if (glob[i + 1] === '/') {
+        i++
+        while (glob[i + 1] === '*' && glob[i + 2] === '*' && glob[i + 3] === '/') i += 3
+      }
+      globstars++
+    } else stars++
+  }
+  return { stars, globstars }
 }
 
 function translate(glob) {
@@ -25,6 +51,8 @@ function translate(glob) {
         i++
         if (glob[i + 1] === '/') {
           i++
+          // 连续 **/ 与单个 **/ 语义相同；不折叠时 (?:.*/)? 重复会对不匹配的深路径多项式回溯。
+          while (glob[i + 1] === '*' && glob[i + 2] === '*' && glob[i + 3] === '/') i += 3
           out += '(?:.*/)?'
         } else out += '.*'
       } else out += '[^/]*'
@@ -40,7 +68,8 @@ function translate(glob) {
       i = end
     } else out += c.replace(/[.+^${}()|[\]\\]/g, '\\$&')
   }
-  return out
+  // 花括号展开也可能拼出连续的 (?:.*/)?，再折叠一次。
+  return out.replace(/(?:\(\?:\.\*\/\)\?)+/g, '(?:.*/)?')
 }
 
 function closing(glob, open) {

@@ -78,3 +78,20 @@ test('no diff, or a change no declared check claims, runs everything', () => {
   assert.deepEqual(selectChecks(['a', 'b'], scoped, ['src/x.js']), { run: ['a'], skipped: ['b'], fallback: null })
   assert.deepEqual(selectChecks([], scoped, ['src/x.js']), { run: [], skipped: [], fallback: null })
 })
+
+
+test('consecutive **/ folds to one, so a deep miss returns immediately, and oversized globs are rejected', () => {
+  const deep = 'a/'.repeat(40) + 'y'
+  const folded = globToRegExp('**/**/**/**/**/**/**/**/x')
+  const started = Date.now()
+  assert.equal(folded.test('a/b/c/x'), true)
+  assert.equal(folded.test(deep), false)
+  assert.ok(Date.now() - started < 50)
+  assert.equal(folded.source, globToRegExp('**/x').source)
+  assert.ok(globToRegExp('src/**/**/test.js').test('src/x/y/test.js'))
+  assert.throws(() => globToRegExp('a'.repeat(201)), /at most 200 characters/)
+  assert.throws(() => globToRegExp('*a*a*a*a*a*a*b'), /at most 4 \*\* and 5 \* wildcards/)
+  assert.throws(() => globToRegExp('{**/,}{**/,}{**/,}{**/,}{**/,}x'), /wildcards/)
+  assert.doesNotThrow(() => globToRegExp('*a*a*a*a*b'))
+  assert.doesNotThrow(() => globToRegExp('{src,lib}/**/*.{js,mjs}'))
+})
