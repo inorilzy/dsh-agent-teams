@@ -1523,9 +1523,12 @@ window.__ModuleLoader__.load({
       return { label, tone, glyph, stage, missing, worker }
     }
 
+    const isSafetyHalted = (run) => run.mode === 'active' && !run.complete && run.halted === true
+
     function runMode(run) {
       if (run.available === false) return '记录不可读取'
       if (run.complete) return '已完成'
+      if (isSafetyHalted(run)) return '已停住'
       if (run.mode === 'active' && run.counts?.NEEDS_ATTENTION > 0) return '运行中 · 有待处理工单'
       if (run.mode === 'active' && run.finalPhase) return run.finalPhase.stage === 'bisect' ? '二分定位中' : '最终验收中'
       return modes[run.mode] ?? run.mode
@@ -1790,7 +1793,7 @@ window.__ModuleLoader__.load({
       const count = (s) => counts[s] ?? 0
       const attention = count('NEEDS_ATTENTION')
       const finalStage = run.mode === 'active' && !run.complete ? run.finalPhase?.stage : null
-      const badgeTone = attention > 0 ? 'blocked' : finalStage === 'bisect' ? 'warn' : finalStage === 'final' ? 'work' : 'neutral'
+      const badgeTone = isSafetyHalted(run) ? 'warn' : attention > 0 ? 'blocked' : finalStage === 'bisect' ? 'warn' : finalStage === 'final' ? 'work' : 'neutral'
       const awaitingFinal = run.tickets.length > 0 && complete === run.tickets.length && !run.complete && Boolean(run.finalPhase)
       const groups = [
         ['done', '已集成', complete],

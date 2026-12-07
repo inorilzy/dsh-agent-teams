@@ -2274,7 +2274,8 @@ test('the run card uses the same status words as the board and still opens that 
   const cases = [
     [cardSnapshot({ mode: 'active', counts: { RUNNING: 4 } }), '运行中', /运行中 · 4 张工单/],
     [cardSnapshot({ mode: 'active', counts: { NEEDS_ATTENTION: 1, RUNNING: 3 } }), '运行中 · 有待处理工单', /运行中 · 有待处理工单 · 4 张工单/],
-    [cardSnapshot({ mode: 'paused', counts: { PENDING: 4 } }), '已暂停', /已暂停 · 4 张工单/],
+    [cardSnapshot({ mode: 'active', halted: true, counts: { NEEDS_ATTENTION: 1, RUNNING: 3 } }), '已停住', /已停住 · 4 张工单/],
+    [cardSnapshot({ mode: 'paused', halted: true, counts: { PENDING: 4 } }), '已暂停', /已暂停 · 4 张工单/],
     [cardSnapshot({ mode: 'cancelled', counts: { CANCELLED: 4 } }), '已取消', /已取消 · 4 张工单/],
     [cardSnapshot({ mode: 'active', complete: true, counts: { INTEGRATED: 4 } }), '已完成', /已完成 · 4 张工单/],
   ]
@@ -2834,6 +2835,23 @@ function definitions(node) {
   const cells = findAll(node, (n) => n.type === 'dt' || n.type === 'dd').map(text)
   return Object.fromEntries(cells.flatMap((c, i) => (i % 2 ? [] : [[c, cells[i + 1]]])))
 }
+
+test('the board uses one existing badge for a process-local safety halt', () => {
+  const cases = [
+    [{ mode: 'active', halted: true, counts: { NEEDS_ATTENTION: 1 }, finalPhase: { stage: 'final' } }, '已停住'],
+    [{ mode: 'active', halted: false }, '运行中'],
+    [{ mode: 'paused', halted: true }, '已暂停'],
+    [{ mode: 'active', halted: true, complete: true }, '已完成'],
+    [{ mode: 'cancelled', halted: true }, '已取消'],
+  ]
+  for (const [snapshot, label] of cases) {
+    const { paint } = elapsedBoard(timingOf(), snapshot)
+    const head = find(blockOf(paint()), (n) => n.props.className === 'dtd-run-head')
+    const badges = findAll(head, (n) => n.props.className?.startsWith('dtd-badge '))
+    assert.deepEqual(badges.map(text), [label])
+    if (label === '已停住') assert.equal(badges[0].props.className, 'dtd-badge warn')
+  }
+})
 
 test('a running board counts each second locally, without another request or double counting', () => {
   // A pause earlier in the run: runningSince is far back, but accumulatedMs already
