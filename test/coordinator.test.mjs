@@ -1073,10 +1073,6 @@ test('a hold failure then another wake does not pump', { timeout: limit(60000) }
     }
     const foreign = await git(cwd, 'commit-tree', '-m', 'x', 'HEAD^{tree}')
     await git(cwd, 'update-ref', 'refs/heads/integration/halt-pump', foreign)
-    // The lane is full, so a pump here does not read the integration ref.
-    // Raising the cap makes the next pump try to dispatch B and call _trustedTip.
-    co.maxWorkers = 2
-    run.limit = 2
     co._wake(run)
     if (run.pump) await run.pump
     const held = await until(async () => {
@@ -1091,8 +1087,10 @@ test('a hold failure then another wake does not pump', { timeout: limit(60000) }
     assert.equal(held.tickets.find((row) => row.id === 'B').status, 'PENDING')
     assert.ok(run.haltError)
 
-    // Restore the tip so a subsequent pump would otherwise claim B.
+    // Restore the tip and raise the cap so a subsequent pump would otherwise claim B.
     await git(cwd, 'update-ref', 'refs/heads/integration/halt-pump', tip)
+    co.maxWorkers = 2
+    run.limit = 2
     let claims = 0
     const claim = run.db.claim.bind(run.db)
     run.db.claim = (...args) => {
@@ -1164,10 +1162,6 @@ test('resume after a hold failure clears haltError and pumps again', { timeout: 
     }
     const foreign = await git(cwd, 'commit-tree', '-m', 'x', 'HEAD^{tree}')
     await git(cwd, 'update-ref', 'refs/heads/integration/halt-resume', foreign)
-    // The lane is full, so a pump here does not read the integration ref.
-    // Raising the cap makes the next pump try to dispatch B and call _trustedTip.
-    co.maxWorkers = 2
-    run.limit = 2
     co._wake(run)
     if (run.pump) await run.pump
     const held = await until(async () => {
@@ -1181,6 +1175,8 @@ test('resume after a hold failure clears haltError and pumps again', { timeout: 
     assert.ok(run.haltError)
 
     await git(cwd, 'update-ref', 'refs/heads/integration/halt-resume', tip)
+    co.maxWorkers = 2
+    run.limit = 2
     let claims = 0
     const claim = run.db.claim.bind(run.db)
     run.db.claim = (...args) => {
