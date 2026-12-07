@@ -9,6 +9,25 @@ permissions:
   contents: read
 
 jobs:
+  unit:
+    # The whole node --test suite on every supported Node line and OS; the
+    # harness job below only runs a targeted subset plus the SDK e2e.
+    name: node --test on ${{ matrix.os }} / Node ${{ matrix.node }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        node: ['22.19.0', '24.14.1']
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: node --test
+        run: node --test
+
   harness:
     name: Harness rc.5 on ${{ matrix.os }}
     strategy:
