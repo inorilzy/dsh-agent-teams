@@ -2220,6 +2220,61 @@ test('a live phase change refreshes the full board even when the ledger cursor i
   assert.ok(host.indexed.some(([at, v]) => at === DATA && v?.selected?.livePhaseRevision === 'receipt'))
 })
 
+test('a broken event-cursor page falls back to a full snapshot instead of backing off', async () => {
+  const cursor = { seq: 0, id: '' }
+  const first = snapshot({ eventCursor: cursor, livePhaseRevision: 'agent' })
+  const fresh = snapshot({ eventCursor: { seq: 1, id: 'n' }, livePhaseRevision: 'receipt' })
+  const host = loadHost([], {
+    respond: (url) => {
+      if (String(url).includes('after='))
+        return { ok: true, status: 200, json: async () => { throw new SyntaxError('bad json') } }
+      return answer(200, host.urls.some((u) => String(u).includes('after=')) ? fresh : first)
+    },
+  })
+  host.renderSlot('sidebar.right.pane.tab', { sessionId: 's1' })
+  await settle()
+  assert.ok(host.indexed.some(([at, v]) => at === DATA && v?.selected?.livePhaseRevision === 'agent'))
+  const poll = host.pending()
+  assert.equal(poll.length, 1)
+  host.fire(poll[0])
+  await settle()
+  assert.equal(host.urls.filter((u) => String(u).includes('after=')).length, 1)
+  assert.equal(host.urls.filter((u) => !String(u).includes('after=')).length, 2, 'the broken page is followed by a full snapshot')
+  assert.ok(host.indexed.some(([at, v]) => at === DATA && v?.selected?.livePhaseRevision === 'receipt'))
+  assert.ok(!host.indexed.some(([at, v]) => at === ERROR && v), 'a failed event-cursor read is not reported as a stale board')
+  const next = host.pending().filter((t) => t.ms === 2000)
+  assert.equal(next.length, 1, 'a recovered snapshot keeps the ordinary poll interval')
+})
+
+test('a slow event-cursor read does not shorten the timeout of the full snapshot', async () => {
+  const cursor = { seq: 0, id: '' }
+  let releaseChanges
+  const delayedChanges = new Promise((resolve) => { releaseChanges = resolve })
+  const delayedSnapshot = new Promise(() => {})
+  let snapshots = 0
+  const host = loadHost([], {
+    respond: (url) => {
+      if (String(url).includes('after=')) return delayedChanges
+      snapshots++
+      return snapshots === 1 ? answer(200, snapshot({ eventCursor: cursor })) : delayedSnapshot
+    },
+  })
+  host.renderSlot('sidebar.right.pane.tab', { sessionId: 's1' })
+  await settle()
+  host.fire(host.pending()[0])
+  await settle()
+  const cursorTimeout = host.pending().find((t) => t.ms === 12000)
+  assert.ok(cursorTimeout, 'the event-cursor read has its own 12-second limit')
+  // The event-cursor read fails late, as if it had used most of its budget.
+  // The full snapshot is left hanging so its fresh 12-second timer can be seen.
+  releaseChanges(answer(500))
+  await settle()
+  assert.equal(cursorTimeout.cleared, true)
+  const snapshotTimeout = host.pending().find((t) => t.ms === 12000)
+  assert.ok(snapshotTimeout, 'the full snapshot starts a fresh 12-second limit')
+  assert.notEqual(snapshotTimeout, cursorTimeout)
+})
+
 test('a completed run still refreshes promptly while cleanup is pending', async () => {
   const host = pollingTab([
     answer(200, snapshot({ complete: true, cleanupPending: true })),
