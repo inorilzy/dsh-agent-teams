@@ -1442,14 +1442,17 @@ for (const mode of ['automatic', 'manual'])
       let board
       mountDashboard({ connection: { fetch: { register: (r) => (board = r) } } }, catalog, co)
       const q = { cwd, parentId: 'captain', runId: 'keep-' + mode }
+      let phase = 'start'
       try {
         const ids = ['Ignored', 'Untracked', 'Tracked', 'Clean']
         await co.start({ ...q, manifest: { spec_id: 'keep', tickets: ids.map((id) => ticket(id)) } })
+        phase = 'wait for completion'
         const done = await until(async () => {
           const s = await co.status(q)
           if (s.counts.NEEDS_ATTENTION) throw Error(JSON.stringify(s))
           return s.complete && s.pendingNotifications === 0 && s
         }, 'complete and notified')
+        phase = 'write local fixture files'
         const paths = Object.fromEntries(done.tickets.map((r) => [r.id, r.path]))
         const local = [
           [join(paths.Ignored, 'local.env'), 'ignored data', /ignored: "local\.env"/],
@@ -1458,6 +1461,7 @@ for (const mode of ['automatic', 'manual'])
         ]
         for (const [file, data] of local) await writeFile(file, data)
 
+        phase = 'run cleanup'
         let status
         if (mode === 'automatic') {
           co.updateSettings({ ...settings, autoCleanup: true })
@@ -1467,6 +1471,7 @@ for (const mode of ['automatic', 'manual'])
           }, 'automatic cleanup')
         } else status = await co.cleanup(q)
 
+        phase = 'inspect cleanup and board'
         assert.deepEqual(status.cleanup, { cleaned: 1, skipped: 3 })
         const row = (rows, id) => rows.find((r) => r.id === id)
         const selected = (await (await board.fetch(new Request('http://localhost' + board.path))).json()).selected
@@ -1482,18 +1487,24 @@ for (const mode of ['automatic', 'manual'])
         assert.equal((await ticketBranches(cwd)).length, 3)
 
         // Retrying by hand while the files remain keeps them; once tidied, the same call cleans.
+        phase = 'retry while local files remain'
         const retried = await co.cleanup(q)
         assert.deepEqual(retried.results.map((r) => r.status), ['skipped', 'skipped', 'skipped', 'cleaned'])
         for (const [file, data] of local) assert.equal(await readFile(file, 'utf8'), data)
+        phase = 'remove local fixture files'
         await rm(local[0][0])
         await rm(local[1][0])
         await git(paths.Tracked, 'checkout', '--', 'Tracked.txt')
+        phase = 'retry after local files are gone'
         for (let i = 0; i < 2; i++) {
           const cleaned = await co.cleanup(q)
           assert.deepEqual(cleaned.results.map((r) => r.status), ['cleaned', 'cleaned', 'cleaned', 'cleaned'])
           assert.deepEqual(cleaned.cleanup, { cleaned: 4, skipped: 0 })
           assert.deepEqual(await ticketBranches(cwd), [])
         }
+      } catch (error) {
+        t.diagnostic('cleanup mode=' + mode + ' phase=' + phase)
+        throw error
       } finally {
         await co.close()
       }

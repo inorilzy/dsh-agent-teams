@@ -252,7 +252,14 @@ test('a leftover worktree that holds only a .git file is cleared so the same pat
     await rm(join(admin, 'commondir'))
     throw commondir()
   })
-  await prepareWorktree(repo, wt, branch, base)
+  try {
+    await prepareWorktree(repo, wt, branch, base)
+  } catch (error) {
+    const files = await readdir(wt).catch((err) => [err.code])
+    const worktrees = await g(main, 'worktree', 'list', '--porcelain').catch((err) => err.message)
+    t.diagnostic(JSON.stringify({ files, worktrees }))
+    throw error
+  }
   assert.deepEqual(await inspectWorktree(repo, wt, branch, base), { head: base, clean: true })
 })
 

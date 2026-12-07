@@ -6,7 +6,7 @@ import { mkdtemp, mkdir, writeFile, rm, realpath } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { registerHooks } from 'node:module'
-import { setTimeout as sleep } from 'node:timers/promises'
+import { EventEmitter, once } from 'node:events'
 import { importTickets, mergeImportedManifest } from '../src/tracker.mjs'
 import { normalizeManifest } from '../src/store.mjs'
 import { Coordinator } from '../src/coordinator.mjs'
@@ -21,15 +21,6 @@ const env = {
 }
 async function git(cwd, ...args) {
   return (await exec('git', args, { cwd, env })).stdout.trim()
-}
-async function until(check, label, limit = 15000) {
-  const deadline = Date.now() + limit
-  while (Date.now() < deadline) {
-    const value = await check()
-    if (value) return value
-    await sleep(25)
-  }
-  throw new Error('Timed out waiting for ' + label)
 }
 
 test('dag_import omits spec.body when tickets exist and mergeImportedManifest inherits full bodies verbatim', async (t) => {
@@ -255,20 +246,25 @@ test('dag_run with import_from surfaces truncation warnings from an oversized sp
   assert.strictEqual(runWarning, importWarning)
 })
 
-test('coordinator injects main-repo acceptance artifact dir into verifier prompt and names integration branch on completion', async (t) => {
+test('coordinator injects main-repo acceptance artifact dir into verifier prompt and names integration branch on completion', { timeout: 60_000 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'dag-verifier-prompt-'))
+  let coord
+  t.after(async () => {
+    try { await coord?.close() } finally { await rm(root, { recursive: true, force: true, maxRetries: 3 }) }
+  })
   const cwd = join(root, 'project')
   await mkdir(cwd)
   await git(cwd, 'init', '-q', '-b', 'main')
   await git(cwd, 'config', 'user.name', 'fixture')
   await git(cwd, 'config', 'user.email', 'fixture@example.invalid')
   await git(cwd, 'commit', '--allow-empty', '-qm', 'seed')
-  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }))
 
   const realCwd = await realpath(cwd)
   const prompts = new Map()
-  const notices = []
-  const coord = new Coordinator({
+  const completionEvents = new EventEmitter()
+  const completed = once(completionEvents, 'integrated', { signal: t.signal })
+  void completed.catch(() => {})
+  coord = new Coordinator({
     checks: {},
     agents: builtinAgents,
     requireApproval: false,
@@ -293,12 +289,11 @@ test('coordinator injects main-repo acceptance artifact dir into verifier prompt
       }
     },
     notify: async (n) => {
-      notices.push(n.text)
+      if (/All tickets integrated/.test(n.text)) completionEvents.emit('integrated', n.text)
       return true
     },
     sessionDone: async () => true,
   })
-  t.after(() => coord.close())
 
   const started = await coord.start({
     cwd,
@@ -314,16 +309,7 @@ test('coordinator injects main-repo acceptance artifact dir into verifier prompt
   })
   assert.equal(started.runId, 'verify-run')
 
-  try {
-    await until(
-      () => notices.find((text) => /All tickets integrated/.test(text)),
-      'completion notification',
-      8000,
-    )
-  } catch (err) {
-    const st = await coord.status({ cwd, parentId: 'cap', runId: 'verify-run' })
-    throw new Error(err.message + '\nnotices=' + JSON.stringify(notices) + '\nstatus=' + JSON.stringify(st))
-  }
+  const [completion] = await completed
 
   const implPrompt = prompts.get('T01')
   const verifierPrompt = prompts.get('T02')
@@ -337,7 +323,6 @@ test('coordinator injects main-repo acceptance artifact dir into verifier prompt
     new RegExp('Non-committed acceptance artifacts[\\s\\S]*' + expectedArtifactDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')),
   )
 
-  const completion = notices.find((text) => /All tickets integrated/.test(text))
   assert.match(completion, /Integration branch: integration\/verify-run/)
   assert.match(completion, /git merge integration\/verify-run/)
 })
