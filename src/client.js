@@ -2630,7 +2630,6 @@ window.__ModuleLoader__.load({
       // enables approval again after the user reconfirms the current plan.
       const [pinnedRevision, setPinnedRevision] = useState(run.revision)
       const [pinnedIds, setPinnedIds] = useState(() => run.tickets.map((t) => t.id))
-      const inFlight = useRef(false)
       useEffect(() => {
         const ctrl = new AbortController()
         fetch('api/agent-teams.models', { signal: ctrl.signal, cache: 'no-store' })
@@ -2731,6 +2730,7 @@ window.__ModuleLoader__.load({
           r.reasoningEffort = reasoningEffort
         })
       }
+      const inFlight = useRef(false)
       async function send(body) {
         if (inFlight.current) return
         inFlight.current = true
