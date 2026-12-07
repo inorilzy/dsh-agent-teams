@@ -552,8 +552,15 @@ export const validateMaxAgeMs = 5_000
 export const providerTimeoutMs = 8_000
 const modelInfoConcurrency = 8
 
-// llm service -> provider id -> { promise, ok, settledAt }
-const providerCache = new WeakMap()
+// provider id -> { promise, ok, settledAt }
+// The host may return a new llm Proxy on every ctx.get('llm'), so the cache
+// is keyed by provider id, not by that object. Tests call resetProviderCache()
+// so cases do not leak entries into one another.
+const providerCache = new Map()
+
+export function resetProviderCache() {
+  providerCache.clear()
+}
 
 async function mapLimit(items, limit, fn) {
   const out = new Array(items.length)
@@ -597,9 +604,7 @@ function withTimeout(promise, ms) {
 
 // Models of one provider: an array, or null when the read failed or timed out.
 function providerModels(llm, provider, maxAgeMs) {
-  let entries = providerCache.get(llm)
-  if (!entries) providerCache.set(llm, (entries = new Map()))
-  const entry = entries.get(provider.id)
+  const entry = providerCache.get(provider.id)
   if (entry) {
     if (entry.settledAt === null) return entry.promise
     const ttl = entry.ok ? catalogTtlMs : failureTtlMs
@@ -617,7 +622,7 @@ function providerModels(llm, provider, maxAgeMs) {
       return null
     },
   )
-  entries.set(provider.id, fresh)
+  providerCache.set(provider.id, fresh)
   return fresh.promise
 }
 
@@ -625,8 +630,11 @@ async function modelCatalog(llm, { maxAgeMs = Infinity } = {}) {
   const providers = []
   const failures = []
   const known = llm?.listProviders?.() ?? []
-  const entries = llm && providerCache.get(llm)
-  if (entries) for (const id of [...entries.keys()]) if (!known.some((p) => p.id === id)) entries.delete(id)
+  if (llm) {
+    for (const id of [...providerCache.keys()]) {
+      if (!known.some((p) => p.id === id)) providerCache.delete(id)
+    }
+  }
   const results = await Promise.all(
     known.map(async (provider) => {
       try {

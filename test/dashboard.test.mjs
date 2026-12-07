@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { test } from 'node:test'
+import { beforeEach, describe, test } from 'node:test'
 import { pathToFileURL } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
 import {
@@ -14,6 +14,7 @@ import {
   mountDashboard,
   mountModels,
   providerTimeoutMs,
+  resetProviderCache,
   validateMaxAgeMs,
 } from '../src/dashboard.mjs'
 import { RunStore, normalizeManifest } from '../src/store.mjs'
@@ -322,6 +323,7 @@ test('approval POST requires a JSON body, the plugin header and a same-origin ca
 })
 
 test('approval checks each chosen model and reasoning effort against the model catalog', async () => {
+  resetProviderCache()
   const { post, calls } = approvalRoute()
   const approve = (choice) => post({ action: 'approve', choices: [{ id: 'A', agent: 'docs', ...choice }] })
   for (const [choice, pattern] of [
@@ -350,6 +352,7 @@ test('approval checks each chosen model and reasoning effort against the model c
 })
 
 test('without a model catalog approval refuses a chosen model but accepts the host default', async () => {
+  resetProviderCache()
   for (const getLlm of [
     () => undefined,
     () => ({ ...llm, listModels: async () => Promise.reject(Error('offline')) }),
@@ -364,6 +367,7 @@ test('without a model catalog approval refuses a chosen model but accepts the ho
 })
 
 test('approval route approves or discards only an attached staged run named by its opaque key', async () => {
+  resetProviderCache()
   let route
   const calls = []
   const key = 'b'.repeat(64)
@@ -418,6 +422,7 @@ test('approval route approves or discards only an attached staged run named by i
 })
 
 test('approval forwards the plan revision and refuses a malformed one before the coordinator', async () => {
+  resetProviderCache()
   let route
   const calls = []
   const key = 'b'.repeat(64)
@@ -462,6 +467,7 @@ test('approval forwards the plan revision and refuses a malformed one before the
 })
 
 test('model catalog route lists every provider, its models and efforts, and reports a failing provider', async () => {
+  resetProviderCache()
   let route
   const llm = {
     listProviders: () => [
@@ -823,7 +829,10 @@ const catalogRoute = (getLlm) => {
 }
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms))
 
-test('model catalog reads each provider once within the cache window and shares reads in flight', async (t) => {
+describe('model catalog cache', { concurrency: 1 }, () => {
+  beforeEach(resetProviderCache)
+
+  test('model catalog reads each provider once within the cache window and shares reads in flight', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
   const llm = countingLlm(['acme', 'beta'], async () => listOf('m1'))
   const read = catalogRoute(() => llm)
@@ -923,4 +932,33 @@ test('approval validates against a catalog no older than the validation window',
   assert.equal(removed.status, 400)
   assert.match(await removed.text(), /Unknown model/)
   assert.equal((await post(choice('new-3'))).status, 200)
+})
+
+test('model catalog cache still hits when the host returns a new llm object each time', async () => {
+  let calls = 0
+  const service = {
+    listProviders: () => [{ id: 'acme', name: 'Acme' }],
+    async listModels() {
+      calls++
+      // Stay in flight long enough for the overlapping requests to both start.
+      await sleep(40)
+      return listOf('fast-1')
+    },
+    async resolveModelInfo() {
+      return {}
+    },
+  }
+  // The host (cordis getTraceable) returns a new Proxy on every ctx.get('llm').
+  const getLlm = () => new Proxy(service, { get: (target, prop) => target[prop] })
+  const read = catalogRoute(getLlm)
+  const burst = await Promise.all([read(), read()])
+  assert.equal(
+    calls,
+    1,
+    'concurrent reads share the in-flight request even when each getLlm() is a new object',
+  )
+  assert.deepEqual(burst[0], burst[1])
+  await read()
+  assert.equal(calls, 1, 'within the 45s cache window the same provider is not read again')
+})
 })
