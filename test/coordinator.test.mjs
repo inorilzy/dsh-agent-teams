@@ -997,13 +997,14 @@ test('a hold failure after a pump error does not surface as an unhandled rejecti
     })
     const run = [...co.runs.values()][0]
     await until(() => run.work.size === 1, 'worker running')
-    // The next pump still has a ready ticket, so it will call _trustedTip.
     run.db.hold = () => {
       throw new Error('SQLITE_FULL: database or disk is full')
     }
     const foreign = await git(cwd, 'commit-tree', '-m', 'x', 'HEAD^{tree}')
     await git(cwd, 'update-ref', 'refs/heads/integration/wk', foreign)
-    co._wake(run)
+    // The lane is full, so a pump here does not read the integration ref. The
+    // worker's submission is what makes the next pump call _trustedTip.
+    worker.release()
     const held = await until(async () => {
       const s = await co.status(q)
       return s.diagnostic && s

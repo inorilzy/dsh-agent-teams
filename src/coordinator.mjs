@@ -1806,7 +1806,11 @@ export class Coordinator {
     )
     if (!submitted && !ready.length && !unverified.length && !rejected.length) return
     this._checkPolicy(run)
-    const tip = await this._trustedTip(run)
+    // Reading the integration ref costs git processes on every pump. Only the
+    // paths below that act on it need it up front; a run whose ready tickets are
+    // all waiting (full lane, backoff, preset limit) skips the read, and the
+    // ready loop reads it just before the first dispatch instead.
+    let tip = submitted || unverified.length || rejected.length ? await this._trustedTip(run) : null
     for (const t of rejected) {
       const fresh = run.db.get(t.id)
       if (fresh.status === 'SUBMITTED' && fresh.lease === t.lease && fresh.sourceSha === t.sourceSha)
@@ -1918,6 +1922,7 @@ export class Coordinator {
         this._later(run, wait)
         continue
       }
+      tip ??= await this._trustedTip(run)
       const base = old.baseSha ?? tip
       for (const dep of old.dependsOn) {
         requireValue(
