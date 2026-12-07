@@ -393,7 +393,13 @@ test('a recorded worker-side result is reused after a restart instead of running
     await co.close()
     co = new Coordinator({ ...settings, launch: worker() })
     await co.attach(q)
+    // Y was in the lane when the host shut down, so it stays submitted. Release
+    // the gate so that check can finish and X can be published behind it.
+    await rm(gate)
     await until(async () => (await co.status(q)).tickets.find((r) => r.id === 'X').status === 'INTEGRATED', 'X integrated')
+    const y = (await co.status(q)).tickets.find((r) => r.id === 'Y')
+    assert.equal(y.status, 'INTEGRATED')
+    assert.equal(y.attempt, 1)
     const events = ledger(co, 'reuse').events()
     const results = ofType(events, 'worker_verify_finished').filter((e) => e.ticketId === 'X')
     assert.equal(results.length, 1, 'not checked again')

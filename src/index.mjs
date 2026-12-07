@@ -725,6 +725,7 @@ export function apply(ctx, config = {}, { importer = importTickets, reporter = w
               manifest = args.manifest
             }
             const importFrom = manifest?.import_from ?? manifest?.importFrom
+            let importWarnings
             if (importFrom !== undefined) {
               const imported = await importer({
                 cwd,
@@ -732,6 +733,9 @@ export function apply(ctx, config = {}, { importer = importTickets, reporter = w
                 repo: manifest.import_repo ?? manifest.importRepo,
               })
               manifest = mergeImportedManifest(imported, manifest)
+              if (Array.isArray(imported.warnings) && imported.warnings.length) {
+                importWarnings = imported.warnings
+              }
             }
             if ([...investigators.values()].includes(agent.id))
               throw new Error('Wait for the pre-DAG investigation to report before submitting the plan')
@@ -740,7 +744,11 @@ export function apply(ctx, config = {}, { importer = importTickets, reporter = w
             try {
               const result = await coordinator.start({ ...request, manifest })
               submitted.add(agent.id)
-              return JSON.parse(JSON.stringify(result))
+              const out = JSON.parse(JSON.stringify(result))
+              if (importWarnings?.length) {
+                out.warnings = [...(Array.isArray(out.warnings) ? out.warnings : []), ...importWarnings]
+              }
+              return out
             } finally {
               submitting.delete(agent.id)
             }

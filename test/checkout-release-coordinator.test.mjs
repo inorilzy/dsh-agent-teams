@@ -195,3 +195,100 @@ test('a final-check probe holding an ignored credential is kept and surfaced; re
     await leaky.co.close()
   }
 })
+
+const pinRefs = (cwd) => git(cwd, 'for-each-ref', '--format=%(refname)', 'refs/dsh-agent-teams/candidates')
+
+test('a candidate whose checks fail leaves neither a checkout nor a pin behind', { timeout: limit(90000) }, async (t) => {
+  const cwd = await repo(t)
+  const co = new Coordinator({
+    checks: { bad: [script('process.exit(3)')] },
+    autoCleanup: false,
+    maxConflictRetries: 0,
+    notify: async () => true,
+    launch: async (job) => ({ dispose: async () => {}, result: (async () => { await commit(job); return { ok: true } })() }),
+  })
+  const q = { cwd, parentId: 'captain', runId: 'candidate-fails' }
+  try {
+    await co.start({ ...q, manifest: { spec_id: 'fails', tickets: [{ id: 'A', title: 'A', depends_on: [], verify: ['bad'] }] } })
+    const [file] = co.runs.keys()
+    const run = co.runs.get(file)
+    await until(async () => (await co.status(q)).counts.NEEDS_ATTENTION === 1 && !run.integration, 'failed check and idle')
+    assert.deepEqual(await readdir(join(run.root, 'candidates')), [])
+    assert.equal(await pinRefs(cwd), '')
+    assert.equal((await git(cwd, 'worktree', 'list', '--porcelain')).includes('candidates'), false)
+    assert.deepEqual(run.db.events().filter((e) => e.type === 'checkout_release_kept'), [])
+  } finally {
+    await co.close()
+  }
+})
+
+test('a candidate refused release stays pinned with its checkout, and the failure is in the ledger', { timeout: limit(90000) }, async (t) => {
+  const cwd = await repo(t)
+  const co = new Coordinator({
+    checks: { leakyBad: [script("fs.writeFileSync('local.env','x');process.exit(3)")] },
+    autoCleanup: false,
+    maxConflictRetries: 0,
+    notify: async () => true,
+    launch: async (job) => ({ dispose: async () => {}, result: (async () => { await commit(job); return { ok: true } })() }),
+  })
+  const q = { cwd, parentId: 'captain', runId: 'candidate-kept' }
+  try {
+    await co.start({ ...q, manifest: { spec_id: 'kept', tickets: [{ id: 'A', title: 'A', depends_on: [], verify: ['leakyBad'] }] } })
+    const [file] = co.runs.keys()
+    const run = co.runs.get(file)
+    await until(async () => (await co.status(q)).counts.NEEDS_ATTENTION === 1 && !run.integration, 'failed check and idle')
+    const left = await readdir(join(run.root, 'candidates'))
+    assert.equal(left.length, 1)
+    const event = run.db.events().find((e) => e.type === 'checkout_release_kept')
+    assert.match(event.message, /ignored: "local\.env"/)
+    // The kept checkout keeps its merge pinned, so the commit stays reachable for inspection.
+    const head = await git(join(run.root, 'candidates', left[0]), 'rev-parse', 'HEAD')
+    assert.equal(await pinRefs(cwd), 'refs/dsh-agent-teams/candidates/' + head)
+    // dag_cleanup leaves the pin to its checkout while that stands, and drops neither.
+    const first = await co.cleanup(q)
+    assert.deepEqual(first.leftovers.map((r) => [r.kind, r.status]), [['candidate', 'skipped']])
+    assert.equal(await pinRefs(cwd), 'refs/dsh-agent-teams/candidates/' + head)
+  } finally {
+    await co.close()
+  }
+})
+
+test('dag_cleanup drops orphan pins whose commit is integrated, keeps the rest, and waits while checks run', { timeout: limit(90000) }, async (t) => {
+  const cwd = await repo(t)
+  const co = new Coordinator({
+    checks,
+    autoCleanup: false,
+    notify: async () => true,
+    launch: async (job) => ({ dispose: async () => {}, result: (async () => { await commit(job); return { ok: true } })() }),
+  })
+  const q = { cwd, parentId: 'captain', runId: 'orphan-pins' }
+  try {
+    await co.start({ ...q, manifest: { spec_id: 'pins', tickets: [{ id: 'A', title: 'A', depends_on: [], verify: ['built'] }] } })
+    const [file] = co.runs.keys()
+    const run = co.runs.get(file)
+    await until(async () => (await co.status(q)).complete && !run.integration, 'complete and idle')
+    const landed = await git(cwd, 'rev-parse', 'integration/orphan-pins')
+    const seed = await git(cwd, 'rev-parse', 'main')
+    const unreachable = await git(cwd, 'commit-tree', '-m', 'orphan', '-p', seed, seed + '^{tree}')
+    const pin = (sha) => 'refs/dsh-agent-teams/candidates/' + sha
+    await git(cwd, 'update-ref', pin(landed), landed)
+    await git(cwd, 'update-ref', pin(unreachable), unreachable)
+
+    // A run with a probe or candidate in use sweeps nothing, pins included.
+    run.integration = { final: false }
+    assert.match((await co.cleanup(q)).leftovers[0].reason, /deferred/)
+    run.integration = null
+    assert.deepEqual((await pinRefs(cwd)).split('\n').sort(), [pin(landed), pin(unreachable)].sort())
+
+    const swept = await co.cleanup(q)
+    assert.deepEqual(swept.leftovers.map((r) => [r.kind, r.status, r.path]), [
+      ['pin', 'removed', pin(landed)],
+      ['pin', 'skipped', pin(unreachable)],
+    ].sort((x, y) => (x[2] < y[2] ? -1 : 1)))
+    assert.equal(await pinRefs(cwd), pin(unreachable))
+    assert.equal(await git(cwd, 'cat-file', '-t', unreachable), 'commit')
+    assert.equal(run.db.events().filter((e) => e.type === 'checkout_swept').length, 1)
+  } finally {
+    await co.close()
+  }
+})
