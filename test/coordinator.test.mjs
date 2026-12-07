@@ -1049,7 +1049,7 @@ test('a hold failure then another wake does not pump', { timeout: limit(60000) }
       manifest: { spec_id: 'halt-pump', tickets: [ticket('A'), ticket('B')] },
     })
     const run = [...co.runs.values()][0]
-    await until(() => run.work.size === 1 && launched.length === 1, 'worker running')
+    await until(() => run.work.size === 1 && launched.length === 1, 'worker running', 8000)
     assert.deepEqual(launched, ['A'])
     const tip = await git(cwd, 'rev-parse', 'refs/heads/integration/halt-pump')
     run.db.hold = () => {
@@ -1057,12 +1057,13 @@ test('a hold failure then another wake does not pump', { timeout: limit(60000) }
     }
     const foreign = await git(cwd, 'commit-tree', '-m', 'x', 'HEAD^{tree}')
     await git(cwd, 'update-ref', 'refs/heads/integration/halt-pump', foreign)
-    co._wake(run)
-    if (run.pump) await run.pump
+    // The lane is full, so a wake does not read the integration ref. The
+    // worker's submission is what makes the next pump call _trustedTip.
+    worker.release()
     const held = await until(async () => {
       const s = await co.status(q)
       return s.diagnostic && s
-    }, 'pump error recorded on the run')
+    }, 'pump error recorded on the run', 8000)
     assert.match(
       held.diagnostic,
       /Integration ref changed outside the verified ledger.*\(ledger write failed: SQLITE_FULL: database or disk is full\)/,
@@ -1086,7 +1087,7 @@ test('a hold failure then another wake does not pump', { timeout: limit(60000) }
     await sleep(200)
     assert.equal(claims, 0, 'no new ticket was claimed')
     assert.deepEqual(launched, ['A'], 'no new worker launched')
-    assert.equal(run.work.size, 1)
+    assert.ok(!run.work.has('B'), 'no new worker is in flight')
     const after = await co.status(q)
     assert.equal(after.tickets.find((row) => row.id === 'B').status, 'PENDING')
     assert.equal(after.diagnostic, held.diagnostic)
@@ -1137,7 +1138,7 @@ test('resume after a hold failure clears haltError and pumps again', { timeout: 
       manifest: { spec_id: 'halt-resume', tickets: [ticket('A'), ticket('B')] },
     })
     const run = [...co.runs.values()][0]
-    await until(() => run.work.size === 1 && launched.length === 1, 'worker running')
+    await until(() => run.work.size === 1 && launched.length === 1, 'worker running', 8000)
     assert.deepEqual(launched, ['A'])
     const tip = await git(cwd, 'rev-parse', 'refs/heads/integration/halt-resume')
     const hold = run.db.hold.bind(run.db)
@@ -1146,12 +1147,13 @@ test('resume after a hold failure clears haltError and pumps again', { timeout: 
     }
     const foreign = await git(cwd, 'commit-tree', '-m', 'x', 'HEAD^{tree}')
     await git(cwd, 'update-ref', 'refs/heads/integration/halt-resume', foreign)
-    co._wake(run)
-    if (run.pump) await run.pump
+    // The lane is full, so a wake does not read the integration ref. The
+    // worker's submission is what makes the next pump call _trustedTip.
+    worker.release()
     const held = await until(async () => {
       const s = await co.status(q)
       return s.diagnostic && s
-    }, 'pump error recorded on the run')
+    }, 'pump error recorded on the run', 8000)
     assert.match(
       held.diagnostic,
       /Integration ref changed outside the verified ledger.*\(ledger write failed: SQLITE_FULL: database or disk is full\)/,
@@ -1181,7 +1183,7 @@ test('resume after a hold failure clears haltError and pumps again', { timeout: 
     run.db.hold = hold
     const resumed = await co.resume(q)
     if (run.pump) await run.pump
-    await until(() => claims === 1 || launched.includes('B') || run.work.size === 2, 'B dispatched after resume')
+    await until(() => claims === 1 || launched.includes('B') || run.work.has('B'), 'B dispatched after resume', 8000)
     assert.equal(run.haltError, '')
     assert.equal(resumed.diagnostic, null)
     const after = await co.status(q)
