@@ -1680,6 +1680,19 @@ export class RunStore {
   }
 
   /**
+   * A probe or candidate checkout that was kept instead of removed, or leftovers
+   * the cleanup swept: checkout_release_kept { kind, path } or
+   * checkout_swept { removed, skipped: [{ path, reason }] }. Ledger-only.
+   */
+  recordCheckoutRelease(type, message, details) {
+    if (!['checkout_release_kept', 'checkout_swept'].includes(type))
+      throw new TypeError('not a checkout-release event: ' + type)
+    text(message, 'message')
+    record(details, 'details')
+    this.#transaction(() => this.#event(type, null, message, details))
+  }
+
+  /**
    * When each ticket last entered SUBMITTED, as the ledger sequence of that
    * submitted event: the merge train takes submissions first in, first out.
    */

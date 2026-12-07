@@ -16,7 +16,7 @@ import { normalizeManifest, RunStore } from '../src/store.mjs'
 
 const exec = promisify(execFile)
 const syncGit = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
-const checks = { syntax: [[process.execPath, '--check', 'module.js']] }
+const checks = { syntax: [[process.execPath, '--check', 'module.mjs']] }
 
 async function until(check) {
   const deadline = Date.now() + 60000
@@ -53,8 +53,8 @@ async function fixture(t, { phase = 'claimed', stopped = false, completed = fals
   if (['launch_requested', 'acknowledged'].includes(phase)) assert.ok(db.recordDispatch('A', identity, 'launch_requested'))
   if (phase === 'acknowledged') assert.ok(db.recordDispatch('A', identity, 'acknowledged', 'host-message'))
   if (completed) {
-    writeFileSync(join(row.path, 'module.js'), invalid ? 'export default (\n' : 'export default 1\n')
-    syncGit(row.path, 'add', 'module.js')
+    writeFileSync(join(row.path, 'module.mjs'), invalid ? 'export default (\n' : 'export default 1\n')
+    syncGit(row.path, 'add', 'module.mjs')
     syncGit(row.path, 'commit', '-qm', 'Done\n\nDAG-Run: dispatch\nDAG-Ticket: A\nDAG-Attempt: 1\nDAG-Complete: yes')
   }
   if (mode !== 'active') db.setMode(mode)
@@ -64,8 +64,8 @@ async function fixture(t, { phase = 'claimed', stopped = false, completed = fals
     canRetry: async ({ childId }) => childId === row.childId && evidence.stopped,
     launch: async (input) => {
       evidence.launches++
-      writeFileSync(join(input.cwd, 'module.js'), 'export default 2\n')
-      await exec('git', ['add', 'module.js'], { cwd: input.cwd })
+      writeFileSync(join(input.cwd, 'module.mjs'), 'export default 2\n')
+      await exec('git', ['add', 'module.mjs'], { cwd: input.cwd })
       await exec('git', ['commit', '-qm', `Done\n\nDAG-Run: dispatch\nDAG-Ticket: A\nDAG-Attempt: ${input.attempt}\nDAG-Complete: yes`], { cwd: input.cwd })
       return { messageId: 'new-message', result: Promise.resolve({ ok: true }), dispose: async () => {} }
     },

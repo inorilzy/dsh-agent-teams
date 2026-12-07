@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { mkdtemp, mkdir, writeFile, readFile, rename, rm, access } from 'node:fs/promises'
+import { mkdtemp, mkdir, writeFile, readFile, readdir, rename, rm, access } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import {
@@ -20,6 +20,12 @@ import {
   readCommitMessage,
   publishCandidate,
   releaseCandidate,
+  addProbe,
+  releaseProbe,
+  sweepCheckouts,
+  sweepCandidatePins,
+  unpinCandidate,
+  buildTrain,
   cleanupWorktree,
   isRegenerable,
   runChecks,
@@ -174,6 +180,213 @@ test('trial merges use exact parents, cannot publish a stale tip or checked-out 
   await assert.rejects(releaseCandidate(repo, unowned, fresh), /not a candidate owned/)
   await access(unowned)
   await releaseCandidate(repo, trialB, fresh)
+})
+
+async function ignoreInCommon(main, patterns) {
+  await writeFile(join(main, '.git', 'info', 'exclude'), patterns)
+}
+
+test('release removes a probe and a candidate that hold only ignored regenerable output', async (t) => {
+  const { root, main, repo, base } = await fixture(t)
+  await initIntegration(repo, target, base)
+  await ignoreInCommon(main, 'node_modules/\n__pycache__/\nbuild/\n')
+  const a = join(root, 'a')
+  await prepareWorktree(repo, a, 'ticket/test-run/A', base)
+  const aTip = await finish(a, 'A.txt', 'A', 'Finish A')
+
+  const trial = join(root, 'candidates', 'candidate-a')
+  const candidate = await buildCandidate(repo, trial, base, aTip)
+  await mkdir(join(trial, 'node_modules', 'pkg'), { recursive: true })
+  await writeFile(join(trial, 'node_modules', 'pkg', 'index.js'), 'x')
+  await mkdir(join(trial, 'build'), { recursive: true })
+  await writeFile(join(trial, 'build', 'out.js'), 'x')
+  await releaseCandidate(repo, trial, candidate)
+  await assert.rejects(access(trial))
+
+  const probe = join(root, 'probes', 'probe-a')
+  await addProbe(repo, probe, base)
+  await mkdir(join(probe, 'node_modules', 'pkg'), { recursive: true })
+  await writeFile(join(probe, 'node_modules', 'pkg', 'index.js'), 'x')
+  await mkdir(join(probe, 'src', '__pycache__'), { recursive: true })
+  await writeFile(join(probe, 'src', '__pycache__', 'm.pyc'), 'x')
+  await releaseProbe(repo, probe, base)
+  await assert.rejects(access(probe))
+  assert.equal(await g(main, 'worktree', 'list', '--porcelain').then((out) => out.includes('probe-a')), false)
+})
+
+test('release keeps a probe and a candidate that hold a credential, and names the file', async (t) => {
+  const { root, main, repo, base } = await fixture(t)
+  await initIntegration(repo, target, base)
+  await ignoreInCommon(main, 'node_modules/\n*.env\nbuild/\n')
+  const a = join(root, 'a')
+  await prepareWorktree(repo, a, 'ticket/test-run/A', base)
+  const aTip = await finish(a, 'A.txt', 'A', 'Finish A')
+
+  const trial = join(root, 'candidates', 'candidate-a')
+  const candidate = await buildCandidate(repo, trial, base, aTip)
+  await mkdir(join(trial, 'node_modules', 'pkg'), { recursive: true })
+  await writeFile(join(trial, 'node_modules', 'pkg', 'index.js'), 'x')
+  await writeFile(join(trial, 'local.env'), 'secret')
+  await assert.rejects(releaseCandidate(repo, trial, candidate), /Candidate retained.*ignored: "local\.env"/s)
+  assert.equal(await readFile(join(trial, 'local.env'), 'utf8'), 'secret')
+
+  const probe = join(root, 'probes', 'probe-a')
+  await addProbe(repo, probe, base)
+  await mkdir(join(probe, 'build'), { recursive: true })
+  await writeFile(join(probe, 'build', 'out.js'), 'x')
+  await writeFile(join(probe, 'build', '.env'), 'secret')
+  await assert.rejects(releaseProbe(repo, probe, base), /Probe retained.*ignored: "build\/\.env"/s)
+  assert.equal(await readFile(join(probe, 'build', '.env'), 'utf8'), 'secret')
+
+  // Once the credential is gone, the same call succeeds and the regenerable output goes with it.
+  await rm(join(trial, 'local.env'))
+  await releaseCandidate(repo, trial, candidate)
+  await rm(join(probe, 'build', '.env'))
+  await releaseProbe(repo, probe, base)
+  await assert.rejects(access(trial))
+  await assert.rejects(access(probe))
+})
+
+test('sweep removes leftover probes and candidates, and keeps anything with local files or no owner', async (t) => {
+  const { root, main, repo, base } = await fixture(t)
+  await initIntegration(repo, target, base)
+  await ignoreInCommon(main, 'node_modules/\n*.env\n')
+  const a = join(root, 'a')
+  await prepareWorktree(repo, a, 'ticket/test-run/A', base)
+  const aTip = await finish(a, 'A.txt', 'A', 'Finish A')
+  const run = join(root, 'run')
+  const probes = (name) => join(run, 'probes', name)
+  const candidates = (name) => join(run, 'candidates', name)
+  const put = async (dir, file, data = 'x') => {
+    await mkdir(join(dir, file, '..'), { recursive: true })
+    await writeFile(join(dir, file), data)
+  }
+
+  // Leftovers that may go: regenerable output only (the checks ran, release never happened).
+  await addProbe(repo, probes('built'), base)
+  await put(probes('built'), 'node_modules/pkg/index.js')
+  await addProbe(repo, probes('plain'), base)
+  const merged = await buildCandidate(repo, candidates('merged'), base, aTip)
+  await put(candidates('merged'), 'node_modules/pkg/index.js')
+  // Leftovers that must stay.
+  await addProbe(repo, probes('secret'), base)
+  await put(probes('secret'), 'local.env', 'secret')
+  await addProbe(repo, probes('untracked'), base)
+  await put(probes('untracked'), 'notes.txt', 'draft')
+  await addProbe(repo, probes('detached-work'), base)
+  await g(probes('detached-work'), 'config', 'user.name', 'DAG test')
+  await g(probes('detached-work'), 'config', 'user.email', 'test@example.invalid')
+  await writeFile(join(probes('detached-work'), 'new.txt'), 'new')
+  await g(probes('detached-work'), 'add', 'new.txt')
+  await g(probes('detached-work'), 'commit', '-qm', 'Unpublished work')
+  await mkdir(join(run, 'probes', 'foreign'), { recursive: true })
+  await g(main, 'worktree', 'add', '--detach', probes('not-ours'), base)
+  await mkdir(join(run, 'probes', 'not-a-worktree'))
+  await put(join(run, 'probes', 'not-a-worktree'), 'keep.txt', 'mine')
+
+  const results = await sweepCheckouts(repo, run)
+  const by = Object.fromEntries(results.map((r) => [r.path.slice(run.length + 1).replace(/\\/g, '/'), r]))
+  for (const name of ['probes/built', 'probes/plain', 'candidates/merged', 'probes/foreign'])
+    assert.equal(by[name].status, 'removed', name)
+  for (const [name, reason] of [
+    ['probes/secret', /ignored: "local\.env"/],
+    ['probes/untracked', /local files|untracked: "notes\.txt"/],
+    ['probes/detached-work', /not reachable from any ref/],
+    ['probes/not-ours', /not a probe owned/],
+    ['probes/not-a-worktree', /not a registered worktree/],
+  ]) {
+    assert.equal(by[name].status, 'skipped', name)
+    assert.match(by[name].reason, reason, name)
+  }
+  assert.deepEqual((await readdir(join(run, 'probes'))).sort(), ['detached-work', 'not-a-worktree', 'not-ours', 'secret', 'untracked'])
+  assert.deepEqual(await readdir(join(run, 'candidates')), [])
+  assert.equal(await readFile(join(probes('secret'), 'local.env'), 'utf8'), 'secret')
+  assert.equal(await readFile(join(run, 'probes', 'not-a-worktree', 'keep.txt'), 'utf8'), 'mine')
+  assert.equal(await readFile(join(probes('untracked'), 'notes.txt'), 'utf8'), 'draft')
+  // The merge a swept candidate held stays reachable through its pin.
+  assert.equal(await g(main, 'cat-file', '-t', merged), 'commit')
+
+  // Tidying a kept one lets the next sweep take it; repeating is harmless.
+  await rm(join(probes('secret'), 'local.env'))
+  const again = await sweepCheckouts(repo, run)
+  assert.equal(again.find((r) => r.path === probes('secret')).status, 'removed')
+  assert.equal(again.find((r) => r.path === probes('not-ours')).status, 'skipped')
+  assert.deepEqual(await sweepCheckouts(repo, join(root, 'no-such-run')), [])
+  await assert.rejects(sweepCheckouts(repo, 'relative/run'), /absolute/)
+})
+
+const pins = (main) => g(main, 'for-each-ref', '--format=%(refname)', 'refs/dsh-agent-teams/candidates')
+
+test('unpinCandidate is idempotent and a failed train drops the pins of its earlier merges', async (t) => {
+  const { root, main, repo, base } = await fixture(t)
+  await initIntegration(repo, target, base)
+  const a = join(root, 'a')
+  await prepareWorktree(repo, a, 'ticket/test-run/A', base)
+  const aTip = await finish(a, 'A.txt', 'A', 'Finish A')
+  const trial = join(root, 'candidates', 'trial')
+  const candidate = await buildCandidate(repo, trial, base, aTip)
+  assert.equal(await pins(main), 'refs/dsh-agent-teams/candidates/' + candidate)
+  assert.equal(await unpinCandidate(repo, candidate), true)
+  assert.equal(await unpinCandidate(repo, candidate), false)
+  await releaseCandidate(repo, trial, candidate)
+
+  // The second source already belongs to the train base, which fails the train after one merge.
+  const train = join(root, 'candidates', 'train')
+  const error = await buildTrain(repo, train, base, [aTip, base]).then(
+    () => null,
+    (err) => err,
+  )
+  assert.match(error.message, /already belongs/)
+  assert.equal(error.sourceSha, base)
+  assert.equal(error.headSha, await resolveRef(train, 'HEAD'))
+  assert.deepEqual(error.unpinFailures, [])
+  assert.equal(await pins(main), '')
+  // The checkout is clean at the last merge, so the caller can release it.
+  await releaseCandidate(repo, train, error.headSha)
+  await assert.rejects(access(train))
+})
+
+test('sweeping pins drops only a pin whose commit is reachable elsewhere and held by no checkout', async (t) => {
+  const { root, main, repo, base } = await fixture(t)
+  await initIntegration(repo, target, base)
+  const [a, b, c] = ['a', 'b', 'c'].map((id) => join(root, id))
+  const tips = []
+  for (const [id, dir] of [['A', a], ['B', b], ['C', c]]) {
+    await prepareWorktree(repo, dir, 'ticket/test-run/' + id, base)
+    tips.push(await finish(dir, id + '.txt', id, 'Finish ' + id))
+  }
+  // Integrated: published, but its pin was left behind (the housekeeping delete failed).
+  const trialA = join(root, 'candidates', 'a')
+  const integrated = await buildCandidate(repo, trialA, base, tips[0])
+  await releaseCandidate(repo, trialA, integrated)
+  await publishCandidate(repo, target, base, integrated)
+  await g(main, 'update-ref', 'refs/dsh-agent-teams/candidates/' + integrated, integrated)
+  // Live: a candidate checkout still stands on the unpublished merge.
+  const live = await buildCandidate(repo, join(root, 'candidates', 'b'), integrated, tips[1])
+  // Orphan: the checkout is gone and nothing else holds the unpublished merge.
+  const trialC = join(root, 'candidates', 'c')
+  const orphan = await buildCandidate(repo, trialC, integrated, tips[2])
+  await releaseCandidate(repo, trialC, orphan)
+  // Not ours: a ref in the pin namespace whose name is not a commit ID.
+  await g(main, 'update-ref', 'refs/dsh-agent-teams/candidates/hand-made', base)
+
+  const results = await sweepCandidatePins(repo)
+  const by = Object.fromEntries(results.map((r) => [r.path.replace('refs/dsh-agent-teams/candidates/', ''), r]))
+  assert.equal(by[integrated].status, 'removed')
+  assert.equal(by[orphan].status, 'skipped')
+  assert.match(by[orphan].reason, /not reachable/)
+  assert.equal(by['hand-made'].status, 'skipped')
+  assert.match(by['hand-made'].reason, /not a pin/)
+  // The live candidate's pin is left to its checkout: no entry, still pinned.
+  assert.equal(live in by, false)
+  assert.deepEqual((await pins(main)).split('\n').sort(), [live, orphan, 'hand-made'].map((x) => 'refs/dsh-agent-teams/candidates/' + x).sort())
+  // The unpublished merges stay reachable; nothing was lost.
+  for (const sha of [live, orphan]) assert.equal(await g(main, 'cat-file', '-t', sha), 'commit')
+  // Repeating changes nothing more.
+  assert.deepEqual((await sweepCandidatePins(repo)).filter((r) => r.status === 'removed'), [])
+  // Once the live checkout is released, its merge is an unreachable orphan too, and is still kept.
+  await releaseCandidate(repo, join(root, 'candidates', 'b'), live)
+  assert.equal((await sweepCandidatePins(repo)).find((r) => r.path.endsWith(live)).status, 'skipped')
 })
 
 test('a content conflict names the files and aborts the trial; the ticket resolves it on its own branch', async (t) => {

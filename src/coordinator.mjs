@@ -869,6 +869,72 @@ export class Coordinator {
       run.haltError ||= message(err)
     }
   }
+  // A probe or candidate checkout that release refused stays on disk. That is
+  // safe (local files are never deleted) but not silent: it goes to the ledger.
+  _releaseKept(run, kind, path, err) {
+    try {
+      run.db.recordCheckoutRelease('checkout_release_kept', kind + ' checkout kept: ' + message(err), { kind, path })
+    } catch {
+      // The ledger is closing; the checkout is still there for the next cleanup sweep.
+    }
+  }
+  // Release a candidate's checkout and then its pin. The pin goes only with the
+  // checkout (a checkout kept for inspection keeps the commit pinned), and never
+  // while a publication intent names the commit: recovery needs it reachable.
+  // Failures are recorded in the ledger and never replace the error that ended the job.
+  async _dropCandidate(run, path, candidate, { keepPin = () => false } = {}) {
+    let repo
+    try {
+      repo = run.db.meta().repo
+      await git.releaseCandidate(repo, path, candidate)
+    } catch (err) {
+      this._releaseKept(run, 'candidate', path, err)
+      return false
+    }
+    await this._unpin(run, repo, candidate, keepPin)
+    return true
+  }
+  async _unpin(run, repo, sha, keepPin = () => false) {
+    try {
+      if (keepPin(sha) || run.db.intents().some((i) => i.candidateSha === sha)) return
+      await git.unpinCandidate(repo, sha)
+    } catch (err) {
+      this._releaseKept(run, 'pin', 'refs/dsh-agent-teams/candidates/' + sha, err)
+    }
+  }
+  // Leftover probe and candidate checkouts of a run, removed under the same
+  // rules as release. Skipped while this run has a probe or candidate in use;
+  // that cannot change during the call, because jobs start inside the same serial queue.
+  async _sweepCheckouts(run) {
+    if (this.stopping) return []
+    if (run.integration || run.verifying.size)
+      return [{ kind: 'run', path: run.root, status: 'skipped', reason: 'checks are running; sweep deferred' }]
+    let results
+    try {
+      const repo = run.db.meta().repo
+      results = await git.sweepCheckouts(repo, run.root)
+      // After the checkouts, so a pin freed by a removed checkout goes in the same pass.
+      results.push(...(await git.sweepCandidatePins(repo)))
+    } catch (err) {
+      return [{ kind: 'run', path: run.root, status: 'skipped', reason: 'refused: ' + message(err) }]
+    }
+    if (results.length) {
+      const skipped = results.filter((r) => r.status === 'skipped')
+      try {
+        run.db.recordCheckoutRelease(
+          'checkout_swept',
+          'Swept ' + (results.length - skipped.length) + ' leftover checkout(s) and pin(s); kept ' + skipped.length,
+          {
+            removed: results.length - skipped.length,
+            skipped: skipped.slice(0, 20).map((r) => ({ path: r.path, reason: String(r.reason).slice(0, 500) })),
+          },
+        )
+      } catch {
+        // Recording is best effort; the result still reaches the caller.
+      }
+    }
+    return results
+  }
   _setMode(run, mode) {
     run.db.setMode(mode)
     run.trust.mode = run.db.meta().mode
@@ -1343,7 +1409,8 @@ export class Coordinator {
   async cleanup(q) {
     const run = await this._open(q)
     const results = await serial(run, () => this._cleanup(run, true))
-    return { ...this._snapshot(run), results }
+    const leftovers = results.leftovers ?? []
+    return { ...this._snapshot(run), results: [...results], leftovers }
   }
 
   /**
@@ -1448,6 +1515,8 @@ export class Coordinator {
       run.db.recordCleanup(t.id, result.status, result.reason ?? null)
       results.push({ id: t.id, ...result })
     }
+    // Leftover probes and candidates, whatever the tickets did; results stay per ticket.
+    results.leftovers = await this._sweepCheckouts(run)
     return results
   }
 
@@ -2184,84 +2253,84 @@ export class Coordinator {
       candidate = await git.buildCandidate(m.repo, candidatePath, tip, row.sourceSha)
     } catch (err) {
       // The conflicted trial was aborted back to the tip; drop the clean checkout.
-      if (err.conflicts) await git.releaseCandidate(m.repo, candidatePath, tip).catch(() => {})
+      if (err.conflicts)
+        await git.releaseCandidate(m.repo, candidatePath, tip).catch((e) => this._releaseKept(run, 'candidate', candidatePath, e))
       throw err
     }
-    let checkIds = usedChecks([row, ...run.db.tickets().filter((t) => t.status === 'INTEGRATED')])
-    const end = endMode(m.manifest)
-    const fastOnly = (ids) => ids.filter((id) => m.manifest.checkMeta?.[id]?.fast === true)
-    // An end-mode lane runs only the fast checks. A plan that marked none fast
-    // runs every check here instead, so a missing check_meta never lands a
-    // ticket with no check at all before the final full check.
-    if (end && hasFastCheck(m.manifest)) checkIds = fastOnly(checkIds)
-    else if (workerMode(m.manifest)) {
-      // worker: the worker-side checks covered this tip exactly, so only the fast
-      // ones run again; once the tip moved, everything runs again on the candidate.
-      const covered = run.db.workerVerify(row.id, row.sourceSha)?.coveredTip ?? null
-      if (covered === tip) checkIds = fastOnly(checkIds)
-      else
-        run.db.recordReverify(row.id, {
-          reason: covered ? 'tip-moved' : 'not-covered',
-          coveredTip: covered,
-          tipSha: tip,
-          checks: checkIds,
-        })
-    }
-    const runIds = await this._selectChecks(run, row.id, 'lane', checkIds, tip, candidate)
-    const commands = runIds.flatMap((id) => run.checks[id].map((argv) => ({ id, argv })))
-    const options = { signal: job.ctrl.signal, timeoutMs: this.checkTimeoutMs }
-    run.db.recordVerifyStart(row.id, runIds)
-    for (const [index, { id, argv }] of commands.entries()) {
-      job.phase = { stage: 'verify', checkId: id, index: index + 1, total: commands.length }
-      let began
-      let ok = false
-      try {
-        await this._runChecks(job, candidatePath, [argv], options, () => { began = Date.now() })
-        ok = true
-      } finally {
-        run.db.recordCheck(row.id, { checkId: id, ms: began === undefined ? 0 : Date.now() - began, ok, aborted: !ok && job.ctrl.signal.aborted })
+    // From here the candidate exists as a checkout and a pin. Whatever ends this
+    // method (checks failed, cancelled, a lost race, a refused publication), both are released.
+    try {
+      let checkIds = usedChecks([row, ...run.db.tickets().filter((t) => t.status === 'INTEGRATED')])
+      const end = endMode(m.manifest)
+      const fastOnly = (ids) => ids.filter((id) => m.manifest.checkMeta?.[id]?.fast === true)
+      // An end-mode lane runs only the fast checks. A plan that marked none fast
+      // runs every check here instead, so a missing check_meta never lands a
+      // ticket with no check at all before the final full check.
+      if (end && hasFastCheck(m.manifest)) checkIds = fastOnly(checkIds)
+      else if (workerMode(m.manifest)) {
+        // worker: the worker-side checks covered this tip exactly, so only the fast
+        // ones run again; once the tip moved, everything runs again on the candidate.
+        const covered = run.db.workerVerify(row.id, row.sourceSha)?.coveredTip ?? null
+        if (covered === tip) checkIds = fastOnly(checkIds)
+        else
+          run.db.recordReverify(row.id, {
+            reason: covered ? 'tip-moved' : 'not-covered',
+            coveredTip: covered,
+            tipSha: tip,
+            checks: checkIds,
+          })
       }
-    }
-    job.phase = { stage: 'publish' }
-    await git.assertCandidate(m.repo, candidatePath, candidate)
-    await serial(run, async () => {
-      if (this.stopping || run.db.meta().mode !== 'active') return
-      const t = run.db.get(row.id)
-      if (t.status !== 'SUBMITTED' || t.lease !== row.lease || t.sourceSha !== row.sourceSha) return
-      this._checkLedger(run)
-      this._checkPolicy(run)
-      await this._trustedTip(run)
-      requireValue((await stampedSource(m, t)) === row.sourceSha, 'Worker branch moved after submission')
-      for (const id of t.dependsOn) {
-        const p = run.db.get(id)
+      const runIds = await this._selectChecks(run, row.id, 'lane', checkIds, tip, candidate)
+      const commands = runIds.flatMap((id) => run.checks[id].map((argv) => ({ id, argv })))
+      const options = { signal: job.ctrl.signal, timeoutMs: this.checkTimeoutMs }
+      run.db.recordVerifyStart(row.id, runIds)
+      for (const [index, { id, argv }] of commands.entries()) {
+        job.phase = { stage: 'verify', checkId: id, index: index + 1, total: commands.length }
+        let began
+        let ok = false
+        try {
+          await this._runChecks(job, candidatePath, [argv], options, () => { began = Date.now() })
+          ok = true
+        } finally {
+          run.db.recordCheck(row.id, { checkId: id, ms: began === undefined ? 0 : Date.now() - began, ok, aborted: !ok && job.ctrl.signal.aborted })
+        }
+      }
+      job.phase = { stage: 'publish' }
+      await git.assertCandidate(m.repo, candidatePath, candidate)
+      await serial(run, async () => {
+        if (this.stopping || run.db.meta().mode !== 'active') return
+        const t = run.db.get(row.id)
+        if (t.status !== 'SUBMITTED' || t.lease !== row.lease || t.sourceSha !== row.sourceSha) return
+        this._checkLedger(run)
+        this._checkPolicy(run)
+        await this._trustedTip(run)
+        requireValue((await stampedSource(m, t)) === row.sourceSha, 'Worker branch moved after submission')
+        for (const id of t.dependsOn) {
+          const p = run.db.get(id)
+          requireValue(
+            p.status === 'INTEGRATED' && (await git.isAncestor(m.repo, p.landedSha, tip)),
+            'Dependency changed before publication',
+          )
+        }
+        await git.assertMergeParents(m.repo, candidate, tip, row.sourceSha)
         requireValue(
-          p.status === 'INTEGRATED' && (await git.isAncestor(m.repo, p.landedSha, tip)),
-          'Dependency changed before publication',
+          run.db.intent(row.id, row.lease, { oldTip: tip, sourceSha: row.sourceSha, candidateSha: candidate }),
+          'Could not record publication intent',
         )
-      }
-      await git.assertMergeParents(m.repo, candidate, tip, row.sourceSha)
-      requireValue(
-        run.db.intent(row.id, row.lease, { oldTip: tip, sourceSha: row.sourceSha, candidateSha: candidate }),
-        'Could not record publication intent',
-      )
-      try {
-        await git.publishCandidate(m.repo, m.ref, tip, candidate)
-        requireValue(
-          run.db.finish(row.id, row.lease, candidate, { complete: !end }),
-          'Ledger did not accept published candidate',
-        )
-      } catch (err) {
-        this._hold(run, err)
-        throw err
-      }
-    })
-    if (run.db.get(row.id).status === 'INTEGRATED') {
-      this._writeback(run, row.id)
-      try {
-        await git.releaseCandidate(m.repo, candidatePath, candidate)
-      } catch {
-        /* Preserve checkout if cleanup cannot be proven safe. */
-      }
+        try {
+          await git.publishCandidate(m.repo, m.ref, tip, candidate)
+          requireValue(
+            run.db.finish(row.id, row.lease, candidate, { complete: !end }),
+            'Ledger did not accept published candidate',
+          )
+        } catch (err) {
+          this._hold(run, err)
+          throw err
+        }
+      })
+      if (run.db.get(row.id).status === 'INTEGRATED') this._writeback(run, row.id)
+    } finally {
+      await this._dropCandidate(run, candidatePath, candidate)
     }
   }
 
@@ -2283,9 +2352,8 @@ export class Coordinator {
     try {
       return await this._checksIn(run, job, path, checkIds, stage, phase, ticketId)
     } finally {
-      await git.releaseProbe(m.repo, path, sha).catch(() => {
-        /* A probe the checks dirtied stays for inspection. */
-      })
+      // A probe the checks left local files in stays for inspection, and the ledger says so.
+      await git.releaseProbe(m.repo, path, sha).catch((err) => this._releaseKept(run, 'probe', path, err))
     }
   }
 
@@ -2345,7 +2413,18 @@ export class Coordinator {
     await serial(run, () => this._checkLedger(run))
     const m = run.db.meta()
     const path = join(run.root, 'candidates', 'train-' + tip.slice(0, 12) + '-' + randomUUID().slice(0, 8))
-    const { merges, conflicts } = await git.buildTrain(m.repo, path, tip, cars.map((t) => t.sourceSha))
+    let built
+    try {
+      built = await git.buildTrain(m.repo, path, tip, cars.map((t) => t.sourceSha))
+    } catch (err) {
+      // buildTrain already dropped the pins of the merges before the failure; a pin it could
+      // not drop is reported here. The checkout goes too when it is clean at the last merge.
+      for (const f of err.unpinFailures ?? [])
+        this._releaseKept(run, 'pin', 'refs/dsh-agent-teams/candidates/' + f.sha, new Error(f.message))
+      if (err.headSha) await this._dropCandidate(run, path, err.headSha)
+      throw err
+    }
+    const { merges, conflicts } = built
     run.trainRetry = 0
     const carOf = new Map(cars.map((t) => [t.sourceSha, t]))
     const last = merges.at(-1)?.sha ?? tip
@@ -2437,13 +2516,19 @@ export class Coordinator {
         }
       })
     } finally {
-      // An open publication intent still needs its merge reachable for recovery.
-      const open = new Set(run.db.intents().map((i) => i.candidateSha))
-      for (const x of merges.filter((x) => !published.includes(carOf.get(x.sourceSha).id) && !open.has(x.sha)))
-        await git.unpinCandidate(m.repo, x.sha).catch(() => {})
-      await git.releaseCandidate(m.repo, path, at).catch(() => {
-        /* Preserve the train checkout if cleanup cannot be proven safe. */
-      })
+      // The checkout goes first. Merges that did not land are unpinned with it; a checkout kept
+      // for inspection keeps them pinned. An open publication intent still needs its merge
+      // reachable for recovery (_unpin checks that).
+      let released
+      try {
+        await git.releaseCandidate(m.repo, path, at)
+        released = true
+      } catch (err) {
+        this._releaseKept(run, 'candidate', path, err)
+      }
+      if (released)
+        for (const x of merges.filter((x) => !published.includes(carOf.get(x.sourceSha).id)))
+          await this._unpin(run, m.repo, x.sha)
     }
   }
 

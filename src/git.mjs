@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'node:child_process'
 import { constants } from 'node:fs'
-import { access, lstat, mkdir, readdir, readFile, realpath, stat, writeFile } from 'node:fs/promises'
+import { access, lstat, mkdir, readdir, readFile, realpath, rmdir, stat, writeFile } from 'node:fs/promises'
 import { basename, delimiter, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
 
@@ -326,8 +326,9 @@ export async function ownChangedFiles(repo, tipSha, sourceSha) {
   return changedFiles(repo, base, sourceSha)
 }
 
+const pinPrefix = 'refs/dsh-agent-teams/candidates/'
 function candidatePin(candidate) {
-  return 'refs/dsh-agent-teams/candidates/' + oid(candidate)
+  return pinPrefix + oid(candidate)
 }
 
 /** Full message of the precise immutable commit, including its completion metadata. */
@@ -487,7 +488,8 @@ export async function buildTrain(repo, path, oldTip, sources) {
     if (await isAncestor(repo, source, head)) {
       const error = new Error('Source ' + source + ' already belongs to the merge train base; inspect the ticket branch')
       error.sourceSha = source
-      for (const x of merges) await git(repo, 'update-ref', '-d', candidatePin(x.sha), x.sha).catch(() => {})
+      error.headSha = head
+      error.unpinFailures = await unpinAll(repo, merges)
       throw error
     }
     try {
@@ -505,8 +507,10 @@ export async function buildTrain(repo, path, oldTip, sources) {
         { cause: err },
       )
       error.sourceSha = source
-      // The merges before it will not be published from this train.
-      for (const x of merges) await git(repo, 'update-ref', '-d', candidatePin(x.sha), x.sha).catch(() => {})
+      error.headSha = head
+      // The merges before it will not be published from this train. A pin that
+      // cannot be dropped is reported on the error, never swallowed.
+      error.unpinFailures = await unpinAll(repo, merges)
       throw error
     }
     const sha = await resolveRef(wt, 'HEAD')
@@ -531,24 +535,42 @@ export async function switchCandidate(repo, path, fromSha, toSha) {
   return assertCandidate(repo, wt, to)
 }
 
-/** Drop the reachability pin of a train merge that will not be published. */
+/**
+ * Drop the reachability pin of a candidate or train merge that will not be
+ * published. Idempotent: a pin that is already gone (publication deletes it) is
+ * not an error. @returns whether a pin was deleted.
+ */
 export async function unpinCandidate(repo, sha) {
-  await git(repo, 'update-ref', '-d', candidatePin(sha), oid(sha))
+  const ref = candidatePin(sha)
+  if ((await optionalGit(repo, 'show-ref', '--verify', '--quiet', ref)) === null) return false
+  await git(repo, 'update-ref', '-d', ref, oid(sha))
+  return true
 }
 
-/** Remove only a clean plugin-owned trial at the requested SHA. Never force deletion. */
+/** Unpin every merge, collecting failures as [{ sha, message }] so the caller can report them. */
+async function unpinAll(repo, merges) {
+  const failed = []
+  for (const x of merges) {
+    try {
+      await unpinCandidate(repo, x.sha)
+    } catch (err) {
+      failed.push({ sha: x.sha, message: String(err?.message ?? err).slice(-500) })
+    }
+  }
+  return failed
+}
+
+/**
+ * Remove only a clean plugin-owned trial at the requested SHA. Never force
+ * deletion. Ignored regenerable output (node_modules, build/) goes with the
+ * checkout; untracked files, credentials and other ignored files keep it, and
+ * the error names them (the same rule as cleanupWorktree).
+ */
 export async function releaseCandidate(repo, path, expectedSha) {
   const wt = checkoutPath(path)
   await assertCandidate(repo, wt, expectedSha)
-  const leftovers = await git(
-    wt,
-    'status',
-    '--porcelain=v1',
-    '--ignored=matching',
-    '--untracked-files=all',
-    '-z',
-  )
-  verify(!leftovers, 'Candidate contains ignored or untracked files; retained at ' + wt)
+  const reason = await localFilesReason(wt)
+  verify(!reason, 'Candidate retained: ' + reason)
   await git(repo, 'worktree', 'remove', '--', wt)
 }
 
@@ -579,12 +601,12 @@ export async function addProbe(repo, path, sha) {
   return wt
 }
 
-/** Remove only a clean probe this plugin created, at the expected commit. Never forces. */
+/** Remove only a clean probe this plugin created, at the expected commit. Never forces; keeps local files like releaseCandidate. */
 export async function releaseProbe(repo, path, sha) {
   const wt = checkoutPath(path)
   await assertProbe(repo, wt, oid(sha))
-  const leftovers = await git(wt, 'status', '--porcelain=v1', '--ignored=matching', '--untracked-files=all', '-z')
-  verify(!leftovers, 'Probe contains ignored or untracked files; retained at ' + wt)
+  const reason = await localFilesReason(wt)
+  verify(!reason, 'Probe retained: ' + reason)
   await git(repo, 'worktree', 'remove', '--', wt)
 }
 
@@ -608,7 +630,7 @@ export async function publishCandidate(repo, ref, oldTip, candidateSha) {
   try {
     await git(repo, 'update-ref', '-d', candidatePin(candidate), candidate)
   } catch {
-    /* safe to retain */
+    /* Retained pin: its commit is on the target now, and sweepCandidatePins drops it later. */
   }
   return candidate
 }
@@ -937,6 +959,122 @@ export async function cleanupWorktree(repo, { path, branch, target, baseRef, roo
   }
   await git(repo, 'worktree', 'prune')
   return { status: 'cleaned' }
+}
+
+/**
+ * Whether a leftover checkout under probes/ or candidates/ may go: plugin-owned
+ * (the private marker), detached, with no unfinished operation, every commit
+ * still reachable from some ref, and no local files (localFilesReason). The
+ * answer is { status: 'removed' } or { status: 'skipped', reason }.
+ */
+async function sweepCheckout(repo, wt, kind, registered) {
+  const st = await exists(wt)
+  if (!st) return { status: 'removed' }
+  if (st.isSymbolicLink() || !st.isDirectory()) return { status: 'skipped', reason: 'not a real directory' }
+  if (!registered.has(await pathKey(wt))) {
+    // A directory Git no longer knows holds nothing of the plugin's: only an empty one is removed.
+    if ((await readdir(wt)).length) return { status: 'skipped', reason: 'not a registered worktree: ' + wt }
+    await rmdir(wt)
+    return { status: 'removed' }
+  }
+  try {
+    await checkoutInfo(repo, wt)
+    await candidateOwner(wt, false, kind)
+    const state = await workState(wt)
+    if (state.branch !== null) return { status: 'skipped', reason: 'checkout is on a branch: ' + wt }
+    if (state.inProgress) return { status: 'skipped', reason: 'unfinished Git operation: ' + wt }
+    if (!state.clean) return { status: 'skipped', reason: 'worktree has uncommitted local files: ' + wt }
+    const refs = await git(repo, 'for-each-ref', '--count=1', '--format=%(refname)', '--contains', state.head, 'refs/')
+    if (!refs) return { status: 'skipped', reason: 'HEAD is not reachable from any ref: ' + wt }
+    const reason = await localFilesReason(wt)
+    if (reason) return { status: 'skipped', reason }
+    await git(repo, 'worktree', 'remove', '--', wt)
+    return { status: 'removed' }
+  } catch (err) {
+    return { status: 'skipped', reason: 'refused: ' + String(err?.message ?? err).slice(-500) }
+  }
+}
+
+/**
+ * Remove probe and candidate checkouts left under a run's probes/ and
+ * candidates/ directories (an interrupted process, or a release that was
+ * refused while ignored files were there). Checkouts that are not plugin-owned,
+ * hold local files or credentials, or could lose a commit stay. The caller must
+ * make sure no probe or candidate of that run is in use. Never forces.
+ * @returns [{ kind, path, status: 'removed' | 'skipped', reason? }]
+ */
+export async function sweepCheckouts(repo, runRoot) {
+  verify(typeof runRoot === 'string' && isAbsolute(runRoot), 'The run worktree root must be absolute')
+  const results = []
+  const rootKey = await pathKey(runRoot)
+  const registered = new Set((await worktreeList(repo)).map((w) => w.key))
+  for (const [dir, kind] of [['probes', 'probe'], ['candidates', 'candidate']]) {
+    const parent = join(runRoot, dir)
+    let names
+    try {
+      names = await readdir(parent)
+    } catch (err) {
+      if (err.code === 'ENOENT' || err.code === 'ENOTDIR') continue
+      throw err
+    }
+    for (const name of names.sort()) {
+      const wt = join(parent, name)
+      if (!inside(rootKey, await pathKey(wt)))
+        results.push({ kind, path: wt, status: 'skipped', reason: 'outside the run worktree root' })
+      else results.push({ kind, path: wt, ...(await sweepCheckout(repo, wt, kind, registered)) })
+    }
+  }
+  if (results.some((r) => r.status === 'removed')) await git(repo, 'worktree', 'prune')
+  return results
+}
+
+/** HEAD commits of every registered worktree of the repository, main one included. */
+async function worktreeHeads(repo) {
+  const heads = new Set()
+  for (const record of (await git(repo, 'worktree', 'list', '--porcelain', '-z')).split('\0\0')) {
+    const head = record.split('\0').find((f) => f.startsWith('HEAD '))?.slice('HEAD '.length)
+    if (head && oidPattern.test(head)) heads.add(head)
+  }
+  return heads
+}
+
+/**
+ * Drop candidate pins nothing needs any more. A pin is dropped only when its
+ * commit is reachable from a branch, tag or remote ref (so no commit can be
+ * lost: an integrated candidate whose pin deletion failed at publication) and
+ * no registered worktree is checked out at it. A pin whose commit is not
+ * reachable elsewhere may be a live candidate, an open publication intent or
+ * unpublished work: it is reported and kept. Pins held by a checkout are left
+ * to that checkout's own result. Never forces.
+ * @returns [{ kind: 'pin', path: ref, status: 'removed' | 'skipped', reason? }]
+ */
+export async function sweepCandidatePins(repo) {
+  const listed = await git(repo, 'for-each-ref', '--format=%(refname) %(objectname)', pinPrefix)
+  const heads = await worktreeHeads(repo)
+  const results = []
+  for (const line of listed.split(/\r?\n/).filter(Boolean)) {
+    const [ref, sha] = line.split(' ')
+    if (ref !== pinPrefix + sha || !oidPattern.test(sha)) {
+      results.push({ kind: 'pin', path: ref, status: 'skipped', reason: 'not a pin this plugin created' })
+      continue
+    }
+    if (heads.has(sha)) continue
+    try {
+      const elsewhere = await git(
+        repo, 'for-each-ref', '--count=1', '--format=%(refname)', '--contains', sha,
+        'refs/heads', 'refs/tags', 'refs/remotes',
+      )
+      if (!elsewhere) {
+        results.push({ kind: 'pin', path: ref, status: 'skipped', reason: 'commit is not reachable from any branch or tag; kept' })
+        continue
+      }
+      await git(repo, 'update-ref', '-d', ref, sha)
+      results.push({ kind: 'pin', path: ref, status: 'removed' })
+    } catch (err) {
+      results.push({ kind: 'pin', path: ref, status: 'skipped', reason: 'refused: ' + String(err?.message ?? err).slice(-500) })
+    }
+  }
+  return results
 }
 
 const isWindows = process.platform === 'win32'
