@@ -1065,7 +1065,7 @@ test('a hold failure then another wake does not pump', { timeout: limit(60000) }
       manifest: { spec_id: 'halt-pump', tickets: [ticket('A'), ticket('B')] },
     })
     const run = [...co.runs.values()][0]
-    await until(() => run.work.size === 1 && launched.length === 1, 'worker running')
+    await until(() => run.work.size === 1 && launched.length === 1, 'worker running', 8000)
     assert.deepEqual(launched, ['A'])
     const tip = await git(cwd, 'rev-parse', 'refs/heads/integration/halt-pump')
     run.db.hold = () => {
@@ -1073,12 +1073,13 @@ test('a hold failure then another wake does not pump', { timeout: limit(60000) }
     }
     const foreign = await git(cwd, 'commit-tree', '-m', 'x', 'HEAD^{tree}')
     await git(cwd, 'update-ref', 'refs/heads/integration/halt-pump', foreign)
-    co._wake(run)
-    if (run.pump) await run.pump
+    // The lane is full, so a wake does not read the integration ref. The
+    // worker's submission is what makes the next pump call _trustedTip.
+    worker.release()
     const held = await until(async () => {
       const s = await co.status(q)
       return s.diagnostic && s
-    }, 'pump error recorded on the run')
+    }, 'pump error recorded on the run', 8000)
     assert.match(
       held.diagnostic,
       /Integration ref changed outside the verified ledger.*\(ledger write failed: SQLITE_FULL: database or disk is full\)/,
@@ -1102,7 +1103,7 @@ test('a hold failure then another wake does not pump', { timeout: limit(60000) }
     await sleep(200)
     assert.equal(claims, 0, 'no new ticket was claimed')
     assert.deepEqual(launched, ['A'], 'no new worker launched')
-    assert.equal(run.work.size, 1)
+    assert.ok(!run.work.has('B'), 'no new worker is in flight')
     const after = await co.status(q)
     assert.equal(after.tickets.find((row) => row.id === 'B').status, 'PENDING')
     assert.equal(after.diagnostic, held.diagnostic)
@@ -1153,7 +1154,7 @@ test('resume after a hold failure clears haltError and pumps again', { timeout: 
       manifest: { spec_id: 'halt-resume', tickets: [ticket('A'), ticket('B')] },
     })
     const run = [...co.runs.values()][0]
-    await until(() => run.work.size === 1 && launched.length === 1, 'worker running')
+    await until(() => run.work.size === 1 && launched.length === 1, 'worker running', 8000)
     assert.deepEqual(launched, ['A'])
     const tip = await git(cwd, 'rev-parse', 'refs/heads/integration/halt-resume')
     const hold = run.db.hold.bind(run.db)
@@ -1162,12 +1163,13 @@ test('resume after a hold failure clears haltError and pumps again', { timeout: 
     }
     const foreign = await git(cwd, 'commit-tree', '-m', 'x', 'HEAD^{tree}')
     await git(cwd, 'update-ref', 'refs/heads/integration/halt-resume', foreign)
-    co._wake(run)
-    if (run.pump) await run.pump
+    // The lane is full, so a wake does not read the integration ref. The
+    // worker's submission is what makes the next pump call _trustedTip.
+    worker.release()
     const held = await until(async () => {
       const s = await co.status(q)
       return s.diagnostic && s
-    }, 'pump error recorded on the run')
+    }, 'pump error recorded on the run', 8000)
     assert.match(
       held.diagnostic,
       /Integration ref changed outside the verified ledger.*\(ledger write failed: SQLITE_FULL: database or disk is full\)/,
@@ -1197,7 +1199,7 @@ test('resume after a hold failure clears haltError and pumps again', { timeout: 
     run.db.hold = hold
     const resumed = await co.resume(q)
     if (run.pump) await run.pump
-    await until(() => claims === 1 || launched.includes('B') || run.work.size === 2, 'B dispatched after resume')
+    await until(() => claims === 1 || launched.includes('B') || run.work.has('B'), 'B dispatched after resume', 8000)
     assert.equal(run.haltError, '')
     assert.equal(resumed.diagnostic, null)
     const after = await co.status(q)
@@ -1456,14 +1458,17 @@ for (const mode of ['automatic', 'manual'])
       let board
       mountDashboard({ connection: { fetch: { register: (r) => (board = r) } } }, catalog, co)
       const q = { cwd, parentId: 'captain', runId: 'keep-' + mode }
+      let phase = 'start'
       try {
         const ids = ['Ignored', 'Untracked', 'Tracked', 'Clean']
         await co.start({ ...q, manifest: { spec_id: 'keep', tickets: ids.map((id) => ticket(id)) } })
+        phase = 'wait for completion'
         const done = await until(async () => {
           const s = await co.status(q)
           if (s.counts.NEEDS_ATTENTION) throw Error(JSON.stringify(s))
           return s.complete && s.pendingNotifications === 0 && s
         }, 'complete and notified')
+        phase = 'write local fixture files'
         const paths = Object.fromEntries(done.tickets.map((r) => [r.id, r.path]))
         const local = [
           [join(paths.Ignored, 'local.env'), 'ignored data', /ignored: "local\.env"/],
@@ -1472,6 +1477,7 @@ for (const mode of ['automatic', 'manual'])
         ]
         for (const [file, data] of local) await writeFile(file, data)
 
+        phase = 'run cleanup'
         let status
         if (mode === 'automatic') {
           co.updateSettings({ ...settings, autoCleanup: true })
@@ -1481,6 +1487,7 @@ for (const mode of ['automatic', 'manual'])
           }, 'automatic cleanup')
         } else status = await co.cleanup(q)
 
+        phase = 'inspect cleanup and board'
         assert.deepEqual(status.cleanup, { cleaned: 1, skipped: 3 })
         const row = (rows, id) => rows.find((r) => r.id === id)
         const selected = (await (await board.fetch(new Request('http://localhost' + board.path))).json()).selected
@@ -1496,18 +1503,24 @@ for (const mode of ['automatic', 'manual'])
         assert.equal((await ticketBranches(cwd)).length, 3)
 
         // Retrying by hand while the files remain keeps them; once tidied, the same call cleans.
+        phase = 'retry while local files remain'
         const retried = await co.cleanup(q)
         assert.deepEqual(retried.results.map((r) => r.status), ['skipped', 'skipped', 'skipped', 'cleaned'])
         for (const [file, data] of local) assert.equal(await readFile(file, 'utf8'), data)
+        phase = 'remove local fixture files'
         await rm(local[0][0])
         await rm(local[1][0])
         await git(paths.Tracked, 'checkout', '--', 'Tracked.txt')
+        phase = 'retry after local files are gone'
         for (let i = 0; i < 2; i++) {
           const cleaned = await co.cleanup(q)
           assert.deepEqual(cleaned.results.map((r) => r.status), ['cleaned', 'cleaned', 'cleaned', 'cleaned'])
           assert.deepEqual(cleaned.cleanup, { cleaned: 4, skipped: 0 })
           assert.deepEqual(await ticketBranches(cwd), [])
         }
+      } catch (error) {
+        t.diagnostic('cleanup mode=' + mode + ' phase=' + phase)
+        throw error
       } finally {
         await co.close()
       }

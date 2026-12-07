@@ -499,7 +499,35 @@ window.__ModuleLoader__.load({
     // loading; { error: true } (plus timeout: true) when the read failed or took
     // longer than catalogTimeoutMs; otherwise { providers, failures }. reload()
     // asks again. Leaving the page aborts a read still in flight.
-    const catalogTimeoutMs = 12000
+    // Shared ceiling for a client read that must not hang the UI: catalog,
+    // dashboard snapshot, header entry, and the forced refresh after approve.
+    const fetchTimeoutMs = 12000
+    const catalogTimeoutMs = fetchTimeoutMs
+
+    function refreshFailureMessage(err) {
+      return err?.name === 'AbortError' || /超时/.test(err?.message ?? '')
+        ? '读取进度超时，将自动重试。'
+        : '进度暂不可用。' + (err?.message ?? '')
+    }
+
+    // Bound a promise (typically a forced refresh) to fetchTimeoutMs so a
+    // caller that is holding a button lock cannot wait forever.
+    async function withFetchTimeout(promise) {
+      let timer
+      try {
+        return await Promise.race([
+          Promise.resolve(promise),
+          new Promise((_, reject) => {
+            timer = setTimeout(
+              () => reject(Object.assign(new Error('读取进度超时，将自动重试。'), { name: 'AbortError' })),
+              fetchTimeoutMs,
+            )
+          }),
+        ])
+      } finally {
+        clearTimeout(timer)
+      }
+    }
     function useModelCatalog() {
       const [catalog, setCatalog] = useState(null)
       const live = useRef(null)
@@ -1693,7 +1721,10 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = useState(false)
       const [error, setError] = useState('')
       const review = run.runReview
+      const inFlight = useRef(false)
       async function decide(action) {
+        if (inFlight.current) return
+        inFlight.current = true
         setBusy(true)
         setError('')
         try {
@@ -1709,9 +1740,16 @@ window.__ModuleLoader__.load({
             if (r.status === 409) refresh()
             throw new Error(details || 'HTTP ' + r.status)
           }
-          refresh()
+          try {
+            await withFetchTimeout(refresh?.())
+          } catch (err) {
+            setError(refreshFailureMessage(err))
+          }
         } catch (e) { setError(e.message) }
-        finally { setBusy(false) }
+        finally {
+          inFlight.current = false
+          setBusy(false)
+        }
       }
       const blocked = busy || run.attached === false || run.mode !== 'active'
       return h('section', { className: 'dtd-section', 'data-dag-final-review': '' },
@@ -2771,7 +2809,10 @@ window.__ModuleLoader__.load({
           r.reasoningEffort = reasoningEffort
         })
       }
+      const inFlight = useRef(false)
       async function send(body) {
+        if (inFlight.current) return
+        inFlight.current = true
         setBusy(true)
         setError('')
         try {
@@ -2806,10 +2847,19 @@ window.__ModuleLoader__.load({
             }
             throw new Error(detail || 'HTTP ' + response.status)
           }
-          refresh()
+          // Stay locked until the next snapshot is in, so a second click
+          // cannot fire before the plan leaves staged (or discard finishes).
+          // A failed, rejected or timed-out refresh still unlocks, so the
+          // buttons are not stuck, and the same timeout hint as a hung poll.
+          try {
+            await withFetchTimeout(refresh?.())
+          } catch (err) {
+            setError(refreshFailureMessage(err))
+          }
         } catch (err) {
           setError(err.message || '操作失败，请重试。')
         } finally {
+          inFlight.current = false
           setBusy(false)
         }
       }
@@ -3466,24 +3516,46 @@ window.__ModuleLoader__.load({
       let timer,
         running = false,
         again = false,
-        stopped = false
-      async function run() {
+        stopped = false,
+        inFlight = Promise.resolve()
+      // run() always returns a promise that settles when this tick (and a
+      // tick that was queued while it ran) has finished, so a caller that
+      // asked for a refresh can wait for the new snapshot.
+      function run() {
         clearTimeout(timer)
-        if (stopped) return
+        if (stopped) return inFlight
         if (running) {
           again = true
-          return
+          return inFlight
         }
-        if (pageHidden()) return
+        if (pageHidden()) return inFlight
         running = true
-        let delay = null
-        try {
-          delay = await tick()
-        } finally {
+        inFlight = (async () => {
+          let delay = null
+          let error
+          try {
+            delay = await tick()
+          } catch (err) {
+            error = err
+          }
           running = false
-          if (!stopped && (again || delay !== null)) timer = setTimeout(run, again ? 0 : delay)
-          again = false
-        }
+          if (stopped) {
+            if (error) throw error
+            return
+          }
+          if (again) {
+            again = false
+            const next = run()
+            if (error) {
+              await next
+              throw error
+            }
+            return next
+          }
+          if (delay !== null) timer = setTimeout(run, delay)
+          if (error) throw error
+        })()
+        return inFlight
       }
       const onVisibility = () => void (!pageHidden() && run())
       if (typeof document !== 'undefined') document.addEventListener?.('visibilitychange', onVisibility)
@@ -3532,7 +3604,7 @@ window.__ModuleLoader__.load({
           // must not abort the snapshot that follows it.
           const read = async (url) => {
             const req = new AbortController()
-            const timeout = setTimeout(() => req.abort(), 12000)
+            const timeout = setTimeout(() => req.abort(), fetchTimeoutMs)
             const onOuter = () => req.abort()
             if (active.signal.aborted) req.abort()
             else active.signal.addEventListener('abort', onOuter)
@@ -3697,10 +3769,10 @@ window.__ModuleLoader__.load({
         selected &&
           selected.available !== false &&
           (selected.mode === 'staged'
-            ? h(PlanReview, { run: selected, key: selected.key, refresh: () => void refresh.current?.() })
+            ? h(PlanReview, { run: selected, key: selected.key, refresh: () => refresh.current?.() })
             : h(RunWorkspace, { run: selected, key: selected.key, openChild })),
         selected?.runReview?.key && h(RunReviewGate, { run: selected, key: selected.runReview.key,
-          refresh: () => void refresh.current?.() }),
+          refresh: () => refresh.current?.() }),
         data?.runs.length > 0 && !selected && !error && h('p', { role: 'status' }, '正在读取所选运行…'),
       )
     }
@@ -3731,7 +3803,7 @@ window.__ModuleLoader__.load({
         // the page still aborts the request that is in flight.
         async function tick() {
           active = new AbortController()
-          const timeout = setTimeout(() => active?.abort(), 12000)
+          const timeout = setTimeout(() => active?.abort(), fetchTimeoutMs)
           try {
             const response = await fetch(dashboardUrl('', sessionId), { signal: active.signal, cache: 'no-store' })
             if (response.status === 404) return null
