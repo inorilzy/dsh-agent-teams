@@ -68,13 +68,44 @@ function loadHost(seeds, { expanded = false, config = { status: 'loading' }, res
     },
     fetch: (url, init) => {
       urls.push(url)
+      let pending
       if (init?.method === 'POST') {
         const body = JSON.parse(init.body)
         posts.push([url, body])
         postHeaders.push(init.headers)
-        return postRespond ? postRespond(url, body) : new Promise(() => {})
+        pending = postRespond ? postRespond(url, body) : new Promise(() => {})
+      } else {
+        pending = respond ? respond(url) : new Promise(() => {})
       }
-      return respond && init?.method !== 'POST' ? respond(url) : new Promise(() => {})
+      // A test that fires the page's request timeout must see the same AbortError
+      // a browser would raise, or a hung poll can never recover in this harness.
+      const signal = init?.signal
+      if (!signal) return pending
+      const aborted = () => Object.assign(new Error('aborted'), { name: 'AbortError' })
+      const untilAborted = (promise) => {
+        if (signal.aborted) return Promise.reject(aborted())
+        return new Promise((resolve, reject) => {
+          const onAbort = () => reject(aborted())
+          signal.addEventListener('abort', onAbort, { once: true })
+          Promise.resolve(promise).then(
+            (value) => {
+              signal.removeEventListener('abort', onAbort)
+              resolve(value)
+            },
+            (error) => {
+              signal.removeEventListener('abort', onAbort)
+              reject(error)
+            },
+          )
+        })
+      }
+      // Headers can arrive before the body. Aborting the request must also
+      // reject a still-pending json(), the same way a browser does.
+      return untilAborted(pending).then((value) => {
+        if (!value || typeof value.json !== 'function') return value
+        const orig = value.json.bind(value)
+        return { ...value, json: () => untilAborted(orig()) }
+      })
     },
     setTimeout: (fn, ms) => timers.push({ fn, ms, cleared: false }),
     clearTimeout: (id) => {
@@ -2388,6 +2419,89 @@ test('a live phase change refreshes the full board even when the ledger cursor i
   assert.ok(host.indexed.some(([at, v]) => at === DATA && v?.selected?.livePhaseRevision === 'receipt'))
 })
 
+test('a broken event-cursor page falls back to a full snapshot instead of backing off', async () => {
+  const cursor = { seq: 0, id: '' }
+  const first = snapshot({ eventCursor: cursor, livePhaseRevision: 'agent' })
+  const fresh = snapshot({ eventCursor: { seq: 1, id: 'n' }, livePhaseRevision: 'receipt' })
+  const host = loadHost([], {
+    respond: (url) => {
+      if (String(url).includes('after='))
+        return { ok: true, status: 200, json: async () => { throw new SyntaxError('bad json') } }
+      return answer(200, host.urls.some((u) => String(u).includes('after=')) ? fresh : first)
+    },
+  })
+  host.renderSlot('sidebar.right.pane.tab', { sessionId: 's1' })
+  await settle()
+  assert.ok(host.indexed.some(([at, v]) => at === DATA && v?.selected?.livePhaseRevision === 'agent'))
+  const poll = host.pending()
+  assert.equal(poll.length, 1)
+  host.fire(poll[0])
+  await settle()
+  assert.equal(host.urls.filter((u) => String(u).includes('after=')).length, 1)
+  assert.equal(host.urls.filter((u) => !String(u).includes('after=')).length, 2, 'the broken page is followed by a full snapshot')
+  assert.ok(host.indexed.some(([at, v]) => at === DATA && v?.selected?.livePhaseRevision === 'receipt'))
+  assert.ok(!host.indexed.some(([at, v]) => at === ERROR && v), 'a failed event-cursor read is not reported as a stale board')
+  const next = host.pending().filter((t) => t.ms === 2000)
+  assert.equal(next.length, 1, 'a recovered snapshot keeps the ordinary poll interval')
+})
+
+test('a slow event-cursor read does not shorten the timeout of the full snapshot', async () => {
+  const cursor = { seq: 0, id: '' }
+  let releaseChanges
+  const delayedChanges = new Promise((resolve) => { releaseChanges = resolve })
+  const delayedSnapshot = new Promise(() => {})
+  let snapshots = 0
+  const host = loadHost([], {
+    respond: (url) => {
+      if (String(url).includes('after=')) return delayedChanges
+      snapshots++
+      return snapshots === 1 ? answer(200, snapshot({ eventCursor: cursor })) : delayedSnapshot
+    },
+  })
+  host.renderSlot('sidebar.right.pane.tab', { sessionId: 's1' })
+  await settle()
+  host.fire(host.pending()[0])
+  await settle()
+  const cursorTimeout = host.pending().find((t) => t.ms === 12000)
+  assert.ok(cursorTimeout, 'the event-cursor read has its own 12-second limit')
+  // The event-cursor read fails late, as if it had used most of its budget.
+  // The full snapshot is left hanging so its fresh 12-second timer can be seen.
+  releaseChanges(answer(500))
+  await settle()
+  assert.equal(cursorTimeout.cleared, true)
+  const snapshotTimeout = host.pending().find((t) => t.ms === 12000)
+  assert.ok(snapshotTimeout, 'the full snapshot starts a fresh 12-second limit')
+  assert.notEqual(snapshotTimeout, cursorTimeout)
+})
+
+test('a snapshot body that never arrives times out after 12 seconds and polling resumes', async () => {
+  let reads = 0
+  const view = snapshot()
+  const host = loadHost([], {
+    respond: () => {
+      reads++
+      return reads === 1
+        ? { ok: true, status: 200, json: () => new Promise(() => {}) }
+        : answer(200, view)
+    },
+  })
+  host.renderSlot('sidebar.right.pane.tab', { sessionId: 's1' })
+  await settle()
+  assert.equal(host.urls.length, 1)
+  const limit = host.pending().filter((t) => t.ms === 12000)
+  assert.equal(limit.length, 1, 'the hung body still has a 12-second limit')
+  host.fire(limit[0])
+  await settle()
+  const retry = host.pending().filter((t) => t.ms !== 12000)
+  assert.equal(retry.length, 1, 'polling is not stuck after the hung body')
+  assert.equal(retry[0].ms, 4000, 'a timed-out body backs off like any other failed snapshot')
+  assert.ok(host.indexed.some(([at, v]) => at === ERROR && /超时/.test(v)))
+  host.fire(retry[0])
+  await settle()
+  assert.equal(host.urls.length, 2, 'the poller issues another read after the timeout')
+  assert.ok(host.indexed.some(([at, v]) => at === DATA && v?.selected?.runId === 'poll'))
+})
+
 test('a completed run still refreshes promptly while cleanup is pending', async () => {
   const host = pollingTab([
     answer(200, snapshot({ complete: true, cleanupPending: true })),
@@ -2442,6 +2556,35 @@ test('the header entry backs off on failure and stops on 404', async () => {
   host.fire(timer)
   await settle()
   assert.equal(host.pending().length, 0)
+})
+
+test('a hung header entry poll times out after 12 seconds and the next poll can recover', async () => {
+  let reads = 0
+  const key = 'c'.repeat(64)
+  const host = loadHost([], {
+    respond: () => {
+      reads++
+      return reads === 1 ? new Promise(() => {}) : answer(200, { runs: [{ key, runId: 'latest', complete: false }] })
+    },
+  })
+  host.renderSlot('conversation.session.header.actions', { sessionId: 's1' })
+  await settle()
+  assert.equal(host.urls.length, 1)
+  const limit = host.pending().filter((t) => t.ms === 12000)
+  assert.equal(limit.length, 1, 'the hung read has a 12-second limit')
+  host.fire(limit[0])
+  await settle()
+  assert.equal(host.urls.length, 1, 'timing out does not itself start the next read')
+  const retry = host.pending()
+  assert.equal(retry.length, 1)
+  assert.equal(retry[0].ms, 10000, 'a timed-out read backs off like any other failure')
+  host.fire(retry[0])
+  await settle()
+  assert.equal(host.urls.length, 2, 'the poller issues another read after the timeout')
+  assert.ok(host.sets.some((v) => Array.isArray(v) && v[0]?.runId === 'latest'), 'the recovered read is shown')
+  const next = host.pending().filter((t) => !t.cleared && !t.fired)
+  assert.equal(next.length, 1)
+  assert.equal(next[0].ms, 5000)
 })
 
 test('status is not told by colour alone: current step, node labels and focusable plan nodes', () => {
@@ -2610,6 +2753,82 @@ test('a paused, completed or cancelled run freezes its elapsed time', () => {
     assert.equal(host.intervals.length, 0)
     assert.equal(/已暂停/.test(text(find(root, (n) => n.props.className === 'dtd-elapsed'))), note)
   }
+})
+
+
+function backoffBoard({ retryAt, now, receivedAt, clockNow, listOpen = true }) {
+  const clock = { now: clockNow }
+  const tickets = [
+    { id: 'A', title: 'Greeting', status: 'INTEGRATED', attempt: 1 },
+    { id: 'R', title: 'Retry', status: 'PENDING', dependsOn: [], attempt: 2, retryAt },
+  ]
+  const selected = {
+    key: 'k'.repeat(64),
+    runId: 'hello-01',
+    mode: 'active',
+    complete: false,
+    total: tickets.length,
+    counts: { INTEGRATED: 1, PENDING: 1 },
+    tickets: tickets.map((t) => ({ dependsOn: [], attempt: 0, ...t })),
+    now,
+    receivedAt,
+  }
+  const host = loadHost([{ runs: [selected], selected }, selected.key, '', null, null, 'all', listOpen], { clock })
+  const Dashboard = host.slots['sidebar.right.pane.tab'].component
+  const paint = () => (host.seed([{ runs: [selected], selected }, selected.key, '', null, null, 'all', listOpen]), render({ type: Dashboard, props: {}, children: [] }))
+  return { clock, selected, host, paint }
+}
+const retryRow = (root) => find(root, (n) => n.props['data-dag-ticket'] === 'R')
+
+test('a pending ticket stays in backoff when the page clock is minutes fast', () => {
+  // Server says retryAt is 60s away; the page clock is 5 minutes ahead, which
+  // would already have passed retryAt if the two clocks were compared directly.
+  const serverNow = startedAt
+  const retryAt = startedAt + 60_000
+  const root = backoffBoard({
+    retryAt,
+    now: serverNow,
+    receivedAt: startedAt + 300_000,
+    clockNow: startedAt + 300_000,
+  }).paint()
+  assert.match(text(retryRow(root)), /等待退避重试/)
+  assert.match(text(retryRow(root)), /下次可重试/)
+  assert.doesNotMatch(text(retryRow(root)), /可派工/)
+})
+
+test('a pending ticket leaves backoff when the page clock is minutes slow', () => {
+  // Server says retryAt has already passed; the page clock is 5 minutes behind,
+  // which would still show backoff if Date.now() were used.
+  const serverNow = startedAt + 300_000
+  const retryAt = startedAt + 240_000
+  const root = backoffBoard({
+    retryAt,
+    now: serverNow,
+    receivedAt: startedAt,
+    clockNow: startedAt,
+  }).paint()
+  assert.match(text(retryRow(root)), /可派工/)
+  assert.doesNotMatch(text(retryRow(root)), /等待退避重试/)
+  assert.doesNotMatch(text(retryRow(root)), /下次可重试/)
+})
+
+test('backoff ends once the local time since the snapshot passes retryAt', () => {
+  // The page clock is 5 minutes behind the server, so Date.now() stays before
+  // retryAt even after 16s; only adding the time since the snapshot arrived
+  // should end the backoff.
+  const serverNow = startedAt
+  const retryAt = startedAt + 15_000
+  const board = backoffBoard({
+    retryAt,
+    now: serverNow,
+    receivedAt: startedAt - 300_000,
+    clockNow: startedAt - 300_000,
+  })
+  assert.match(text(retryRow(board.paint())), /等待退避重试/)
+  board.clock.now += 16_000
+  const later = board.paint()
+  assert.match(text(retryRow(later)), /可派工/)
+  assert.doesNotMatch(text(retryRow(later)), /等待退避重试/)
 })
 
 test('a run without timing shows no elapsed time', () => {
@@ -3056,4 +3275,114 @@ test('the top warning keeps every root reachable when a failed check and another
   other.props.onClick()
   assert.equal(host.sets.findLast(s => typeof s === 'function')(null).id, 'B')
   assert.equal(host.posts.length, 0)
+})
+
+// The model catalog read behind the config page and the plan review: it times
+// out, says so in Chinese with a retry button, and the retry reads again.
+// Named apart from the setImmediate `flush` used by the plan-review lock tests.
+const flushMicrotasks = async () => {
+  for (let i = 0; i < 10; i++) await Promise.resolve()
+}
+const catalogResponse = (body) => ({ ok: true, status: 200, json: async () => body })
+const presetConfig = {
+  status: 'ready',
+  revision: 1,
+  writable: true,
+  value: { agents: { docs: { instructions: 'Docs.', provider: '', model: '', reasoningEffort: '', maxConcurrent: 0 } } },
+}
+// AgentsPage state, then Editor: edit, notice, busy, model catalog, open rows.
+const configSeeds = (state) => [presetConfig, null, null, false, state, new Set()]
+
+test('config page gives up on a model catalog read that never answers and shows a retry button', async () => {
+  const host = loadHost([], { config: presetConfig })
+  host.renderSlot('plugins.bundle.config', {})
+  assert.deepEqual(host.urls, ['api/agent-teams.models'])
+  const limit = host.pending().filter((t) => t.ms >= 10000 && t.ms <= 15000)
+  assert.equal(limit.length, 1, 'one 10-15 second limit on the read')
+  host.fire(limit[0])
+  assert.deepEqual(JSON.parse(JSON.stringify(host.sets.at(-1))), { error: true, timeout: true })
+
+  const page = loadHost(configSeeds({ error: true, timeout: true }), { config: presetConfig }).renderSlot(
+    'plugins.bundle.config',
+    {},
+  )
+  const alert = find(page, (n) => n.props.className === 'dtd-alert' && /读取超时/.test(text(n)))
+  assert.ok(alert, 'a timeout is named as one')
+  assert.ok(find(alert, (n) => n.type === 'button' && text(n) === '重试'))
+})
+
+test('retry on the config page asks for the catalog again and shows the models that come back', async () => {
+  let reads = 0
+  const host = loadHost(configSeeds({ error: true }), {
+    config: presetConfig,
+    respond: () => (++reads === 1 ? Promise.reject(new Error('offline')) : Promise.resolve(catalogResponse(catalog))),
+  })
+  const page = host.renderSlot('plugins.bundle.config', {})
+  await flushMicrotasks()
+  assert.deepEqual(JSON.parse(JSON.stringify(host.sets.at(-1))), { error: true }, 'the first read failed')
+  const alert = find(page, (n) => n.props.className === 'dtd-alert' && /模型列表暂不可用/.test(text(n)))
+  const retry = find(alert, (n) => n.type === 'button' && text(n) === '重试')
+  retry.props.onClick()
+  assert.equal(host.urls.length, 2, 'the retry reads the catalog again')
+  assert.equal(host.sets.at(-1), null, 'and shows the loading state while it waits')
+  await flushMicrotasks()
+  assert.deepEqual(JSON.parse(JSON.stringify(host.sets.at(-1))), catalog)
+})
+
+test('a catalog read left behind by a timeout, a retry or leaving the page cannot overwrite newer state', async () => {
+  const late = []
+  const host = loadHost(configSeeds(null), {
+    config: presetConfig,
+    respond: () => new Promise((resolve) => late.push(resolve)),
+  })
+  host.renderSlot('plugins.bundle.config', {})
+  const timer = host.pending().find((t) => t.ms >= 10000 && t.ms <= 15000)
+  host.fire(timer)
+  const setsAfterTimeout = host.sets.length
+  late[0](catalogResponse(catalog))
+  await flushMicrotasks()
+  assert.equal(host.sets.length, setsAfterTimeout, 'the answer that arrives after the timeout is dropped')
+
+  const gone = loadHost(configSeeds(null), {
+    config: presetConfig,
+    respond: () => new Promise((resolve) => late.push(resolve)),
+  })
+  gone.renderSlot('plugins.bundle.config', {})
+  for (const cleanup of gone.cleanups) cleanup()
+  const before = gone.sets.length
+  late.at(-1)(catalogResponse(catalog))
+  await flushMicrotasks()
+  assert.equal(gone.sets.length, before, 'nothing is set after the page is left')
+
+  // A read the user retried past is dropped; only the newest answer is shown.
+  const reads = []
+  const retried = loadHost(configSeeds({ error: true }), {
+    config: presetConfig,
+    respond: () => new Promise((resolve) => reads.push(resolve)),
+  })
+  const page = retried.renderSlot('plugins.bundle.config', {})
+  find(page, (n) => n.type === 'button' && text(n) === '重试').props.onClick()
+  assert.equal(reads.length, 2)
+  const older = { providers: [], failures: ['old'] }
+  reads[0](catalogResponse(older))
+  await flushMicrotasks()
+  assert.ok(!retried.sets.some((s) => s?.failures?.[0] === 'old'), 'the superseded read is ignored')
+  reads[1](catalogResponse(catalog))
+  await flushMicrotasks()
+  assert.deepEqual(JSON.parse(JSON.stringify(retried.sets.at(-1))), catalog)
+})
+
+test('plan review shows the same retry button when the model catalog is unavailable', () => {
+  const selected = reviewRun()
+  const seeds = changedPlanSeeds(selected, { pinned: selected.revision, pinnedIds: selected.tickets.map((t) => t.id) })
+  seeds[6] = { error: true, timeout: true }
+  const host = loadHost(seeds)
+  const pane = host.renderSlot('sidebar.right.pane.tab', { sessionId: 'session-captain' })
+  const review = find(pane, (n) => n.props['data-dag-review'] !== undefined)
+  const alert = find(review, (n) => n.props.className === 'dtd-alert' && /模型列表读取超时/.test(text(n)))
+  assert.ok(alert)
+  const retry = find(alert, (n) => n.type === 'button' && text(n) === '重试')
+  const before = host.urls.filter((u) => u === 'api/agent-teams.models').length
+  retry.props.onClick()
+  assert.equal(host.urls.filter((u) => u === 'api/agent-teams.models').length, before + 1)
 })

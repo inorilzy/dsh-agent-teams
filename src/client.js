@@ -495,6 +495,67 @@ window.__ModuleLoader__.load({
       return changed
     }
 
+    // The host model catalog behind the preset and plan-review pickers. null while
+    // loading; { error: true } (plus timeout: true) when the read failed or took
+    // longer than catalogTimeoutMs; otherwise { providers, failures }. reload()
+    // asks again. Leaving the page aborts a read still in flight.
+    const catalogTimeoutMs = 12000
+    function useModelCatalog() {
+      const [catalog, setCatalog] = useState(null)
+      const live = useRef(null)
+      const load = () => {
+        live.current?.abort()
+        const ctrl = new AbortController()
+        const mine = { abort: () => ctrl.abort() }
+        live.current = mine
+        const current = () => live.current === mine
+        const timer = setTimeout(() => {
+          if (!current()) return
+          live.current = null
+          ctrl.abort()
+          setCatalog({ error: true, timeout: true })
+        }, catalogTimeoutMs)
+        fetch('api/agent-teams.models', { signal: ctrl.signal, cache: 'no-store' })
+          .then((r) => (r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status))))
+          .then((data) => current() && setCatalog(Array.isArray(data?.providers) ? data : { error: true }))
+          .catch(() => current() && setCatalog({ error: true }))
+          .finally(() => clearTimeout(timer))
+      }
+      useEffect(() => {
+        load()
+        return () => {
+          live.current?.abort()
+          live.current = null
+        }
+      }, [])
+      const reload = () => {
+        setCatalog(null)
+        load()
+      }
+      return [catalog, reload]
+    }
+
+    function catalogNotice(catalog, reload, errorText) {
+      return [
+        catalog === null && h('p', { key: 'loading', className: 'dtd-hint', role: 'status' }, '正在读取模型列表…'),
+        catalog?.error &&
+          h(
+            'p',
+            { key: 'error', className: 'dtd-alert', role: 'status' },
+            (catalog.timeout ? '模型列表读取超时。' : '模型列表暂不可用。') + errorText,
+            ' ',
+            button('重试', reload, { 'aria-label': '重新读取模型列表' }),
+          ),
+        catalog?.failures?.length > 0 &&
+          h(
+            'p',
+            { key: 'failures', className: 'dtd-alert', role: 'status' },
+            '以下 provider 的模型列表读取失败或超时：' + catalog.failures.join('、') + ' ',
+            button('重试', reload, { 'aria-label': '重新读取模型列表' }),
+          ),
+      ]
+    }
+
     function button(title, onClick, extra = {}) {
       return h('button', { type: 'button', onClick, ...extra }, title)
     }
@@ -917,20 +978,12 @@ window.__ModuleLoader__.load({
       const [edit, setEdit] = useState(null)
       const [notice, setNotice] = useState(null)
       const [busy, setBusy] = useState(false)
-      const [catalog, setCatalog] = useState(null)
+      const [catalog, reloadCatalog] = useModelCatalog()
       // Indices of preset rows being edited; saved presets show collapsed.
       const [open, setOpen] = useState(() => new Set())
       const inFlight = useRef(false)
       const pendingFocus = useRef(null)
       const presetNodes = useRef(new Map())
-      useEffect(() => {
-        const ctrl = new AbortController()
-        fetch('api/agent-teams.models', { signal: ctrl.signal, cache: 'no-store' })
-          .then((r) => (r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status))))
-          .then((data) => setCatalog(Array.isArray(data?.providers) ? data : { error: true }))
-          .catch((error) => error.name !== 'AbortError' && setCatalog({ error: true }))
-        return () => ctrl.abort()
-      }, [])
       const { value, writable, revision } = form.state
       const current = draftFor(value)
       const draft = edit?.draft ?? current
@@ -1200,15 +1253,7 @@ window.__ModuleLoader__.load({
               { className: 'dtd-hint' },
               '工单用 agent 引用预设 ID，子会话按该预设的角色说明和模型工作。模型选“宿主默认”时沿用宿主的模型路由。dag_run 开始时会冻结所用预设，之后修改只影响新的运行。',
             ),
-            catalog === null && h('p', { className: 'dtd-hint', role: 'status' }, '正在读取模型列表…'),
-            catalog?.error &&
-              h('p', { className: 'dtd-alert', role: 'status' }, '模型列表暂不可用。已保存的选择会保留。'),
-            catalog?.failures?.length > 0 &&
-              h(
-                'p',
-                { className: 'dtd-alert', role: 'status' },
-                '以下 provider 的模型列表读取失败：' + catalog.failures.join('、'),
-              ),
+            ...catalogNotice(catalog, reloadCatalog, '已保存的选择会保留。'),
             h(
               'div',
               { className: 'dtd-actions' },
@@ -1391,7 +1436,20 @@ window.__ModuleLoader__.load({
       return null
     }
 
-    function ticketView(ticket, byId, mode) {
+    // retryAt is a server timestamp. Compare it with the snapshot's server
+    // clock plus the time since that reading arrived, the same way elapsed
+    // time is counted, so a page clock that is minutes off does not flip
+    // the backoff state. A snapshot without `now` falls back to Date.now().
+    function snapshotNow(run) {
+      const receivedAt = run?.receivedAt
+      const elapsed = Number.isFinite(receivedAt) ? Math.max(0, Date.now() - receivedAt) : 0
+      return Number.isFinite(run?.now) ? run.now + elapsed : Date.now()
+    }
+    function stillBackingOff(ticket, run) {
+      return Number.isFinite(ticket.retryAt) && ticket.retryAt > snapshotNow(run)
+    }
+
+    function ticketView(ticket, byId, mode, run) {
       const missing = ticket.dependsOn.filter((id) => byId.get(id)?.status !== 'INTEGRATED')
       let [label, tone] = states[ticket.status] ?? [ticket.status, 'neutral']
       let glyph = ticket.status === 'CANCELLED' ? 'cancelled' : tone
@@ -1401,7 +1459,7 @@ window.__ModuleLoader__.load({
         if (mode === 'cancelled') [label, tone, glyph] = ['运行已取消', 'neutral', 'cancelled']
         else if (missing.length) [label, glyph] = ['等待依赖', 'locked']
         else if (mode === 'paused') label = '暂停派工'
-        else if (ticket.retryAt > Date.now()) label = '等待退避重试'
+        else if (stillBackingOff(ticket, run)) label = '等待退避重试'
         // In a live run a ready ticket waits for a slot; in a plan under review it is merely startable.
         else [label, tone, glyph] = ['可派工', mode === 'staged' ? 'neutral' : 'wait', mode === 'staged' ? null : 'wait']
       }
@@ -1573,7 +1631,7 @@ window.__ModuleLoader__.load({
         '派工：' + (outcomes[d.outcome] || phases[d.phase] || '状态未知'))
     }
 
-    function Ticket({ ticket, view, open, captain, member, timing }) {
+    function Ticket({ ticket, view, open, captain, member, timing, run }) {
       const worker = view.worker
       const { id, title, status, dependsOn, attempt, retryAt, message } = ticket
       const info = [
@@ -1601,7 +1659,7 @@ window.__ModuleLoader__.load({
           chatButton(ticket, open),
         ),
         status === 'PENDING' &&
-          retryAt > Date.now() &&
+          stillBackingOff(ticket, run) &&
           h('p', { className: 'dtd-phase' }, '下次可重试：' + new Date(retryAt).toLocaleTimeString('zh-CN')),
         worker &&
           h(
@@ -1688,7 +1746,7 @@ window.__ModuleLoader__.load({
     function RunProgress({ run, openChild, initialTicket, openTicket }) {
       const [filter, setFilter] = useState('all')
       const byId = new Map(run.tickets.map((t) => [t.id, t]))
-      const rows = run.tickets.map((ticket) => ({ ticket, view: ticketView(ticket, byId, run.mode) }))
+      const rows = run.tickets.map((ticket) => ({ ticket, view: ticketView(ticket, byId, run.mode, run) }))
       const [listOpen, setListOpen] = useState(false)
       const [mapOpen, setMapOpen] = useState(true)
       // The map node under the pointer or keyboard focus; null shows the default ticket.
@@ -1761,6 +1819,7 @@ window.__ModuleLoader__.load({
                   captain: run.captain,
                   member: memberOf(ticket),
                   timing: run.timing,
+                  run,
                 }),
               ),
             )
@@ -2611,7 +2670,7 @@ window.__ModuleLoader__.load({
     function PlanReview({ run, refresh }) {
       const [owners, setOwners] = useState(null)
       const [routes, setRoutes] = useState(null)
-      const [catalog, setCatalog] = useState(null)
+      const [catalog, reloadCatalog] = useModelCatalog()
       const [busy, setBusy] = useState(false)
       const [error, setError] = useState('')
       const [confirmDiscard, setConfirmDiscard] = useState(false)
@@ -2630,14 +2689,6 @@ window.__ModuleLoader__.load({
       // enables approval again after the user reconfirms the current plan.
       const [pinnedRevision, setPinnedRevision] = useState(run.revision)
       const [pinnedIds, setPinnedIds] = useState(() => run.tickets.map((t) => t.id))
-      useEffect(() => {
-        const ctrl = new AbortController()
-        fetch('api/agent-teams.models', { signal: ctrl.signal, cache: 'no-store' })
-          .then((r) => (r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status))))
-          .then((data) => setCatalog(Array.isArray(data?.providers) ? data : { error: true }))
-          .catch((e) => e.name !== 'AbortError' && setCatalog({ error: true }))
-        return () => ctrl.abort()
-      }, [])
       const models = catalog?.error ? null : catalog
       const presets = run.presets ?? []
       const presetOf = (id) => presets.find((p) => p.id === id)
@@ -2665,7 +2716,7 @@ window.__ModuleLoader__.load({
       const colorOf = (id) => memberColor(allIds, id)
       const edges = run.tickets.reduce((n, t) => n + t.dependsOn.length, 0)
       const byId = new Map(run.tickets.map((t) => [t.id, t]))
-      const rows = run.tickets.map((ticket) => ({ ticket, view: ticketView(ticket, byId, 'staged') }))
+      const rows = run.tickets.map((ticket) => ({ ticket, view: ticketView(ticket, byId, 'staged', run) }))
       // Every check the plan runs or later tickets may use, with its commands and the tasks that use it.
       const ownChecks = new Set(run.planChecks ?? [])
       const checkRows = Object.entries(run.checks ?? {}).map(([id, commands]) => ({
@@ -2869,7 +2920,7 @@ window.__ModuleLoader__.load({
         ),
         run.attached === false &&
           h('p', { className: 'dtd-alert', role: 'status' }, '这轮计划的队长对话当前未打开。请先打开发起它的对话，再在这里确认。'),
-        catalog?.error && h('p', { className: 'dtd-alert', role: 'status' }, '模型列表暂不可用，仍可保留预设里的模型。'),
+        ...catalogNotice(catalog, reloadCatalog, '仍可保留预设里的模型。'),
         h(
           'section',
           { className: 'dtd-block', 'aria-label': '成员与模型' },
@@ -3519,27 +3570,71 @@ window.__ModuleLoader__.load({
         async function tick(force = false) {
           active = new AbortController()
           const key = target.current
-          const timeout = setTimeout(() => active?.abort(), 12000)
+          // Each request has its own 12s limit, still aborted if the page is
+          // left or the tab's target changes. A timed-out event-cursor read
+          // must not abort the snapshot that follows it.
+          const read = async (url) => {
+            const req = new AbortController()
+            const timeout = setTimeout(() => req.abort(), 12000)
+            const onOuter = () => req.abort()
+            if (active.signal.aborted) req.abort()
+            else active.signal.addEventListener('abort', onOuter)
+            const aborted = () => Object.assign(new Error('aborted'), { name: 'AbortError' })
+            // The 12s limit covers the body, not just the response headers.
+            // A browser aborts the body when the signal fires; this race does
+            // the same if json() ignores the signal (as the test harness did).
+            const untilAborted = (promise) => {
+              if (req.signal.aborted) return Promise.reject(aborted())
+              return new Promise((resolve, reject) => {
+                const onAbort = () => reject(aborted())
+                req.signal.addEventListener('abort', onAbort, { once: true })
+                Promise.resolve(promise).then(
+                  (value) => {
+                    req.signal.removeEventListener('abort', onAbort)
+                    resolve(value)
+                  },
+                  (error) => {
+                    req.signal.removeEventListener('abort', onAbort)
+                    reject(error)
+                  },
+                )
+              })
+            }
+            try {
+              const response = await untilAborted(fetch(url, { signal: req.signal, cache: 'no-store' }))
+              const body = response.ok ? await untilAborted(response.json()) : undefined
+              return { ok: response.ok, status: response.status, json: async () => body }
+            } finally {
+              clearTimeout(timeout)
+              active.signal.removeEventListener('abort', onOuter)
+            }
+          }
           try {
-            const options = { signal: active.signal, cache: 'no-store' }
             if (!force && eventPolling && !staged && !cleanupPending && key && key === cursorKey && cursor &&
                 Date.now() - initialized < 12000) {
-              const changes = await fetch(dashboardUrl(key, sessionId, cursor), options)
-              if (disposed) return null
-              if (changes.ok) {
-                const page = await changes.json()
-                if (disposed || key !== target.current) return tabPollMs
-                if (Array.isArray(page.events) && page.cursor && !page.reset && !page.more && !page.events.length &&
-                    (page.livePhaseRevision ?? null) === livePhaseRevision) {
-                  cursor = page.cursor
-                  failures = 0
-                  setError('')
-                  return settled ? settledPollMs : tabPollMs
-                }
-              } else if (changes.status === 400 || changes.status === 404) eventPolling = false
-              // Any durable change (or incompatible cursor) refreshes the authoritative snapshot.
+              try {
+                const changes = await read(dashboardUrl(key, sessionId, cursor))
+                if (disposed) return null
+                if (changes.ok) {
+                  const page = await changes.json()
+                  if (disposed || key !== target.current) return tabPollMs
+                  if (Array.isArray(page.events) && page.cursor && !page.reset && !page.more && !page.events.length &&
+                      (page.livePhaseRevision ?? null) === livePhaseRevision) {
+                    cursor = page.cursor
+                    failures = 0
+                    setError('')
+                    return settled ? settledPollMs : tabPollMs
+                  }
+                } else if (changes.status === 400 || changes.status === 404) eventPolling = false
+                // Any durable change (or incompatible cursor) refreshes the authoritative snapshot.
+              } catch {
+                // Non-ok was handled above; a timeout, a network error or a body
+                // that is not JSON also falls through to a full snapshot. Only a
+                // failed snapshot backs off.
+                if (disposed) return null
+              }
             }
-            const response = await fetch(dashboardUrl(key, sessionId), options)
+            const response = await read(dashboardUrl(key, sessionId))
             if (disposed) return null
             if (response.status === 404 && key && !runKey && key === target.current) {
               target.current = ''
@@ -3592,7 +3687,6 @@ window.__ModuleLoader__.load({
               )
             return backoff(settled ? settledPollMs : tabPollMs, failures)
           } finally {
-            clearTimeout(timeout)
             active = null
           }
         }
@@ -3673,12 +3767,16 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         let disposed = false,
           known = null,
-          failures = 0
-        const ctrl = new AbortController()
+          failures = 0,
+          active = null
         // A failed read keeps the button's last known state and retries with backoff.
+        // A hung read is aborted after 12s so the poller can try again; leaving
+        // the page still aborts the request that is in flight.
         async function tick() {
+          active = new AbortController()
+          const timeout = setTimeout(() => active?.abort(), 12000)
           try {
-            const response = await fetch(dashboardUrl('', sessionId), { signal: ctrl.signal, cache: 'no-store' })
+            const response = await fetch(dashboardUrl('', sessionId), { signal: active.signal, cache: 'no-store' })
             if (response.status === 404) return null
             if (!response.ok) throw new Error('HTTP ' + response.status)
             const view = await response.json()
@@ -3692,13 +3790,16 @@ window.__ModuleLoader__.load({
             return entryPollMs
           } catch {
             return disposed ? null : backoff(entryPollMs, ++failures)
+          } finally {
+            clearTimeout(timeout)
+            active = null
           }
         }
         const polling = poller(tick)
         return () => {
           disposed = true
           polling.stop()
-          ctrl.abort()
+          active?.abort()
         }
       }, [sessionId])
       if (!runs?.length) return null

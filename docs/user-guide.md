@@ -46,6 +46,8 @@
 
 在「执行前计划审查 → 成员与模型」打开模型下拉框，可按模型或提供商的名称/ID 搜索。勾选多个成员后可使用同一个搜索框样式批量改模型，选中选项不会启动工单。
 
+模型列表由宿主按 provider 并行读取并缓存 45 秒（读取失败只缓存 5 秒），单个 provider 超过 8 秒未响应就记入 `failures`，不影响其他 provider；确认并启动时会重新校验所选模型。页面读取超过 12 秒会提示超时，点“重试”重新读取。
+
 ## 图形配置面板
 
 **插件 → 已安装 → dsh-agent-teams** 详情页是专门配置 Agent 预设的页面：最大 Agent 数量、启动前确认、预设列表，以及每个预设的模型、备选模型、推理强度和同时运行上限。已保存的预设显示为一行一个的列表，点“编辑”才展开该项，保存或丢弃修改后收起；点该组件的 **配置** 可以编辑下表全部设置，包括验收超时和验收命令。两处读写同一份 profile 配置。
@@ -184,7 +186,7 @@ worker 的完成回复会在 Git 完成提交通过核对后，与 `SUBMITTED` �
 | `dag_reply` | `id, answer`，可选 `runId` | 仅原收件队长或原收件 worker attempt 可答复；相同答案重复调用幂等，冲突答案被拒绝 |
 | `dag_mailbox` | 可选 `runId, id, offset, limit` | 工人只能查看自己本次执行参与的线程；队长可查看本轮全部线程。默认每页 20 条，最多 50 条；传 `id` 查看完整记录 |
 
-队长必须传 `runId`；worker 可省略，由会话和账本确定，不信任模型传入的身份、路径或 lease。例如 worker 调用 `dag_ask({to: "captain", requestKey: "confirm-api-shape", question: "返回值应保留旧字段吗？"})` 后，队长收到线程 ID，使用 `dag_reply({runId: "…", id: "…", answer: "…"})` 回答。问题和答案每条上限 4,000 字符；默认 15 分钟过期，`ttlMs` 可设 1 秒到 1 小时；每轮最多 256 个线程，每个 worker attempt 同时最多参与 8 个未决请求（包括待投递答案）。超限直接报错，不默默丢弃。
+队长必须传 `runId`；worker 可省略，由会话和账本确定，不信任模型传入的身份、路径或 lease。例如 worker 调用 `dag_ask({to: "captain", requestKey: "confirm-api-shape", question: "返回值应保留旧字段吗？"})` 后，队长收到线程 ID，使用 `dag_reply({runId: "…", id: "…", answer: "…"})` 回答。问题和答案每条上限 4,000 字符；默认 15 分钟过期，`ttlMs` 可设 1 秒到 1 小时；每轮同时最多 256 个未终结线程（待回复，或已回复但答案尚未投递完成的线程）；已回答并投递完成、已过期或已关闭的历史线程不计入上限，仍可通过 `dag_mailbox` 查看。每个 worker attempt 同时最多参与 8 个未决请求（包括待投递答案）。超限直接报错，不默默丢弃。
 
 请求、答复和投递记录保存在 SQLite 中，先落盘再投递；每次投递有固定 ID，宿主入箱记录去重，刷新会话成功且授权仍有效后才确认。消息只送给仍驻留并持有原 attempt、child 和 lease 的 worker，运行中的 worker 在下一步接收；不会恢复冷 worker 或把旧消息转给新 attempt。队长离线时可保留待投递记录，但双方任一 worker 执行结束、运行取消或请求过期后就停止投递。重启时原 RUNNING 工单进入既有恢复流程，其旧线程保留为历史，不自动续投。`dag_status` 和只读看板的工单详情显示有界的问答摘要，完整问题和答复通过 `dag_mailbox` 查询。
 
@@ -192,7 +194,7 @@ worker 的完成回复会在 Git 完成提交通过核对后，与 `SUBMITTED` �
 
 ## 从 spec 和工单导入（`dag_import`）
 
-> 用 `import_from` 启动时，运行账本固定父 spec 原文（UTF-8 64 KiB 上限）、来源、SHA-256 和抓取时间。worker 首次执行和重试均使用这份快照；修改源需求后要启用新 run ID，不覆盖旧运行。已有运行及无父 spec 的清单不受影响。
+> 用 `import_from` 启动时，运行账本固定父 spec 原文（UTF-8 64 KiB 上限；超过时不再导入失败，而是按字符边界截断到上限以内，正文末尾写明“已截断、保留了多少字节”，同时 `dag_import` 的 `warnings` 给出原始大小，建议拆分 spec 或把细节写进工单提示词）、来源、SHA-256 和抓取时间。worker 首次执行和重试均使用这份快照；修改源需求后要启用新 run ID，不覆盖旧运行。已有运行及无父 spec 的清单不受影响。
 
 插件可以直接读取 `/to-spec` 和 `/to-tickets` 发布的 spec 和工单，生成一份 `dag_run` 清单草稿。这一步只读：不启动运行，不写 GitHub，也不改文件。
 
@@ -302,6 +304,8 @@ A ticket may set `context_inputs: { max_chars: 6000, inputs: [{ ticketId: 'A', k
 4. **不强制删除**：依次执行 `git worktree remove`（不带 `--force`）、以集成分支为上游的 `git branch -d`（不用 `-D`）和 `git worktree prune`。
 5. **集成分支永不删除**：`integration/<runId>` 是交付分支，清理只读取它来判断是否已合入。
 6. **验收用的临时检出（探针和候选）**：集成通道的候选 worktree（`<工作树根>/candidates/`）和最终全量的探针 worktree（`<工作树根>/probes/`）用完即删，规则与上面第 3 条相同：被忽略的构建与缓存产物（如验收装出来的 `node_modules`）不会再阻止删除；未跟踪文件、`.env` 等凭据和其他被忽略的文件会让检出保留，不强制删除。保留不再是静默的：账本记一条 `checkout_release_kept`（`kind` 为 `probe` 或 `candidate`，`path` 为目录，消息里写明文件名）。`dag_cleanup`（以及运行完成后的自动清理）还会扫一遍该运行 `probes/` 和 `candidates/` 下遗留的检出，只删带插件归属标记、处于分离 HEAD、无进行中的 Git 操作、提交仍被某个引用持有、且按上面规则没有本地文件的目录，也会顺手删掉已不是 worktree 的空目录；其余保留，结果在 `dag_cleanup` 返回的 `leftovers` 里（每项 `kind`、`path`、`status` 为 `removed` 或 `skipped`、`reason`），并记一条 `checkout_swept` 事件。该运行有验收正在跑（候选通道、最终全量或 worker 侧验收）时本次不扫（`reason` 含 “deferred”），稍后再运行 `dag_cleanup` 即可。
+   - **候选检出和钉住引用一起释放。** 集成通道的候选在每条结束路径上都会释放：验收失败、被取消、竞争落败、发布被拒、成功之后都一样。候选的合并提交由 `refs/dsh-agent-teams/candidates/<sha>` 钉住以保持可达；检出释放成功后这个引用一并删除。检出因本地文件被保留时，引用也保留，提交仍然可达以便检查。账本里还有未决的发布意图（publication intent）时引用也不删，恢复要用它。合并 train 同理：没有落地的合并在检出释放成功后取消钉住。删除失败不再被吞掉，记为 `checkout_release_kept`（`kind` 为 `pin`，`path` 为引用名）。
+   - **清扫孤儿钉住引用。** `dag_cleanup` 在清扫检出之后还会检查仓库里的候选钉住引用（返回的 `leftovers` 里 `kind` 为 `pin`）：只有提交已经能从某个分支、标签或远程引用到达（例如已集成、发布时删引用失败的候选），且没有任何已登记的 worktree 检出在它上面时才删除，所以不会丢失提交。提交只被这个引用持有的（可能是进行中的候选、待恢复的发布意图或未发布的工作）一律保留并报告 “not reachable”；名字不是提交 ID 的引用不动。该运行有验收在跑时与检出清扫一样整体推迟。
 
 ## 追加工单
 

@@ -1,7 +1,8 @@
 import { execFile, spawn } from 'node:child_process'
 import { constants } from 'node:fs'
-import { access, lstat, mkdir, readdir, readFile, realpath, rmdir, stat, writeFile } from 'node:fs/promises'
+import { access, lstat, mkdir, readdir, readFile, realpath, rm, rmdir, stat, writeFile } from 'node:fs/promises'
 import { basename, delimiter, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { promisify } from 'node:util'
 
 const exec = promisify(execFile)
@@ -136,6 +137,165 @@ async function optionalGit(repo, ...args) {
     if (err.code === 1) return null
     throw err
   }
+}
+
+// git worktree add writes .git/worktrees/<name>/commondir and then others try to
+// read every sibling's commondir. Concurrent adds in the same repository race
+// that file, especially on Windows ("No error") and macOS ("Undefined error: 0").
+const worktreeAddLocks = new Map()
+const worktreeAddAttempts = 4
+let worktreeAddHook = null
+
+/** Test-only: called inside the lock before each `git worktree add`. */
+export function setWorktreeAddHook(hook) {
+  worktreeAddHook = hook ?? null
+}
+
+function isCommondirRace(err) {
+  const text = [err?.stderr, err?.message, err].filter(Boolean).join('\n')
+  return /failed to read .*\bcommondir\b/i.test(text)
+}
+
+async function worktreeAddLockKey(repo) {
+  const common =
+    typeof repo === 'object' && repo?.commonDir
+      ? repo.commonDir
+      : await git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir')
+  return pathKey(common)
+}
+
+async function withWorktreeAddLock(repo, fn) {
+  const key = await worktreeAddLockKey(repo)
+  const run = (worktreeAddLocks.get(key) ?? Promise.resolve()).then(fn, fn)
+  worktreeAddLocks.set(key, run.then(() => {}, () => {}))
+  return run
+}
+
+async function isRegisteredWorktree(repo, wt) {
+  try {
+    await checkoutInfo(repo, wt)
+    return true
+  } catch {
+    return false
+  }
+}
+
+// A failed add may leave an empty directory or a lone .git gitfile. Remove only
+// those leftovers so a retry can use the same path; never delete other files.
+// If the directory holds only .git, remove it first and prune afterwards:
+// prune will not drop a registration while the gitfile still points at the
+// admin directory, and a later add to the same path would fail with "missing
+// but already registered".
+async function abandonIncompleteWorktree(repo, wt) {
+  if (await isRegisteredWorktree(repo, wt)) return false
+  const st = await exists(wt)
+  if (!st) return true
+  let names
+  try {
+    names = await readdir(wt)
+  } catch {
+    return true
+  }
+  if (names.length === 0) {
+    await rmdir(wt).catch(() => {})
+    return true
+  }
+  if (names.length === 1 && names[0] === '.git') {
+    await rm(wt, { recursive: true, force: true }).catch(() => {})
+    await git(repo, 'worktree', 'prune').catch(() => {})
+    return true
+  }
+  return false
+}
+
+function parseWorktreeList(out) {
+  const records = []
+  let rec = { path: '', branch: '', prunable: false }
+  const flush = () => {
+    if (rec.path) records.push(rec)
+    rec = { path: '', branch: '', prunable: false }
+  }
+  for (const field of out.split('\0')) {
+    if (field === '') {
+      flush()
+      continue
+    }
+    if (field.startsWith('worktree ')) rec.path = field.slice(9)
+    else if (field.startsWith('branch ')) rec.branch = field.slice(7)
+    else if (field === 'prunable' || field.startsWith('prunable ')) rec.prunable = true
+  }
+  flush()
+  return records
+}
+
+function requestedWorktreeBranch(args) {
+  if (args.includes('--detach')) return null
+  const flag = args.includes('-b') ? args.indexOf('-b') : args.indexOf('--create-branch')
+  if (flag >= 0 && args[flag + 1]) {
+    const name = args[flag + 1]
+    return name.startsWith('refs/heads/') ? name : 'refs/heads/' + name
+  }
+  const sep = args.indexOf('--')
+  const commitish = sep >= 0 ? args[sep + 2] : null
+  if (!commitish || oidPattern.test(commitish)) return null
+  return commitish.startsWith('refs/heads/') ? commitish : 'refs/heads/' + commitish
+}
+
+// A manually deleted checkout stays in `worktree list` as prunable and still
+// holds its branch. add then fails with "missing but already registered" or
+// "already used by worktree". If this path or branch has a prunable
+// registration, prune inside the add lock so a concurrent add cannot reuse
+// the path or branch in between. prune without -f never touches live worktrees.
+async function pruneStaleWorktreeRegistration(repo, wt, args) {
+  let records
+  try {
+    records = parseWorktreeList(await git(repo, 'worktree', 'list', '--porcelain', '-z'))
+  } catch {
+    // list can hit the same commondir race as add; let add report it.
+    return
+  }
+  const wanted = await pathKey(wt)
+  const branch = requestedWorktreeBranch(args)
+  let stale = false
+  for (const rec of records) {
+    if (!rec.prunable || !rec.path) continue
+    if ((await pathKey(rec.path)) === wanted || (branch && rec.branch === branch)) {
+      stale = true
+      break
+    }
+  }
+  if (stale) await git(repo, 'worktree', 'prune').catch(() => {})
+}
+
+/**
+ * `git worktree add`, serialized per repository. A commondir race is retried
+ * here only when the add does not create a branch: git 2.47's `add -b` creates
+ * the branch first, so a retry with `-b` would fail with "already exists".
+ * Callers that pass `-b` must retry themselves and re-check whether the branch
+ * now exists. prepareWorktree already retries commondir errors on the outside,
+ * so the worst case is worktreeAddAttempts nested in worktreeAddAttempts (4×4).
+ */
+async function worktreeAdd(repo, wt, ...args) {
+  const retryable = !args.includes('-b') && !args.includes('--create-branch')
+  const attempts = retryable ? worktreeAddAttempts : 1
+  let last
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    try {
+      await withWorktreeAddLock(repo, async () => {
+        if (worktreeAddHook) await worktreeAddHook({ repo, path: wt, args, attempt })
+        await pruneStaleWorktreeRegistration(repo, wt, args)
+        await git(repo, 'worktree', 'add', ...args)
+      })
+      return
+    } catch (err) {
+      last = err
+      if (await isRegisteredWorktree(repo, wt)) return
+      if (!retryable || !isCommondirRace(err) || attempt === attempts - 1) throw err
+      if (!(await abandonIncompleteWorktree(repo, wt))) throw err
+      await sleep(20 * 2 ** attempt)
+    }
+  }
+  throw last
 }
 
 function oid(value) {
@@ -280,27 +440,53 @@ export async function inspectWorktree(repo, path, branch, baseSha, { resume = fa
   return { head: state.head, clean: state.clean }
 }
 
-/** Create or reattach only the assigned ticket branch; never reset it or remove an existing checkout. */
+/**
+ * Create or reattach only the assigned ticket branch; never reset it or remove
+ * an existing checkout. A commondir race is retried here, re-checking whether
+ * the branch already exists: git 2.47's `worktree add -b` may create the branch
+ * and then fail before the worktree exists. A leftover branch is kept so a
+ * later call can attach it; it is never deleted.
+ */
 export async function prepareWorktree(repo, path, branch, baseSha, { resume = false } = {}) {
   const wt = checkoutPath(path)
   const name = await ticketBranch(repo, branch)
   const base = await resolveRef(repo, oid(baseSha))
   if (!(await exists(wt))) {
     await mkdir(dirname(wt), { recursive: true })
-    const ref = 'refs/heads/' + name
-    if (await localRefExists(repo, ref)) {
-      const existing = await resolveRef(repo, ref)
-      verify(
-        resume ? await isAncestor(repo, base, existing) : existing === base,
-        'Existing ticket branch has an unexpected base or HEAD',
-      )
-      await git(repo, 'worktree', 'add', '--', wt, name)
-    } else {
-      verify(!resume, 'Cannot resume a missing ticket branch')
-      await git(repo, 'worktree', 'add', '-b', name, '--', wt, base)
-    }
+    await attachTicketWorktree(repo, wt, name, base, resume)
   }
   return inspectWorktree(repo, wt, name, base, { resume })
+}
+
+// Retries a commondir race, re-checking the branch each time. When the retry
+// uses worktree add without -b, worktreeAdd may retry too; the worst case is
+// worktreeAddAttempts × worktreeAddAttempts (4×4) attempts.
+async function attachTicketWorktree(repo, wt, name, base, resume) {
+  const ref = 'refs/heads/' + name
+  let last
+  for (let attempt = 0; attempt < worktreeAddAttempts; attempt++) {
+    try {
+      if (await localRefExists(repo, ref)) {
+        const existing = await resolveRef(repo, ref)
+        verify(
+          resume ? await isAncestor(repo, base, existing) : existing === base,
+          'Existing ticket branch has an unexpected base or HEAD',
+        )
+        await worktreeAdd(repo, wt, '--', wt, name)
+      } else {
+        verify(!resume, 'Cannot resume a missing ticket branch')
+        await worktreeAdd(repo, wt, '-b', name, '--', wt, base)
+      }
+      return
+    } catch (err) {
+      last = err
+      if (await isRegisteredWorktree(repo, wt)) return
+      if (!isCommondirRace(err) || attempt === worktreeAddAttempts - 1) throw err
+      if (!(await abandonIncompleteWorktree(repo, wt))) throw err
+      await sleep(20 * 2 ** attempt)
+    }
+  }
+  throw last
 }
 
 /** Verify a completed worker's clean checkout and freeze its non-empty commit history. */
@@ -326,8 +512,9 @@ export async function ownChangedFiles(repo, tipSha, sourceSha) {
   return changedFiles(repo, base, sourceSha)
 }
 
+const pinPrefix = 'refs/dsh-agent-teams/candidates/'
 function candidatePin(candidate) {
-  return 'refs/dsh-agent-teams/candidates/' + oid(candidate)
+  return pinPrefix + oid(candidate)
 }
 
 /** Full message of the precise immutable commit, including its completion metadata. */
@@ -391,7 +578,7 @@ export async function buildCandidate(repo, path, oldTip, sourceSha) {
   )
   if (!(await exists(wt))) {
     await mkdir(dirname(wt), { recursive: true })
-    await git(repo, 'worktree', 'add', '--detach', '--', wt, old)
+    await worktreeAdd(repo, wt, '--detach', '--', wt, old)
     await candidateOwner(wt, true)
   }
   await checkoutInfo(repo, wt)
@@ -473,7 +660,7 @@ export async function buildTrain(repo, path, oldTip, sources) {
   verify(!(await exists(wt)), 'Merge train checkout already exists: ' + wt)
   await mkdir(dirname(wt), { recursive: true })
   try {
-    await git(repo, 'worktree', 'add', '--detach', '--', wt, old)
+    await worktreeAdd(repo, wt, '--detach', '--', wt, old)
     await candidateOwner(wt, true)
   } catch (err) {
     err.trainSetup = true
@@ -487,7 +674,8 @@ export async function buildTrain(repo, path, oldTip, sources) {
     if (await isAncestor(repo, source, head)) {
       const error = new Error('Source ' + source + ' already belongs to the merge train base; inspect the ticket branch')
       error.sourceSha = source
-      for (const x of merges) await git(repo, 'update-ref', '-d', candidatePin(x.sha), x.sha).catch(() => {})
+      error.headSha = head
+      error.unpinFailures = await unpinAll(repo, merges)
       throw error
     }
     try {
@@ -505,8 +693,10 @@ export async function buildTrain(repo, path, oldTip, sources) {
         { cause: err },
       )
       error.sourceSha = source
-      // The merges before it will not be published from this train.
-      for (const x of merges) await git(repo, 'update-ref', '-d', candidatePin(x.sha), x.sha).catch(() => {})
+      error.headSha = head
+      // The merges before it will not be published from this train. A pin that
+      // cannot be dropped is reported on the error, never swallowed.
+      error.unpinFailures = await unpinAll(repo, merges)
       throw error
     }
     const sha = await resolveRef(wt, 'HEAD')
@@ -531,9 +721,29 @@ export async function switchCandidate(repo, path, fromSha, toSha) {
   return assertCandidate(repo, wt, to)
 }
 
-/** Drop the reachability pin of a train merge that will not be published. */
+/**
+ * Drop the reachability pin of a candidate or train merge that will not be
+ * published. Idempotent: a pin that is already gone (publication deletes it) is
+ * not an error. @returns whether a pin was deleted.
+ */
 export async function unpinCandidate(repo, sha) {
-  await git(repo, 'update-ref', '-d', candidatePin(sha), oid(sha))
+  const ref = candidatePin(sha)
+  if ((await optionalGit(repo, 'show-ref', '--verify', '--quiet', ref)) === null) return false
+  await git(repo, 'update-ref', '-d', ref, oid(sha))
+  return true
+}
+
+/** Unpin every merge, collecting failures as [{ sha, message }] so the caller can report them. */
+async function unpinAll(repo, merges) {
+  const failed = []
+  for (const x of merges) {
+    try {
+      await unpinCandidate(repo, x.sha)
+    } catch (err) {
+      failed.push({ sha: x.sha, message: String(err?.message ?? err).slice(-500) })
+    }
+  }
+  return failed
 }
 
 /**
@@ -570,7 +780,7 @@ export async function addProbe(repo, path, sha) {
   const commit = await resolveRef(repo, oid(sha))
   if (!(await exists(wt))) {
     await mkdir(dirname(wt), { recursive: true })
-    await git(repo, 'worktree', 'add', '--detach', '--', wt, commit)
+    await worktreeAdd(repo, wt, '--detach', '--', wt, commit)
     await candidateOwner(wt, true, 'probe')
   }
   await assertProbe(repo, wt, commit)
@@ -606,7 +816,7 @@ export async function publishCandidate(repo, ref, oldTip, candidateSha) {
   try {
     await git(repo, 'update-ref', '-d', candidatePin(candidate), candidate)
   } catch {
-    /* safe to retain */
+    /* Retained pin: its commit is on the target now, and sweepCandidatePins drops it later. */
   }
   return candidate
 }
@@ -1001,6 +1211,55 @@ export async function sweepCheckouts(repo, runRoot) {
     }
   }
   if (results.some((r) => r.status === 'removed')) await git(repo, 'worktree', 'prune')
+  return results
+}
+
+/** HEAD commits of every registered worktree of the repository, main one included. */
+async function worktreeHeads(repo) {
+  const heads = new Set()
+  for (const record of (await git(repo, 'worktree', 'list', '--porcelain', '-z')).split('\0\0')) {
+    const head = record.split('\0').find((f) => f.startsWith('HEAD '))?.slice('HEAD '.length)
+    if (head && oidPattern.test(head)) heads.add(head)
+  }
+  return heads
+}
+
+/**
+ * Drop candidate pins nothing needs any more. A pin is dropped only when its
+ * commit is reachable from a branch, tag or remote ref (so no commit can be
+ * lost: an integrated candidate whose pin deletion failed at publication) and
+ * no registered worktree is checked out at it. A pin whose commit is not
+ * reachable elsewhere may be a live candidate, an open publication intent or
+ * unpublished work: it is reported and kept. Pins held by a checkout are left
+ * to that checkout's own result. Never forces.
+ * @returns [{ kind: 'pin', path: ref, status: 'removed' | 'skipped', reason? }]
+ */
+export async function sweepCandidatePins(repo) {
+  const listed = await git(repo, 'for-each-ref', '--format=%(refname) %(objectname)', pinPrefix)
+  const heads = await worktreeHeads(repo)
+  const results = []
+  for (const line of listed.split(/\r?\n/).filter(Boolean)) {
+    const [ref, sha] = line.split(' ')
+    if (ref !== pinPrefix + sha || !oidPattern.test(sha)) {
+      results.push({ kind: 'pin', path: ref, status: 'skipped', reason: 'not a pin this plugin created' })
+      continue
+    }
+    if (heads.has(sha)) continue
+    try {
+      const elsewhere = await git(
+        repo, 'for-each-ref', '--count=1', '--format=%(refname)', '--contains', sha,
+        'refs/heads', 'refs/tags', 'refs/remotes',
+      )
+      if (!elsewhere) {
+        results.push({ kind: 'pin', path: ref, status: 'skipped', reason: 'commit is not reachable from any branch or tag; kept' })
+        continue
+      }
+      await git(repo, 'update-ref', '-d', ref, sha)
+      results.push({ kind: 'pin', path: ref, status: 'removed' })
+    } catch (err) {
+      results.push({ kind: 'pin', path: ref, status: 'skipped', reason: 'refused: ' + String(err?.message ?? err).slice(-500) })
+    }
+  }
   return results
 }
 
