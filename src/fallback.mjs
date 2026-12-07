@@ -177,8 +177,13 @@ export class ModelFallbackController {
   }
 
   onStatus({ agent, status }) {
-    if (status !== 'idle') return
     const state = agent?.id ? this.tracked.get(agent.id) : undefined
+    // 失败后若没有立刻 idle（又开始了新一轮），清掉 pendingSwitch，避免在无关的后来 idle 上切模型。
+    if (status === 'running') {
+      if (state) state.pendingSwitch = null
+      return
+    }
+    if (status !== 'idle') return
     if (!state?.pendingSwitch) return
 
     const sw = state.pendingSwitch
