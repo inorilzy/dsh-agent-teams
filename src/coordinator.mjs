@@ -1078,8 +1078,8 @@ export class Coordinator {
         skipped: tickets.filter((t) => t.cleanup === 'skipped').length,
       },
       diagnostic: run.haltError || m.diagnostic || null,
-      // True only while this process has an in-memory haltError (a hold that
-      // failed to persist). The ledger mode may still be active.
+      // True when this process has an in-memory halt reason. If mode is still
+      // active, the hold was not written to the ledger.
       halted: Boolean(run.haltError),
       // What the user approves: every check command the captain wrote, used or
       // not, the profile commands the run uses, and each ticket's check IDs.
