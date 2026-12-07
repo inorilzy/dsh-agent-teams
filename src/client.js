@@ -499,7 +499,35 @@ window.__ModuleLoader__.load({
     // loading; { error: true } (plus timeout: true) when the read failed or took
     // longer than catalogTimeoutMs; otherwise { providers, failures }. reload()
     // asks again. Leaving the page aborts a read still in flight.
-    const catalogTimeoutMs = 12000
+    // Shared ceiling for a client read that must not hang the UI: catalog,
+    // dashboard snapshot, header entry, and the forced refresh after approve.
+    const fetchTimeoutMs = 12000
+    const catalogTimeoutMs = fetchTimeoutMs
+
+    function refreshFailureMessage(err) {
+      return err?.name === 'AbortError' || /超时/.test(err?.message ?? '')
+        ? '读取进度超时，将自动重试。'
+        : '进度暂不可用。' + (err?.message ?? '')
+    }
+
+    // Bound a promise (typically a forced refresh) to fetchTimeoutMs so a
+    // caller that is holding a button lock cannot wait forever.
+    async function withFetchTimeout(promise) {
+      let timer
+      try {
+        return await Promise.race([
+          Promise.resolve(promise),
+          new Promise((_, reject) => {
+            timer = setTimeout(
+              () => reject(Object.assign(new Error('读取进度超时，将自动重试。'), { name: 'AbortError' })),
+              fetchTimeoutMs,
+            )
+          }),
+        ])
+      } finally {
+        clearTimeout(timer)
+      }
+    }
     function useModelCatalog() {
       const [catalog, setCatalog] = useState(null)
       const live = useRef(null)
@@ -1713,9 +1741,9 @@ window.__ModuleLoader__.load({
             throw new Error(details || 'HTTP ' + r.status)
           }
           try {
-            await Promise.resolve(refresh?.())
-          } catch {
-            // The decision itself succeeded; a failed re-read just unlocks.
+            await withFetchTimeout(refresh?.())
+          } catch (err) {
+            setError(refreshFailureMessage(err))
           }
         } catch (e) { setError(e.message) }
         finally {
@@ -2821,11 +2849,12 @@ window.__ModuleLoader__.load({
           }
           // Stay locked until the next snapshot is in, so a second click
           // cannot fire before the plan leaves staged (or discard finishes).
-          // A failed refresh still unlocks, so the buttons are not stuck.
+          // A failed, rejected or timed-out refresh still unlocks, so the
+          // buttons are not stuck, and the same timeout hint as a hung poll.
           try {
-            await Promise.resolve(refresh?.())
-          } catch {
-            // The approval itself succeeded; a failed re-read just unlocks.
+            await withFetchTimeout(refresh?.())
+          } catch (err) {
+            setError(refreshFailureMessage(err))
           }
         } catch (err) {
           setError(err.message || '操作失败，请重试。')
@@ -3575,7 +3604,7 @@ window.__ModuleLoader__.load({
           // must not abort the snapshot that follows it.
           const read = async (url) => {
             const req = new AbortController()
-            const timeout = setTimeout(() => req.abort(), 12000)
+            const timeout = setTimeout(() => req.abort(), fetchTimeoutMs)
             const onOuter = () => req.abort()
             if (active.signal.aborted) req.abort()
             else active.signal.addEventListener('abort', onOuter)
@@ -3774,7 +3803,7 @@ window.__ModuleLoader__.load({
         // the page still aborts the request that is in flight.
         async function tick() {
           active = new AbortController()
-          const timeout = setTimeout(() => active?.abort(), 12000)
+          const timeout = setTimeout(() => active?.abort(), fetchTimeoutMs)
           try {
             const response = await fetch(dashboardUrl('', sessionId), { signal: active.signal, cache: 'no-store' })
             if (response.status === 404) return null

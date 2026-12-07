@@ -1641,6 +1641,160 @@ test('final review unlocks Accept when the decision is refused', async () => {
   assert.ok(host.sets.some((v) => typeof v === 'string' && /already decided/.test(v)))
 })
 
+
+test('plan review unlocks approve when the forced refresh never resolves and times out', async () => {
+  const selected = reviewRun()
+  let releasePost
+  let gets = 0
+  const view = { runs: [selected], selected }
+  const host = loadHost(reviewSeeds(selected), {
+    respond: (url) => {
+      if (String(url).includes('api/agent-teams.models')) {
+        return { ok: true, status: 200, json: async () => catalog }
+      }
+      gets++
+      if (gets === 1) return { ok: true, status: 200, json: async () => view }
+      return new Promise(() => {})
+    },
+    postRespond: () => new Promise((resolve) => { releasePost = resolve }),
+  })
+  const pane = host.renderSlot('sidebar.right.pane.tab', { sessionId: 'session-captain' })
+  await settleAll()
+  const review = find(pane, (n) => n.props['data-dag-review'] !== undefined)
+  const approve = find(review, (n) => n.type === 'button' && text(n) === '确认并启动')
+  assert.equal(approve.props.disabled, false)
+  approve.props.onClick()
+  await settleAll()
+  const busyBeforeRefresh = busySets(host).length
+  releasePost({ ok: true, status: 200, text: async () => '', json: async () => ({}) })
+  await settleAll()
+  assert.equal(host.posts.length, 1)
+  assert.ok(gets >= 2, 'a successful approval starts a forced refresh')
+  assert.equal(busySets(host).at(-1), true, 'the button stays locked while the refresh hangs')
+  const limit = host.pending().filter((t) => t.ms === 12000)
+  assert.ok(limit.length >= 1, 'a hung forced refresh has a 12-second limit')
+  for (const timer of limit) host.fire(timer)
+  await settleAll()
+  assert.equal(busySets(host).at(-1), false, 'the timeout unlocks the button')
+  assert.equal(busySets(host).filter((v, i) => i >= busyBeforeRefresh && v === false).length > 0, true)
+  assert.ok(
+    host.sets.some((v) => typeof v === 'string' && /超时/.test(v)),
+    'the user is told the refresh timed out',
+  )
+  approve.props.onClick()
+  await settleAll()
+  assert.equal(host.posts.length, 2, 'the button can be used again after the timeout')
+})
+
+test('plan review unlocks approve when the forced refresh is rejected', async () => {
+  const selected = reviewRun()
+  let releasePost
+  let gets = 0
+  const view = { runs: [selected], selected }
+  const host = loadHost(reviewSeeds(selected), {
+    respond: (url) => {
+      if (String(url).includes('api/agent-teams.models')) {
+        return { ok: true, status: 200, json: async () => catalog }
+      }
+      gets++
+      if (gets === 1) return { ok: true, status: 200, json: async () => view }
+      return Promise.reject(new Error('network down'))
+    },
+    postRespond: () => new Promise((resolve) => { releasePost = resolve }),
+  })
+  const pane = host.renderSlot('sidebar.right.pane.tab', { sessionId: 'session-captain' })
+  await settleAll()
+  const review = find(pane, (n) => n.props['data-dag-review'] !== undefined)
+  const approve = find(review, (n) => n.type === 'button' && text(n) === '确认并启动')
+  approve.props.onClick()
+  await settleAll()
+  releasePost({ ok: true, status: 200, text: async () => '', json: async () => ({}) })
+  await settleAll()
+  assert.equal(host.posts.length, 1)
+  assert.ok(gets >= 2, 'a successful approval starts a forced refresh')
+  assert.equal(busySets(host).at(-1), false, 'a rejected refresh unlocks the button')
+  assert.ok(
+    host.sets.some((v) => typeof v === 'string' && /network down|暂不可用|刷新/.test(v)),
+    'the user is told the refresh failed',
+  )
+  approve.props.onClick()
+  await settleAll()
+  assert.equal(host.posts.length, 2, 'the button can be used again after a rejected refresh')
+})
+
+test('final review unlocks Accept when the forced refresh never resolves and times out', async () => {
+  const selected = {
+    ...reviewRun(),
+    mode: 'active',
+    attached: true,
+    runReview: { key: 'c'.repeat(64), state: 'pending', commit: 'a'.repeat(40), specHash: 'b'.repeat(64) },
+  }
+  const view = { runs: [selected], selected }
+  let releasePost
+  let gets = 0
+  const host = loadHost([{ runs: [selected], selected }, selected.key], {
+    respond: (url) => {
+      if (String(url).includes('api/agent-teams.models')) {
+        return { ok: true, status: 200, json: async () => catalog }
+      }
+      gets++
+      if (gets === 1) return { ok: true, status: 200, json: async () => view }
+      return new Promise(() => {})
+    },
+    postRespond: () => new Promise((resolve) => { releasePost = resolve }),
+  })
+  const pane = host.renderSlot('sidebar.right.pane.tab', { sessionId: 'session-captain' })
+  await settleAll()
+  const gate = find(pane, (n) => n.props['data-dag-final-review'] !== undefined)
+  const accept = find(gate, (n) => n.type === 'button' && text(n) === 'Accept this commit')
+  accept.props.onClick()
+  await settleAll()
+  releasePost({ ok: true, status: 200, text: async () => '', json: async () => ({}) })
+  await settleAll()
+  assert.equal(host.posts.length, 1)
+  assert.ok(gets >= 2, 'a successful decision starts a forced refresh')
+  const limit = host.pending().filter((t) => t.ms === 12000)
+  assert.ok(limit.length >= 1, 'a hung forced refresh has a 12-second limit')
+  for (const timer of limit) host.fire(timer)
+  await settleAll()
+  accept.props.onClick()
+  await settleAll()
+  assert.equal(host.posts.length, 2, 'the button can be used again after the timeout')
+})
+
+test('final review unlocks Accept when the forced refresh is rejected', async () => {
+  const selected = {
+    ...reviewRun(),
+    mode: 'active',
+    attached: true,
+    runReview: { key: 'c'.repeat(64), state: 'pending', commit: 'a'.repeat(40), specHash: 'b'.repeat(64) },
+  }
+  const view = { runs: [selected], selected }
+  let releasePost
+  let gets = 0
+  const host = loadHost([{ runs: [selected], selected }, selected.key], {
+    respond: (url) => {
+      if (String(url).includes('api/agent-teams.models')) {
+        return { ok: true, status: 200, json: async () => catalog }
+      }
+      gets++
+      if (gets === 1) return { ok: true, status: 200, json: async () => view }
+      return Promise.reject(new Error('network down'))
+    },
+    postRespond: () => new Promise((resolve) => { releasePost = resolve }),
+  })
+  const pane = host.renderSlot('sidebar.right.pane.tab', { sessionId: 'session-captain' })
+  await settleAll()
+  const accept = find(pane, (n) => n.type === 'button' && text(n) === 'Accept this commit')
+  accept.props.onClick()
+  await settleAll()
+  releasePost({ ok: true, status: 200, text: async () => '', json: async () => ({}) })
+  await settleAll()
+  accept.props.onClick()
+  await settleAll()
+  assert.equal(host.posts.length, 2, 'the button can be used again after a rejected refresh')
+})
+
 test('built-in presets saved without a display name still show their Chinese name', () => {
   const selected = reviewRun()
   selected.presets = selected.presets.map((p) => ({ ...p, name: '' }))
