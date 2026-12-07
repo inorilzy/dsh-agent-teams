@@ -18,6 +18,10 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
         node: ['22.19.0', '24.14.1']
+        # Windows is the slowest cell; Node 22 is covered on Linux and macOS.
+        exclude:
+          - os: windows-latest
+            node: '22.19.0'
     runs-on: ${{ matrix.os }}
     # Windows spawns git and node far slower; the full suite there takes well over 20 minutes.
     timeout-minutes: ${{ matrix.os == 'windows-latest' && 60 || 20 }}
@@ -27,10 +31,10 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
       - name: node --test
-        # A hung test or file reports itself instead of eating the job timeout.
-        # Node 24 applies this per test, Node 22 per file, so it is sized for the
-        # slowest file on Windows (coordinator.test.mjs, about 16 minutes).
-        run: node --test --test-timeout=1500000
+        # A hung test reports itself instead of eating the job timeout. Node 24
+        # applies --test-timeout per test (slowest about 1 minute on Windows);
+        # Node 22 applies it per file (a whole macOS Node 22 run takes about 5 minutes).
+        run: node --test --test-timeout=${{ startsWith(matrix.node, '22.') && 900000 || 300000 }}
 
   harness:
     name: Harness rc.5 on ${{ matrix.os }}
