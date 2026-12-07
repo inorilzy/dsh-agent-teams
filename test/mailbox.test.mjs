@@ -131,7 +131,7 @@ test('expiry and cancellation stop delivery; text, per-attempt pending counts an
   assert.equal(f.db.mailbox.list(captain, { id: answered.id }).threads[0].status, 'closed')
 })
 
-test('the run mailbox cap is enforced after answered threads free the per-attempt capacity', (t) => {
+test('answered and delivered threads no longer consume the run mailbox cap', (t) => {
   const f = fixture(t), a = f.actor('child-A'), captain = f.actor()
   for (let i = 0; i < mailboxLimits.threads; i++) {
     const thread = f.db.mailbox.ask(a, ask('captain', 'q-' + i))
@@ -140,7 +140,30 @@ test('the run mailbox cap is enforced after answered threads free the per-attemp
     f.db.mailbox.acknowledge(delivery.id)
   }
   assert.equal(f.db.mailbox.list(captain).total, mailboxLimits.threads)
-  assert.throws(() => f.db.mailbox.ask(a, ask('captain', 'overflow')), /thread limit/)
+  const extra = f.db.mailbox.ask(a, ask('captain', 'after-history'))
+  assert.equal(extra.status, 'pending')
+  assert.equal(f.db.mailbox.list(captain).total, mailboxLimits.threads + 1)
+})
+
+test('the run mailbox cap still applies to live threads', (t) => {
+  const root = directory(t), file = join(root, 'state.sqlite')
+  const tickets = Array.from({ length: 32 }, (_, i) => ({ id: 'T' + i, title: 'T' + i }))
+  const db = new RunStore(file)
+  t.after(() => db.close())
+  db.init({
+    runId: 'mailbox', parentId: 'captain', repo: { root, commonDir: join(root, '.git') },
+    ref: 'refs/heads/integration/mailbox', baseSha: 'base', policyHash: 'policy',
+    manifest: normalizeManifest({ spec_id: 'mailbox', tickets, max_workers: 32 }),
+  })
+  for (const ticket of tickets) db.claim(ticket.id, { baseSha: 'base', childId: 'child-' + ticket.id, path: '/work/' + ticket.id, branch: 'ticket/' + ticket.id })
+  let n = 0
+  for (const ticket of tickets) {
+    const actor = db.mailbox.actor({ parentId: 'captain', childId: 'child-' + ticket.id })
+    for (let j = 0; j < mailboxLimits.pending; j++) db.mailbox.ask(actor, ask('captain', 'k-' + n++))
+  }
+  assert.equal(n, mailboxLimits.threads)
+  const idleActor = db.mailbox.actor({ parentId: 'captain' })
+  assert.throws(() => db.mailbox.ask(idleActor, ask('T0', 'overflow')), /thread limit/)
 })
 
 test('old ledgers remain readable without migration and upgrade only when the writer opens them', (t) => {
