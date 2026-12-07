@@ -150,7 +150,7 @@ export class TicketMailbox {
         recipient = mailboxActor(this.#db, { parentId: meta.parentId, childId: row.childId })
       }
       requireValue(!sameActor(actor, recipient), 'Cannot ask yourself')
-      requireValue(this.#db.prepare('SELECT COUNT(*) AS n FROM mailbox').get().n < mailboxLimits.threads, 'Run mailbox thread limit reached')
+      requireValue(this.#db.prepare("SELECT COUNT(*) AS n FROM mailbox m WHERE m.status='pending' OR (m.status='answered' AND EXISTS (SELECT 1 FROM mailbox_deliveries d WHERE d.threadId=m.id AND d.acknowledgedAt IS NULL AND d.droppedReason IS NULL))").get().n < mailboxLimits.threads, 'Run mailbox thread limit reached')
       for (const participant of [actor, recipient]) {
         if (participant.kind !== 'ticket') continue
         const encoded = JSON.stringify(participant)
