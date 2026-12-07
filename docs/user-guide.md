@@ -192,7 +192,7 @@ worker 的完成回复会在 Git 完成提交通过核对后，与 `SUBMITTED` �
 
 ## 从 spec 和工单导入（`dag_import`）
 
-> 用 `import_from` 启动时，运行账本固定父 spec 原文（UTF-8 64 KiB 上限）、来源、SHA-256 和抓取时间。worker 首次执行和重试均使用这份快照；修改源需求后要启用新 run ID，不覆盖旧运行。已有运行及无父 spec 的清单不受影响。
+> 用 `import_from` 启动时，运行账本固定父 spec 原文（UTF-8 64 KiB 上限；超过时不再导入失败，而是按字符边界截断到上限以内，正文末尾写明“已截断、保留了多少字节”，同时 `dag_import` 的 `warnings` 给出原始大小，建议拆分 spec 或把细节写进工单提示词）、来源、SHA-256 和抓取时间。worker 首次执行和重试均使用这份快照；修改源需求后要启用新 run ID，不覆盖旧运行。已有运行及无父 spec 的清单不受影响。
 
 插件可以直接读取 `/to-spec` 和 `/to-tickets` 发布的 spec 和工单，生成一份 `dag_run` 清单草稿。这一步只读：不启动运行，不写 GitHub，也不改文件。
 
@@ -302,6 +302,8 @@ A ticket may set `context_inputs: { max_chars: 6000, inputs: [{ ticketId: 'A', k
 4. **不强制删除**：依次执行 `git worktree remove`（不带 `--force`）、以集成分支为上游的 `git branch -d`（不用 `-D`）和 `git worktree prune`。
 5. **集成分支永不删除**：`integration/<runId>` 是交付分支，清理只读取它来判断是否已合入。
 6. **验收用的临时检出（探针和候选）**：集成通道的候选 worktree（`<工作树根>/candidates/`）和最终全量的探针 worktree（`<工作树根>/probes/`）用完即删，规则与上面第 3 条相同：被忽略的构建与缓存产物（如验收装出来的 `node_modules`）不会再阻止删除；未跟踪文件、`.env` 等凭据和其他被忽略的文件会让检出保留，不强制删除。保留不再是静默的：账本记一条 `checkout_release_kept`（`kind` 为 `probe` 或 `candidate`，`path` 为目录，消息里写明文件名）。`dag_cleanup`（以及运行完成后的自动清理）还会扫一遍该运行 `probes/` 和 `candidates/` 下遗留的检出，只删带插件归属标记、处于分离 HEAD、无进行中的 Git 操作、提交仍被某个引用持有、且按上面规则没有本地文件的目录，也会顺手删掉已不是 worktree 的空目录；其余保留，结果在 `dag_cleanup` 返回的 `leftovers` 里（每项 `kind`、`path`、`status` 为 `removed` 或 `skipped`、`reason`），并记一条 `checkout_swept` 事件。该运行有验收正在跑（候选通道、最终全量或 worker 侧验收）时本次不扫（`reason` 含 “deferred”），稍后再运行 `dag_cleanup` 即可。
+   - **候选检出和钉住引用一起释放。** 集成通道的候选在每条结束路径上都会释放：验收失败、被取消、竞争落败、发布被拒、成功之后都一样。候选的合并提交由 `refs/dsh-agent-teams/candidates/<sha>` 钉住以保持可达；检出释放成功后这个引用一并删除。检出因本地文件被保留时，引用也保留，提交仍然可达以便检查。账本里还有未决的发布意图（publication intent）时引用也不删，恢复要用它。合并 train 同理：没有落地的合并在检出释放成功后取消钉住。删除失败不再被吞掉，记为 `checkout_release_kept`（`kind` 为 `pin`，`path` 为引用名）。
+   - **清扫孤儿钉住引用。** `dag_cleanup` 在清扫检出之后还会检查仓库里的候选钉住引用（返回的 `leftovers` 里 `kind` 为 `pin`）：只有提交已经能从某个分支、标签或远程引用到达（例如已集成、发布时删引用失败的候选），且没有任何已登记的 worktree 检出在它上面时才删除，所以不会丢失提交。提交只被这个引用持有的（可能是进行中的候选、待恢复的发布意图或未发布的工作）一律保留并报告 “not reachable”；名字不是提交 ID 的引用不动。该运行有验收在跑时与检出清扫一样整体推迟。
 
 ## 追加工单
 

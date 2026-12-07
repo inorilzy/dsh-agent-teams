@@ -3490,27 +3490,71 @@ window.__ModuleLoader__.load({
         async function tick(force = false) {
           active = new AbortController()
           const key = target.current
-          const timeout = setTimeout(() => active?.abort(), 12000)
+          // Each request has its own 12s limit, still aborted if the page is
+          // left or the tab's target changes. A timed-out event-cursor read
+          // must not abort the snapshot that follows it.
+          const read = async (url) => {
+            const req = new AbortController()
+            const timeout = setTimeout(() => req.abort(), 12000)
+            const onOuter = () => req.abort()
+            if (active.signal.aborted) req.abort()
+            else active.signal.addEventListener('abort', onOuter)
+            const aborted = () => Object.assign(new Error('aborted'), { name: 'AbortError' })
+            // The 12s limit covers the body, not just the response headers.
+            // A browser aborts the body when the signal fires; this race does
+            // the same if json() ignores the signal (as the test harness did).
+            const untilAborted = (promise) => {
+              if (req.signal.aborted) return Promise.reject(aborted())
+              return new Promise((resolve, reject) => {
+                const onAbort = () => reject(aborted())
+                req.signal.addEventListener('abort', onAbort, { once: true })
+                Promise.resolve(promise).then(
+                  (value) => {
+                    req.signal.removeEventListener('abort', onAbort)
+                    resolve(value)
+                  },
+                  (error) => {
+                    req.signal.removeEventListener('abort', onAbort)
+                    reject(error)
+                  },
+                )
+              })
+            }
+            try {
+              const response = await untilAborted(fetch(url, { signal: req.signal, cache: 'no-store' }))
+              const body = response.ok ? await untilAborted(response.json()) : undefined
+              return { ok: response.ok, status: response.status, json: async () => body }
+            } finally {
+              clearTimeout(timeout)
+              active.signal.removeEventListener('abort', onOuter)
+            }
+          }
           try {
-            const options = { signal: active.signal, cache: 'no-store' }
             if (!force && eventPolling && !staged && !cleanupPending && key && key === cursorKey && cursor &&
                 Date.now() - initialized < 12000) {
-              const changes = await fetch(dashboardUrl(key, sessionId, cursor), options)
-              if (disposed) return null
-              if (changes.ok) {
-                const page = await changes.json()
-                if (disposed || key !== target.current) return tabPollMs
-                if (Array.isArray(page.events) && page.cursor && !page.reset && !page.more && !page.events.length &&
-                    (page.livePhaseRevision ?? null) === livePhaseRevision) {
-                  cursor = page.cursor
-                  failures = 0
-                  setError('')
-                  return settled ? settledPollMs : tabPollMs
-                }
-              } else if (changes.status === 400 || changes.status === 404) eventPolling = false
-              // Any durable change (or incompatible cursor) refreshes the authoritative snapshot.
+              try {
+                const changes = await read(dashboardUrl(key, sessionId, cursor))
+                if (disposed) return null
+                if (changes.ok) {
+                  const page = await changes.json()
+                  if (disposed || key !== target.current) return tabPollMs
+                  if (Array.isArray(page.events) && page.cursor && !page.reset && !page.more && !page.events.length &&
+                      (page.livePhaseRevision ?? null) === livePhaseRevision) {
+                    cursor = page.cursor
+                    failures = 0
+                    setError('')
+                    return settled ? settledPollMs : tabPollMs
+                  }
+                } else if (changes.status === 400 || changes.status === 404) eventPolling = false
+                // Any durable change (or incompatible cursor) refreshes the authoritative snapshot.
+              } catch {
+                // Non-ok was handled above; a timeout, a network error or a body
+                // that is not JSON also falls through to a full snapshot. Only a
+                // failed snapshot backs off.
+                if (disposed) return null
+              }
             }
-            const response = await fetch(dashboardUrl(key, sessionId), options)
+            const response = await read(dashboardUrl(key, sessionId))
             if (disposed) return null
             if (response.status === 404 && key && !runKey && key === target.current) {
               target.current = ''
@@ -3563,7 +3607,6 @@ window.__ModuleLoader__.load({
               )
             return backoff(settled ? settledPollMs : tabPollMs, failures)
           } finally {
-            clearTimeout(timeout)
             active = null
           }
         }
@@ -3644,12 +3687,16 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         let disposed = false,
           known = null,
-          failures = 0
-        const ctrl = new AbortController()
+          failures = 0,
+          active = null
         // A failed read keeps the button's last known state and retries with backoff.
+        // A hung read is aborted after 12s so the poller can try again; leaving
+        // the page still aborts the request that is in flight.
         async function tick() {
+          active = new AbortController()
+          const timeout = setTimeout(() => active?.abort(), 12000)
           try {
-            const response = await fetch(dashboardUrl('', sessionId), { signal: ctrl.signal, cache: 'no-store' })
+            const response = await fetch(dashboardUrl('', sessionId), { signal: active.signal, cache: 'no-store' })
             if (response.status === 404) return null
             if (!response.ok) throw new Error('HTTP ' + response.status)
             const view = await response.json()
@@ -3663,13 +3710,16 @@ window.__ModuleLoader__.load({
             return entryPollMs
           } catch {
             return disposed ? null : backoff(entryPollMs, ++failures)
+          } finally {
+            clearTimeout(timeout)
+            active = null
           }
         }
         const polling = poller(tick)
         return () => {
           disposed = true
           polling.stop()
-          ctrl.abort()
+          active?.abort()
         }
       }, [sessionId])
       if (!runs?.length) return null

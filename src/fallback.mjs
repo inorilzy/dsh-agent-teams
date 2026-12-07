@@ -151,18 +151,23 @@ export class ModelFallbackController {
 
     const currentSelection = agent.model?.current?.()
     const currentKey = currentSelection ? routeKey(currentSelection) : routeKey(state.routes[state.index])
+    const currentProvider = currentSelection?.provider || state.routes[state.index]?.provider
     let nextIndex = -1
+    let to
     for (let i = state.index + 1; i < state.routes.length; i++) {
       const candidate = state.routes[i]
-      if (!candidate?.provider || !candidate?.model) continue
-      if (routeKey(candidate) === currentKey) continue
+      if (!candidate?.model) continue
+      // 配置里允许只写 model；无 llm 服务补全时路线可能没有 provider，沿用当前 provider。
+      const resolved = { ...candidate, provider: candidate.provider || currentProvider }
+      if (!resolved.provider) continue
+      if (routeKey(resolved) === currentKey) continue
       nextIndex = i
+      to = resolved
       break
     }
     if (nextIndex < 0) return
 
     const from = currentSelection ?? state.routes[state.index]
-    const to = state.routes[nextIndex]
     state.pendingSwitch = {
       nextIndex,
       from,
@@ -172,8 +177,13 @@ export class ModelFallbackController {
   }
 
   onStatus({ agent, status }) {
-    if (status !== 'idle') return
     const state = agent?.id ? this.tracked.get(agent.id) : undefined
+    // 失败后若没有立刻 idle（又开始了新一轮），清掉 pendingSwitch，避免在无关的后来 idle 上切模型。
+    if (status === 'running') {
+      if (state) state.pendingSwitch = null
+      return
+    }
+    if (status !== 'idle') return
     if (!state?.pendingSwitch) return
 
     const sw = state.pendingSwitch
@@ -195,10 +205,18 @@ export class ModelFallbackController {
         ? `[Automatic model fallback: ${fromLabel} failed (${sw.reason}). Switched to ${toLabel}.]\n\n${state.initialPromptText}`
         : `[Automatic model fallback: ${fromLabel} failed (${sw.reason}). Switched to ${toLabel}. Continue from the conversation history above and complete the pending task.]`
 
+    // 先 select 成功再推进 index / 记 switches，避免切换失败时静默跳过一条备用路线。
+    try {
+      agent.model.select(selection)
+    } catch (err) {
+      this.logger?.warn?.(
+        `dsh-agent-teams: failed to switch fallback model for ${state.label || agent.id}: ${String(err).slice(0, 300)}`,
+      )
+      return
+    }
     state.index = sw.nextIndex
     state.switches.push({ from: fromLabel, to: toLabel, reason: sw.reason, at: Date.now() })
     try {
-      agent.model.select(selection)
       agent.followup(
         this.createUserMessage({
           content: [{ type: 'text', text: resumeText }],

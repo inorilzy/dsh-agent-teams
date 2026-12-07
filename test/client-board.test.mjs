@@ -68,13 +68,44 @@ function loadHost(seeds, { expanded = false, config = { status: 'loading' }, res
     },
     fetch: (url, init) => {
       urls.push(url)
+      let pending
       if (init?.method === 'POST') {
         const body = JSON.parse(init.body)
         posts.push([url, body])
         postHeaders.push(init.headers)
-        return postRespond ? postRespond(url, body) : new Promise(() => {})
+        pending = postRespond ? postRespond(url, body) : new Promise(() => {})
+      } else {
+        pending = respond ? respond(url) : new Promise(() => {})
       }
-      return respond && init?.method !== 'POST' ? respond(url) : new Promise(() => {})
+      // A test that fires the page's request timeout must see the same AbortError
+      // a browser would raise, or a hung poll can never recover in this harness.
+      const signal = init?.signal
+      if (!signal) return pending
+      const aborted = () => Object.assign(new Error('aborted'), { name: 'AbortError' })
+      const untilAborted = (promise) => {
+        if (signal.aborted) return Promise.reject(aborted())
+        return new Promise((resolve, reject) => {
+          const onAbort = () => reject(aborted())
+          signal.addEventListener('abort', onAbort, { once: true })
+          Promise.resolve(promise).then(
+            (value) => {
+              signal.removeEventListener('abort', onAbort)
+              resolve(value)
+            },
+            (error) => {
+              signal.removeEventListener('abort', onAbort)
+              reject(error)
+            },
+          )
+        })
+      }
+      // Headers can arrive before the body. Aborting the request must also
+      // reject a still-pending json(), the same way a browser does.
+      return untilAborted(pending).then((value) => {
+        if (!value || typeof value.json !== 'function') return value
+        const orig = value.json.bind(value)
+        return { ...value, json: () => untilAborted(orig()) }
+      })
     },
     setTimeout: (fn, ms) => timers.push({ fn, ms, cleared: false }),
     clearTimeout: (id) => {
@@ -2220,6 +2251,89 @@ test('a live phase change refreshes the full board even when the ledger cursor i
   assert.ok(host.indexed.some(([at, v]) => at === DATA && v?.selected?.livePhaseRevision === 'receipt'))
 })
 
+test('a broken event-cursor page falls back to a full snapshot instead of backing off', async () => {
+  const cursor = { seq: 0, id: '' }
+  const first = snapshot({ eventCursor: cursor, livePhaseRevision: 'agent' })
+  const fresh = snapshot({ eventCursor: { seq: 1, id: 'n' }, livePhaseRevision: 'receipt' })
+  const host = loadHost([], {
+    respond: (url) => {
+      if (String(url).includes('after='))
+        return { ok: true, status: 200, json: async () => { throw new SyntaxError('bad json') } }
+      return answer(200, host.urls.some((u) => String(u).includes('after=')) ? fresh : first)
+    },
+  })
+  host.renderSlot('sidebar.right.pane.tab', { sessionId: 's1' })
+  await settle()
+  assert.ok(host.indexed.some(([at, v]) => at === DATA && v?.selected?.livePhaseRevision === 'agent'))
+  const poll = host.pending()
+  assert.equal(poll.length, 1)
+  host.fire(poll[0])
+  await settle()
+  assert.equal(host.urls.filter((u) => String(u).includes('after=')).length, 1)
+  assert.equal(host.urls.filter((u) => !String(u).includes('after=')).length, 2, 'the broken page is followed by a full snapshot')
+  assert.ok(host.indexed.some(([at, v]) => at === DATA && v?.selected?.livePhaseRevision === 'receipt'))
+  assert.ok(!host.indexed.some(([at, v]) => at === ERROR && v), 'a failed event-cursor read is not reported as a stale board')
+  const next = host.pending().filter((t) => t.ms === 2000)
+  assert.equal(next.length, 1, 'a recovered snapshot keeps the ordinary poll interval')
+})
+
+test('a slow event-cursor read does not shorten the timeout of the full snapshot', async () => {
+  const cursor = { seq: 0, id: '' }
+  let releaseChanges
+  const delayedChanges = new Promise((resolve) => { releaseChanges = resolve })
+  const delayedSnapshot = new Promise(() => {})
+  let snapshots = 0
+  const host = loadHost([], {
+    respond: (url) => {
+      if (String(url).includes('after=')) return delayedChanges
+      snapshots++
+      return snapshots === 1 ? answer(200, snapshot({ eventCursor: cursor })) : delayedSnapshot
+    },
+  })
+  host.renderSlot('sidebar.right.pane.tab', { sessionId: 's1' })
+  await settle()
+  host.fire(host.pending()[0])
+  await settle()
+  const cursorTimeout = host.pending().find((t) => t.ms === 12000)
+  assert.ok(cursorTimeout, 'the event-cursor read has its own 12-second limit')
+  // The event-cursor read fails late, as if it had used most of its budget.
+  // The full snapshot is left hanging so its fresh 12-second timer can be seen.
+  releaseChanges(answer(500))
+  await settle()
+  assert.equal(cursorTimeout.cleared, true)
+  const snapshotTimeout = host.pending().find((t) => t.ms === 12000)
+  assert.ok(snapshotTimeout, 'the full snapshot starts a fresh 12-second limit')
+  assert.notEqual(snapshotTimeout, cursorTimeout)
+})
+
+test('a snapshot body that never arrives times out after 12 seconds and polling resumes', async () => {
+  let reads = 0
+  const view = snapshot()
+  const host = loadHost([], {
+    respond: () => {
+      reads++
+      return reads === 1
+        ? { ok: true, status: 200, json: () => new Promise(() => {}) }
+        : answer(200, view)
+    },
+  })
+  host.renderSlot('sidebar.right.pane.tab', { sessionId: 's1' })
+  await settle()
+  assert.equal(host.urls.length, 1)
+  const limit = host.pending().filter((t) => t.ms === 12000)
+  assert.equal(limit.length, 1, 'the hung body still has a 12-second limit')
+  host.fire(limit[0])
+  await settle()
+  const retry = host.pending().filter((t) => t.ms !== 12000)
+  assert.equal(retry.length, 1, 'polling is not stuck after the hung body')
+  assert.equal(retry[0].ms, 4000, 'a timed-out body backs off like any other failed snapshot')
+  assert.ok(host.indexed.some(([at, v]) => at === ERROR && /超时/.test(v)))
+  host.fire(retry[0])
+  await settle()
+  assert.equal(host.urls.length, 2, 'the poller issues another read after the timeout')
+  assert.ok(host.indexed.some(([at, v]) => at === DATA && v?.selected?.runId === 'poll'))
+})
+
 test('a completed run still refreshes promptly while cleanup is pending', async () => {
   const host = pollingTab([
     answer(200, snapshot({ complete: true, cleanupPending: true })),
@@ -2274,6 +2388,35 @@ test('the header entry backs off on failure and stops on 404', async () => {
   host.fire(timer)
   await settle()
   assert.equal(host.pending().length, 0)
+})
+
+test('a hung header entry poll times out after 12 seconds and the next poll can recover', async () => {
+  let reads = 0
+  const key = 'c'.repeat(64)
+  const host = loadHost([], {
+    respond: () => {
+      reads++
+      return reads === 1 ? new Promise(() => {}) : answer(200, { runs: [{ key, runId: 'latest', complete: false }] })
+    },
+  })
+  host.renderSlot('conversation.session.header.actions', { sessionId: 's1' })
+  await settle()
+  assert.equal(host.urls.length, 1)
+  const limit = host.pending().filter((t) => t.ms === 12000)
+  assert.equal(limit.length, 1, 'the hung read has a 12-second limit')
+  host.fire(limit[0])
+  await settle()
+  assert.equal(host.urls.length, 1, 'timing out does not itself start the next read')
+  const retry = host.pending()
+  assert.equal(retry.length, 1)
+  assert.equal(retry[0].ms, 10000, 'a timed-out read backs off like any other failure')
+  host.fire(retry[0])
+  await settle()
+  assert.equal(host.urls.length, 2, 'the poller issues another read after the timeout')
+  assert.ok(host.sets.some((v) => Array.isArray(v) && v[0]?.runId === 'latest'), 'the recovered read is shown')
+  const next = host.pending().filter((t) => !t.cleared && !t.fired)
+  assert.equal(next.length, 1)
+  assert.equal(next[0].ms, 5000)
 })
 
 test('status is not told by colour alone: current step, node labels and focusable plan nodes', () => {
