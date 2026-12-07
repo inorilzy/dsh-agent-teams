@@ -100,7 +100,7 @@ const runTools = [
   ['cancel', 'Cancel the run and stop its owned workers.'],
   [
     'cleanup',
-    'Remove the recorded worktrees and branches of the integrated tickets in a run, including an ended one, and return each ticket result. Unmerged worktrees and worktrees with tracked changes, untracked or ignored files are kept and skipped with a reason; repeating it is harmless.',
+    'Remove the recorded worktrees and branches of the integrated tickets in a run, including an ended one, and return each ticket result. Unmerged worktrees and worktrees with tracked changes, untracked or ignored files are kept and skipped with a reason; repeating it is harmless. It also sweeps leftover probe and candidate checkouts of the run (leftovers in the result), keeping any with local files or credentials.',
   ],
 ]
 const sourceKind = 'dsh-agent-teams'
