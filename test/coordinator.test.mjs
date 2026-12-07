@@ -970,6 +970,57 @@ test('a ledger error while recording a worker or merge failure holds the run wit
   }
 })
 
+test('a hold failure after a pump error does not surface as an unhandled rejection', { timeout: limit(60000) }, async (t) => {
+  const cwd = await repo(t)
+  const unhandled = []
+  const record = (err) => unhandled.push(err)
+  process.on('unhandledRejection', record)
+  t.after(() => process.off('unhandledRejection', record))
+  const worker = gate()
+  const co = new Coordinator({
+    maxWorkers: 1,
+    checks: noopChecks,
+    autoCleanup: false,
+    launch: async () => ({
+      dispose: async () => {},
+      result: (async () => {
+        await worker.wait
+        return { ok: true }
+      })(),
+    }),
+  })
+  const q = { cwd, parentId: 'captain', runId: 'wk' }
+  try {
+    await co.start({
+      ...q,
+      manifest: { spec_id: 'wk', tickets: [ticket('A'), ticket('B')] },
+    })
+    const run = [...co.runs.values()][0]
+    await until(() => run.work.size === 1, 'worker running')
+    // The next pump still has a ready ticket, so it will call _trustedTip.
+    run.db.hold = () => {
+      throw new Error('SQLITE_FULL: database or disk is full')
+    }
+    const foreign = await git(cwd, 'commit-tree', '-m', 'x', 'HEAD^{tree}')
+    await git(cwd, 'update-ref', 'refs/heads/integration/wk', foreign)
+    co._wake(run)
+    const held = await until(async () => {
+      const s = await co.status(q)
+      return s.diagnostic && s
+    }, 'pump error recorded on the run')
+    assert.match(
+      held.diagnostic,
+      /Integration ref changed outside the verified ledger.*\(ledger write failed: SQLITE_FULL: database or disk is full\)/,
+    )
+    assert.ok(held.tickets.length === 2, 'the run is still attached and tickets are readable')
+    await sleep(200)
+    assert.deepEqual(unhandled, [])
+  } finally {
+    worker.release()
+    await co.close()
+  }
+})
+
 const exists = (path) =>
   readFile(path).then(
     () => true,
