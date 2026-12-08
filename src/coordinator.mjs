@@ -1029,8 +1029,13 @@ export class Coordinator {
       unapproved = unapprovedChecks(run.db, m, run.checks)
     const appendedAt = new Map(run.db.appended().flatMap((b) => b.tickets.map((t) => [t.id, b.createdAt])))
     const planCommands = Object.entries(m.manifest.checks ?? {}).filter(([id]) => !unapproved.includes(id))
+    const supersessions = run.db.supersessions()
     const counts = Object.create(null)
     for (const t of tickets) counts[t.status] = (counts[t.status] ?? 0) + 1
+    if (supersessions.size) {
+      counts.SUPERSEDED = supersessions.size
+      counts.CANCELLED -= supersessions.size
+    }
     const workerResults = run.db.workerResults()
     const dispatches = latestDispatches(run.db.events())
     const undeclared = quietly(() => run.db.undeclaredResults(), new Map())
@@ -1044,7 +1049,7 @@ export class Coordinator {
     const runReview = run.db.reviewStatus()
     const diagnosis = quietly(() => this._runDiagnosis(run), null)
     // Final verification and the optional owner review gate still define completion.
-    const complete = tickets.every((t) => t.status === 'INTEGRATED') &&
+    const complete = m.mode !== 'cancelled' && run.db.allResolved() &&
       (!endMode(m.manifest) || run.db.finalVerified(m.tipSha)) && (!runReview || runReview.state === 'approved')
     return {
       runId: m.runId,
@@ -1066,6 +1071,7 @@ export class Coordinator {
       trainPhase: run.integration?.train ? { size: run.integration.size, ...run.integration.phase } : null,
       integrationRef: m.ref,
       verifiedSha: m.tipSha,
+      ...(supersessions.size ? { supersessions: Object.fromEntries(supersessions) } : {}),
       // The opaque version of the plan the review is showing. Sending it back
       // with approval lets the serial region refuse an approval of an older plan.
       revision: run.db.revision(this.agents),
@@ -1431,7 +1437,9 @@ export class Coordinator {
       const registry = registryOf(this.checks, run.db.meta().manifest)
       const tickets = normalizeAppend(q.tickets, { ...registry, ...run.checks }, this.agents)
       const unapproved = unapprovedChecks(run.db, run.db.meta(), run.checks)
+      const supersessions = run.db.supersessions()
       for (const t of tickets) {
+        requireValue(!t.dependsOn.some((id) => supersessions.has(id)), 'A superseded ticket cannot be a new prerequisite')
         const id = t.verify.find((name) => unapproved.includes(name))
         requireValue(
           !id,
@@ -1467,8 +1475,8 @@ export class Coordinator {
 
   // Due once every ticket is integrated and the completion notice reached the captain.
   _cleanupDue(run, rows) {
-    if (!this.autoCleanup || !rows.length || !rows.every((t) => t.status === 'INTEGRATED')) return false
-    if (!rows.some((t) => !t.cleanup) || run.db.pendingNotifications().length) return false
+    if (!this.autoCleanup || !rows.length || !run.db.allResolved()) return false
+    if (!rows.some((t) => t.status === 'INTEGRATED' && !t.cleanup) || run.db.pendingNotifications().length) return false
     const m = run.db.meta()
     const review = run.db.reviewStatus()
     if (m.manifest.reviewGate && review?.state !== 'approved') return false
@@ -1609,6 +1617,34 @@ export class Coordinator {
       run.trust = { ...run.trust, mode: after.mode, approval: after.approval, approved: true }
       run.haltError = ''
       this._drainOutbox(run)
+    })
+    this._wake(run)
+    return this._snapshot(run)
+  }
+
+  // Owner-only dashboard action; not exposed as a captain or worker tool.
+  async supersede(file, choice) {
+    const run = this.runs.get(file)
+    requireValue(run, 'Open the captain conversation of this run first')
+    await serial(run, async () => {
+      this._checkLedger(run)
+      this._checkPolicy(run)
+      const m = run.db.meta(), old = run.db.get(choice.id), next = run.db.get(choice.replacementId)
+      requireValue(m.mode === 'active' && !run.haltError, 'Run is not active')
+      requireValue(old?.status === 'NEEDS_ATTENTION' && old.attempt === choice.attempt &&
+        !run.work.has(old.id) && !run.integration, 'Ticket or run changed; refresh before replacing it')
+      requireValue(next?.status === 'INTEGRATED' && next.landedSha === choice.replacementSha &&
+        m.tipSha === choice.tipSha, 'Integrated candidate changed; refresh before replacing it')
+      const tip = await this._trustedTip(run)
+      requireValue(await git.isAncestor(m.repo, next.landedSha, tip), 'Replacement is not in the integrated candidate')
+      for (const id of old.dependsOn) {
+        const parent = run.db.get(id)
+        requireValue(parent?.status === 'INTEGRATED' &&
+          await git.isAncestor(m.repo, parent.landedSha, next.landedSha),
+        'Replacement does not cover integrated prerequisite ' + id)
+      }
+      requireValue(run.db.supersede(old.id, choice),
+        'Only a failed leaf can be superseded by a later integrated ticket covering its checks')
     })
     this._wake(run)
     return this._snapshot(run)
@@ -1756,7 +1792,7 @@ export class Coordinator {
     if (
       endMode(m.manifest) &&
       rows.length &&
-      rows.every((t) => t.status === 'INTEGRATED') &&
+      run.db.allResolved() &&
       !run.db.finalVerified(m.tipSha)
     ) {
       if (run.integration) return
