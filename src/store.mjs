@@ -13,6 +13,13 @@ import { normalizeContextInputs } from './context-inputs.mjs'
 import { estimate, normalizePrices, normalizeUsage, usageSummary } from './usage-ledger.mjs'
 import { normalizeReviewGate, reviewCandidate } from './review-gate.mjs'
 
+// Only an explicit owner receipt resolves a cancelled leaf for completion.
+export function readSupersessions(db) {
+  return new Map(db.prepare(
+    "SELECT e.ticketId,e.details FROM events e JOIN tickets t ON t.id=e.ticketId AND t.attempt=e.attempt WHERE e.type='ticket_superseded' AND t.status='CANCELLED' ORDER BY e.rowid",
+  ).all().map(({ ticketId, details }) => [ticketId, JSON.parse(details)]))
+}
+
 function sameDispatch(run, ticket, identity) {
   return identity && identity.runId === run?.runId && identity.ticketId === ticket.id &&
     identity.attempt === ticket.attempt && identity.childId === ticket.childId &&
@@ -1550,10 +1557,38 @@ export class RunStore {
       if (
         complete &&
         run.mode !== 'cancelled' &&
-        !this.#db.prepare("SELECT 1 FROM tickets WHERE status != 'INTEGRATED' LIMIT 1").get()
+        this.allResolved()
       ) {
         this.#announceRunResult(landedSha, false)
       }
+      return true
+    })
+  }
+
+  supersessions() { return readSupersessions(this.#db) }
+
+  allResolved() {
+    return !this.#db.prepare("SELECT 1 FROM tickets t WHERE status != 'INTEGRATED' AND NOT (status='CANCELLED' AND EXISTS (SELECT 1 FROM events e WHERE e.type='ticket_superseded' AND e.ticketId=t.id AND e.attempt=t.attempt)) LIMIT 1").get()
+  }
+
+  supersede(id, { attempt, replacementId, replacementSha, tipSha, reason }) {
+    text(reason, 'supersede reason')
+    if (!reason.trim() || reason.length > 2000) throw new Error('A reason of 1 to 2000 characters is required')
+    return this.#transaction(() => {
+      const run = this.meta(), old = this.get(id), next = this.get(replacementId)
+      if (run?.mode !== 'active' || run.tipSha !== tipSha || old?.status !== 'NEEDS_ATTENTION' ||
+          old.attempt !== attempt || old.attempt < 1 || old.landedSha || next?.status !== 'INTEGRATED' ||
+          !replacementSha || next.landedSha !== replacementSha ||
+          this.#db.prepare('SELECT 1 FROM dependencies WHERE upstream=?').get(id) ||
+          this.#db.prepare('SELECT 1 FROM intents WHERE ticketId=?').get(id) ||
+          !old.verify.every((name) => next.verify.includes(name)) ||
+          !this.#db.prepare('SELECT 1 FROM tickets a JOIN tickets b ON b.position>a.position WHERE a.id=? AND b.id=?').get(id,replacementId))
+        return false
+      this.#db.prepare("UPDATE tickets SET status='CANCELLED',lease=NULL WHERE id=?").run(id)
+      this.#event('ticket_superseded', this.get(id), id + ' superseded by ' + replacementId, {
+        replacementId, replacementSha, tipSha, reason: reason.trim(),
+      })
+      if (!END_MODES.has(integrationOf(run.manifest).mode) && this.allResolved()) this.#announceRunResult(tipSha, false)
       return true
     })
   }
@@ -1569,7 +1604,7 @@ export class RunStore {
       const run = this.meta()
       if (!run || run.mode === 'cancelled') return false
       this.#event('final_verified', null, 'Final checks passed at ' + tipSha, { ...details, tipSha })
-      if (run.tipSha !== tipSha || this.#db.prepare("SELECT 1 FROM tickets WHERE status != 'INTEGRATED' LIMIT 1").get())
+      if (run.tipSha !== tipSha || !this.allResolved())
         return false
       this.#announceRunResult(tipSha, true)
       return true
@@ -1577,7 +1612,7 @@ export class RunStore {
   }
 
   #reviewReady(run) {
-    return !this.#db.prepare("SELECT 1 FROM tickets WHERE status != 'INTEGRATED' LIMIT 1").get() &&
+    return this.allResolved() &&
       (!END_MODES.has(integrationOf(run.manifest).mode) || this.finalVerified(run.tipSha))
   }
 
@@ -1599,9 +1634,11 @@ export class RunStore {
     if (review?.key && this.#db.prepare(
       "SELECT 1 FROM events WHERE type='run_completed' AND json_extract(details,'$.reviewKey')=?",
     ).get(review.key)) return
+    const superseded = this.supersessions().size
+    const settled = superseded ? 'All remaining tickets integrated (' + superseded + ' superseded)' : 'All tickets integrated'
     this.#event('run_completed', null, finalVerified
-      ? 'All tickets integrated and the final checks passed at ' + tipSha
-      : 'All tickets integrated at ' + tipSha, {
+      ? settled + ' and the final checks passed at ' + tipSha
+      : settled + ' at ' + tipSha, {
         landedSha: tipSha, ...(finalVerified && { finalVerified: true }), ...(review?.key && { reviewKey: review.key }),
       }, true)
   }

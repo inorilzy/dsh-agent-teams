@@ -180,6 +180,7 @@ window.__ModuleLoader__.load({
 [data-tone=wait]>.dtd-dot,.dtd-dot[data-tone=wait] {background:var(--dtd-wait)}
 .dtd-progress [data-tone=wait]>.dtd-dot,.dtd-progress .dtd-dot[data-tone=wait],.dtd-bar [data-dag-segment=wait] {background:var(--dtd-pending)}
 [data-tone=done]>.dtd-dot,.dtd-bar [data-dag-segment=done],.dtd-dot[data-tone=done] {background:var(--dtd-done)}
+.dtd-bar [data-dag-segment=superseded],.dtd-dot[data-tone=superseded] {background:var(--dtd-pending)}
 [data-tone=blocked]>.dtd-dot,.dtd-bar [data-dag-segment=blocked],.dtd-dot[data-tone=blocked] {background:var(--dtd-blocked)}
 .dtd-badge.wait {background:color-mix(in srgb,var(--dtd-wait) 24%,transparent)}.dtd-progress .dtd-badge.wait {background:color-mix(in srgb,var(--dtd-pending) 24%,transparent)}.dtd-badge.blocked {background:color-mix(in srgb,var(--dtd-blocked) 24%,transparent)}
 .dtd-badge.warn {background:color-mix(in srgb,var(--dtd-wait) 24%,transparent)}
@@ -1481,6 +1482,7 @@ window.__ModuleLoader__.load({
       const missing = ticket.dependsOn.filter((id) => byId.get(id)?.status !== 'INTEGRATED')
       let [label, tone] = states[ticket.status] ?? [ticket.status, 'neutral']
       let glyph = ticket.status === 'CANCELLED' ? 'cancelled' : tone
+      if (run.supersessions?.[ticket.id]) label = '已由后续工单替代'
       if (ticket.status === 'PENDING') {
         tone = 'wait'
         glyph = 'wait'
@@ -1787,16 +1789,19 @@ window.__ModuleLoader__.load({
       const memberOf = (t) => ({ name: memberName(t.agent, presets), color: memberColor(memberIds, t.agent ?? '') })
       const counts = run.counts
       const complete = counts.INTEGRATED ?? 0
+      const superseded = countSuperseded(run)
+      const resolved = complete + superseded
       const count = (s) => counts[s] ?? 0
       const attention = count('NEEDS_ATTENTION')
       const finalStage = run.mode === 'active' && !run.complete ? run.finalPhase?.stage : null
       const badgeTone = attention > 0 ? 'blocked' : finalStage === 'bisect' ? 'warn' : finalStage === 'final' ? 'work' : 'neutral'
-      const awaitingFinal = run.tickets.length > 0 && complete === run.tickets.length && !run.complete && Boolean(run.finalPhase)
+      const awaitingFinal = run.tickets.length > 0 && resolved === run.tickets.length && !run.complete && Boolean(run.finalPhase)
       const groups = [
         ['done', '已集成', complete],
         ['work', '进行中', rows.filter((r) => r.view.tone === 'work').length],
         ['wait', '等待', rows.filter((r) => r.view.tone === 'wait').length],
         ['blocked', '需要处理', attention],
+        ['superseded', '已替代', superseded],
         ['neutral', '已取消', count('CANCELLED')],
       ]
       const visible = rows.filter(
@@ -1878,6 +1883,7 @@ window.__ModuleLoader__.load({
           open,
           captain: run.captain,
           ownerOf: memberOf,
+          supersessions: run.supersessions,
         })
       const listBlock = h(
         'section',
@@ -1934,8 +1940,8 @@ window.__ModuleLoader__.load({
           h('progress', {
             className: 'dtd-sr',
             max: run.total || 1,
-            value: complete,
-            'aria-label': '已集成工单',
+            value: resolved,
+            'aria-label': superseded ? '已处理工单' : '已集成工单',
           }),
           h(
             'div',
@@ -1950,7 +1956,7 @@ window.__ModuleLoader__.load({
             'div',
             { className: 'dtd-legend', 'data-dag-legend': '' },
             ...groups
-              .filter(([tone, , n]) => tone !== 'neutral' || n > 0)
+              .filter(([tone, , n]) => !['neutral', 'superseded'].includes(tone) || n > 0)
               .map(([tone, title, n]) =>
                 h(
                   'span',
@@ -1961,7 +1967,7 @@ window.__ModuleLoader__.load({
               ),
           ),
           awaitingFinal &&
-            h('p', { className: 'dtd-awaiting-final', 'data-dag-awaiting-final': '' }, '工单已全部集成，等待最终验收通过后完成'),
+            h('p', { className: 'dtd-awaiting-final', 'data-dag-awaiting-final': '' }, superseded ? '工单已收齐，等待最终验收通过后完成' : '工单已全部集成，等待最终验收通过后完成'),
           h('p', { className: 'dtd-hint', 'data-dag-integration': '' }, integrationText(run.integration)),
           run.finalPhase && h(FinalPhaseBanner, { phase: run.finalPhase, serverNow: run.now, receivedAt: run.receivedAt }),
           run.complete &&
@@ -2075,7 +2081,7 @@ window.__ModuleLoader__.load({
 
     // Each node card names its ID, owner and task; ownerOf(ticket) returns the
     // owner's { name, color }. compact (plan review) has no focus or detail card.
-    function DependencyMap({ rows, hovered, setHovered, selected, setSelected, open, captain, compact = false, ownerOf }) {
+    function DependencyMap({ rows, hovered, setHovered, selected, setSelected, open, captain, compact = false, ownerOf, supersessions }) {
       // The map area's width, measured after layout and on every resize.
       const [available, setAvailable] = useState(null)
       const frame = useRef(null)
@@ -2251,7 +2257,7 @@ window.__ModuleLoader__.load({
             }),
           ),
         ),
-        h(TicketDetail, { ...focus, tickets, open, member: ownerOf(focus.ticket) }),
+        h(TicketDetail, { ...focus, tickets, open, member: ownerOf(focus.ticket), supersession: supersessions?.[focus.ticket.id] }),
       )
     }
 
@@ -2346,7 +2352,7 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function TicketDetail({ ticket, view, tickets, open, member }) {
+    function TicketDetail({ ticket, view, tickets, open, member, supersession }) {
       const downstream = tickets.filter((t) => t.dependsOn.includes(ticket.id)).map((t) => t.id)
       const chat = chatButton(ticket, open)
       const life = ticket.workerLifecycle
@@ -2373,6 +2379,7 @@ window.__ModuleLoader__.load({
           h('span', { className: 'dtd-badge ' + view.tone }, view.label),
         ),
         h('p', null, upstream),
+        supersession && h('p', null, '替代工单：' + supersession.replacementId + ' · ' + supersession.reason),
         h(DispatchEvidence, { ticket }),
         ticket.agent &&
           h('p', { className: 'dtd-hint' }, memberTag(member), ' · ' +
@@ -3472,7 +3479,69 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function RunWorkspace({ run, openChild }) {
+    const countSuperseded = (run) => Object.keys(run.supersessions ?? {}).length
+    const eligibleSupersessions = (tickets) => tickets.filter((t) => t.status === 'NEEDS_ATTENTION' && t.attempt > 0 &&
+      !tickets.some((child) => child.dependsOn.includes(t.id)))
+
+    function SupersedeTicket({ run, refresh, eligible }) {
+      const [id, setId] = useState('')
+      const [replacementId, setReplacement] = useState('')
+      const [reason, setReason] = useState('')
+      const [error, setError] = useState('')
+      const [busy, setBusy] = useState(false)
+      const inFlight = useRef(false)
+      const tickets = run.tickets
+      const old = eligible.find((t) => t.id === id)
+      const replacements = old ? tickets.slice(tickets.indexOf(old) + 1).filter((t) =>
+        t.status === 'INTEGRATED' && t.landedSha && (old.verify ?? []).every((c) => t.verify?.includes(c))) : []
+      const replacement = replacements.find((t) => t.id === replacementId)
+      async function submit() {
+        if (!old || !replacement || !reason.trim() || inFlight.current) return
+        inFlight.current = true
+        setBusy(true)
+        setError('')
+        try {
+          const response = await fetch('api/agent-teams.approve', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'x-dsh-agent-teams': '1' },
+            body: JSON.stringify({
+              key: run.key, action: 'supersede', id: old.id, attempt: old.attempt, replacementId,
+              replacementSha: replacement.landedSha, tipSha: run.verifiedSha, reason,
+            }),
+          })
+          if (!response.ok) {
+            const body = (await response.text()).trim()
+            let detail = body
+            try { detail = JSON.parse(body).message ?? body } catch {}
+            if (response.status === 409) refresh?.()
+            throw new Error(detail || 'HTTP ' + response.status)
+          }
+          setId('')
+          setReplacement('')
+          setReason('')
+          await withFetchTimeout(refresh?.())
+        } catch (e) { setError(e.message) }
+        finally { inFlight.current = false; setBusy(false) }
+      }
+      const option = (t) => h('option', { key: t.id, value: t.id }, t.id + ' · ' + t.title)
+      return h('details', { className: 'dtd-card', 'data-dag-supersede': '' },
+        h('summary', null, '用已集成工单替代旧失败工单'),
+        h('p', null, '只在你已核对后续工单覆盖旧工单验收范围时确认。保留旧失败与工作树；不跳过整轮验收。'),
+        h('select', { 'aria-label': '旧失败工单', value: old ? id : '', disabled: busy,
+          onChange: (e) => { setId(e.target.value); setReplacement('') } },
+          h('option', { value: '' }, '选择旧失败工单'), ...eligible.map(option)),
+        h('select', { 'aria-label': '后续已集成工单', value: replacement ? replacementId : '', disabled: busy || !old,
+          onChange: (e) => setReplacement(e.target.value) },
+          h('option', { value: '' }, '选择后续已集成工单'), ...replacements.map(option)),
+        replacement && h('p', null, '替代工单集成提交：', h('code', { title: replacement.landedSha }, replacement.landedSha.slice(0,12))),
+        h('textarea', { 'aria-label': '替代理由', maxLength: 2000, value: reason, disabled: busy,
+          onChange: (e) => setReason(e.target.value) }),
+        button('确认替代（保留旧记录）', submit, { disabled: busy || !old || !replacement || !reason.trim() }),
+        error && h('p', { role: 'alert' }, error),
+      )
+    }
+
+    function RunWorkspace({ run, openChild, refresh }) {
       const [jump, setJump] = useState(null)
       const progress = useRef(null)
       useEffect(() => {
@@ -3484,10 +3553,14 @@ window.__ModuleLoader__.load({
         }
       }, [jump])
       const openTicket = (id) => setJump((old) => ({ id, seq: (old?.seq ?? 0) + 1 }))
+      const eligible = run.mode === 'active' && run.attached !== false && run.verifiedSha
+        ? eligibleSupersessions(run.tickets) : []
       return h('div', null,
         h(RunDiagnosisCard, { diagnosis: run.runDiagnosis, tickets: run.tickets, openTicket }),
         h('div', { ref: progress },
           h(RunProgress, { key: jump?.seq ?? 0, run, openChild, initialTicket: jump?.id, openTicket })),
+        eligible.length > 0 && h(SupersedeTicket, { run, refresh, eligible,
+          key: JSON.stringify([run.verifiedSha, eligible.map((t) => [t.id,t.attempt])]) }),
       )
     }
 
@@ -3770,7 +3843,7 @@ window.__ModuleLoader__.load({
           selected.available !== false &&
           (selected.mode === 'staged'
             ? h(PlanReview, { run: selected, key: selected.key, refresh: () => refresh.current?.() })
-            : h(RunWorkspace, { run: selected, key: selected.key, openChild })),
+            : h(RunWorkspace, { run: selected, key: selected.key, openChild, refresh: () => refresh.current?.() })),
         selected?.runReview?.key && h(RunReviewGate, { run: selected, key: selected.runReview.key,
           refresh: () => refresh.current?.() }),
         data?.runs.length > 0 && !selected && !error && h('p', { role: 'status' }, '正在读取所选运行…'),

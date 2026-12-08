@@ -15,7 +15,8 @@ export function reviewCandidate(db, run, ready) {
   if (!ready || run.mode === 'cancelled') return { state: 'waiting_checks' }
   const tickets = db.prepare('SELECT definition FROM tickets ORDER BY position').all().map(r => r.definition)
   const approvals = db.prepare("SELECT details FROM events WHERE type='run_approved' ORDER BY rowid").all()
-  const planHash = digest([tickets, approvals])
+  const supersessions = db.prepare("SELECT details FROM events WHERE type='ticket_superseded' ORDER BY rowid").all()
+  const planHash = digest([tickets, approvals, ...(supersessions.length ? [supersessions] : [])])
   const specHash = run.manifest.specSnapshot?.contentHash ?? planHash
   const candidate = { commit: run.tipSha, specHash, planHash, policyVersion: policy.policyVersion }
   const key = digest([run.runId, run.policyHash, candidate])
