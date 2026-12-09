@@ -893,7 +893,7 @@ export function mountApproval(ctx, catalog, coordinator, getLlm = () => undefine
       } catch {
         return new Response('Invalid approval request', { status: 400, headers: noStore })
       }
-      const { key, action, choices, maxWorkers, revision, candidateKey, findings } = body ?? {}
+      const { key, action, choices, memberDefaults, maxWorkers, revision, candidateKey, findings } = body ?? {}
       const supersede = action === 'supersede'
       const { id, attempt, replacementId, replacementSha, tipSha, reason } = body ?? {}
       const validId = (value) => typeof value === 'string' && /^[A-Za-z0-9_.-]{1,80}$/.test(value)
@@ -908,7 +908,7 @@ export function mountApproval(ctx, catalog, coordinator, getLlm = () => undefine
           typeof reason !== 'string' || !reason.trim() || reason.length > 2000)) ||
         (review && (typeof candidateKey !== 'string' || !/^[0-9a-f]{64}$/.test(candidateKey) ||
           typeof findings !== 'string' || findings.length > 2000)) ||
-        (action === 'approve' && !Array.isArray(choices)) ||
+        (action === 'approve' && (!Array.isArray(choices) || (memberDefaults !== undefined && !Array.isArray(memberDefaults)))) ||
         (maxWorkers !== undefined && (!Number.isInteger(maxWorkers) || maxWorkers < 1 || maxWorkers > 32)) ||
         // An old client sends no revision; the coordinator answers with a
         // refresh/upgrade diagnostic. A non-string or oversized one is malformed.
@@ -925,7 +925,7 @@ export function mountApproval(ctx, catalog, coordinator, getLlm = () => undefine
       }
       if (action === 'approve') {
         try {
-          await checkChoices(choices, getLlm)
+          await checkChoices(memberDefaults ? [...choices, ...memberDefaults] : choices, getLlm)
         } catch (error) {
           if (error instanceof ChoiceError) return refuse(error.status, error.message)
           // Not a refusal of the user's choices: the model catalog or host broke.
@@ -938,6 +938,7 @@ export function mountApproval(ctx, catalog, coordinator, getLlm = () => undefine
           action === 'approve'
             ? await coordinator.approve(entry.file, choices, {
                 ...(maxWorkers !== undefined && { maxWorkers }),
+                ...(memberDefaults !== undefined && { memberDefaults }),
                 ...(revision !== undefined && { revision }),
               })
             : review

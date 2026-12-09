@@ -37,11 +37,16 @@ test('Chrome: search and select models in the staged sidebar', {
       checks: {}, presets, tickets: presets.map(({ id, name, ...route }, i) => ({
         id: 'AB'[i], title: name, status: 'PENDING', dependsOn: [], attempt: 0, agent: id, route,
       })) }
+    run.tickets.push(...Array.from({ length: 8 }, (_, i) => ({
+      ...run.tickets[0], id: 'A' + (i + 2), title: '实现工单 ' + (i + 2),
+    })))
+    run.total = run.counts.PENDING = 10
     const catalog = { providers: [
       { id: 'acme', name: '思考模型', models: [{ id: 'old-1', name: 'Old', efforts },
         ...Array.from({ length: 180 }, (_, i) => ({ id: 'extra-' + i, name: 'Extra ' + i, efforts: [] }))] },
       { id: 'routing-group', name: '自定义路由', models: [
-        { id: 'opus-latest', name: 'Opus 5.5', efforts }, { id: 'gemini-v3', name: 'Gemini', efforts: [] },
+        { id: 'opus-latest', name: 'Opus 5.5', efforts: [...efforts, { id: 'low', name: 'Low' }] },
+        { id: 'gemini-v3', name: 'Gemini', efforts: [] },
       ] },
     ] }
     window.fixturePosts = []
@@ -95,7 +100,7 @@ test('Chrome: search and select models in the staged sidebar', {
   await page.keyboard.press('ArrowDown')
   await page.keyboard.press('Enter')
   assert.equal(await title(member), 'Opus 5.5')
-  assert.equal(await page.$eval(member + ' select', (el) => el.value), '', 'changing the model resets effort')
+  assert.equal(await page.$eval(member + ' select', (el) => el.value), 'high', 'a supported effort survives a model change')
   assert.match(await title(qa), /legacy\/saved-route/)
   await page.waitForSelector(member + input, { hidden: true })
   await page.$eval(qa + trigger, (el) => el.scrollIntoView({ block: 'center' }))
@@ -116,5 +121,54 @@ test('Chrome: search and select models in the staged sidebar', {
   await page.keyboard.press('Enter')
   assert.equal(await title(member), '宿主默认')
   assert.equal(await title(qa), 'Gemini')
+  await page.click(member + trigger)
+  await page.type(member + input, 'Old')
+  await page.click(member + option)
+  await page.select(member + ' select', 'high')
+  const toggle = member + ' [data-dag-member-tasks]'
+  await page.waitForSelector(member + input, { hidden: true })
+  await page.$eval(toggle, (el) => el.scrollIntoView({ block: 'center' }))
+  await page.click(toggle)
+  const a = '[data-dag-ticket-route="A"]', a2 = '[data-dag-ticket-route="A2"]', a3 = '[data-dag-ticket-route="A3"]'
+  await page.waitForSelector(a)
+  assert.equal(await page.$$eval('[data-dag-ticket-route]', (rows) => rows.length), 9)
+  assert.equal(await title(a), 'Old')
+  assert.equal(await page.$eval(a + ' select', (el) => el.value), 'high')
+  async function choose(row, name) {
+    await page.$eval(row + trigger, (el) => el.scrollIntoView({ block: 'center' }))
+    await page.click(row + trigger)
+    await page.waitForSelector(row + input)
+    await page.type(row + input, name)
+    await page.click(row + option)
+    await page.waitForSelector(row + input, { hidden: true })
+  }
+  await choose(a, 'Gemini')
+  assert.equal(await title(a), 'Gemini')
+  assert.equal(await page.$eval(a + ' select', (el) => el.value), '')
+  assert.match(await page.$eval(scope, (el) => el.textContent), /A：新模型不支持原思考强度/)
+  await choose(a2, 'Opus 5.5')
+  await page.select(a2 + ' select', 'low')
+  await page.click(a2 + ' .dtd-ticket-clear')
+  assert.equal(await title(a2), 'Old')
+  assert.equal(await page.$eval(a2 + ' select', (el) => el.value), 'high')
+  await choose(a3, 'Opus 5.5')
+  await page.select(a3 + ' select', 'low')
+  await page.click(toggle)
+  await page.click(toggle)
+  assert.equal(await title(a), 'Gemini', 'collapse does not discard overrides')
+  assert.equal(await title(member), 'Old', 'a ticket override never changes the member')
+  if (process.env.DSH_TEST_TICKET_MODEL_SCREENSHOT) {
+    await page.setViewport({ width: 1280, height: 1000 })
+    await page.$eval('#root', (el) => { el.style.width = '860px' })
+    await (await page.$(scope)).screenshot({ path: process.env.DSH_TEST_TICKET_MODEL_SCREENSHOT })
+  }
   assert.equal(await page.evaluate(() => window.fixturePosts.length), 0, 'no draft selection starts or sends the plan')
+  await page.evaluate(() => [...document.querySelectorAll('button')].find((el) => el.textContent === '确认并启动').click())
+  const posts = await page.evaluate(() => window.fixturePosts)
+  assert.equal(posts.length, 1)
+  const get = (id) => posts[0].choices.find((c) => c.id === id)
+  assert.deepEqual(get('A'), { id: 'A', agent: 'impl', provider: 'routing-group', model: 'gemini-v3', reasoningEffort: '' })
+  assert.deepEqual(get('A2'), { id: 'A2', agent: 'impl', provider: 'acme', model: 'old-1', reasoningEffort: 'high' })
+  assert.deepEqual(get('A3'), { id: 'A3', agent: 'impl', provider: 'routing-group', model: 'opus-latest', reasoningEffort: 'low' })
+  assert.deepEqual(posts[0].memberDefaults, [{ agent: 'impl', provider: 'acme', model: 'old-1', reasoningEffort: 'high' }])
 })

@@ -1169,13 +1169,15 @@ test('plan review: named members with their tasks and model, compact task list, 
   assert.match(text(members[0]), /实现者/)
   // Owned tasks have their own column, outside the name cell.
   const ownedCell = find(members[0], (n) => n.props['data-dag-member-tasks'] !== undefined)
-  assert.equal(text(ownedCell), 'A C B', 'the column header already says 负责任务')
+  assert.equal(text(ownedCell), '▸ 3 张')
+  assert.equal(ownedCell.props.title, 'A、C、B', 'collapsed rows retain the actual ticket IDs')
+  assert.equal(ownedCell.props['aria-expanded'], false)
   assert.doesNotMatch(text(find(members[0], (n) => n.props.className === 'dtd-member-name')), /负责/)
-  assert.match(text(find(block, (n) => n.props.className === 'dtd-member-head')), /成员.*负责任务.*模型.*推理强度/)
+  assert.match(text(find(block, (n) => n.props.className === 'dtd-member-head')), /成员.*负责任务.*模型.*思考强度/)
   assert.doesNotMatch(text(members[0]), /implementer/, 'members show their name, not the preset ID')
   const field = (label) => find(review, (n) => n.props['aria-label'] === label)
   assert.equal(field('实现者 的模型').props['data-dag-model-value'], JSON.stringify(['acme', 'deep-2']))
-  assert.equal(field('实现者 的推理强度').props.value, 'high')
+  assert.equal(field('实现者 的思考强度').props.value, 'high')
   assert.equal(field('文档员 的模型').props['data-dag-model-value'], '')
   assert.equal(field('批量修改模型'), undefined, 'the bulk picker appears only once members are checked')
 
@@ -2091,6 +2093,7 @@ test('checked members get a header bulk model picker; a member row changes only 
   const host = loadHost([
     ...seeds, new Set(['implementer', 'docs']), 'T', null, null, null, selected.revision,
     selected.tickets.map((t) => t.id),
+    null, new Map(), '', // expanded member, ticket routes, effort notice
     true, ' acme FAST-1 ', false, '', false, '', true, 'Ｄｅｅｐ 2',
   ])
   const pane = host.renderSlot('sidebar.right.pane.tab', { sessionId: 'session-captain' })
@@ -2118,7 +2121,7 @@ test('checked members get a header bulk model picker; a member row changes only 
   const bulk = field('批量修改模型')
   assert.equal(bulk.props['data-dag-model-value'], '__pick')
   assert.match(text(bulk), /修改模型/)
-  assert.equal(field('批量修改推理强度').props.disabled, true, 'effort waits for a bulk model')
+  assert.equal(field('批量修改思考强度').props.disabled, true, 'effort waits for a bulk model')
   host.sets.length = 0
   const bulkOptions = optionKeys(find(pane, (n) => n.props.className === 'dtd-member-head'))
   assert.equal(bulkOptions.length, 1, 'provider name and model ID narrow the bulk results')
@@ -2136,7 +2139,7 @@ test('checked members get a header bulk model picker; a member row changes only 
   assert.match(text(owner), /实现者.*测试员.*文档员/)
   host.sets.length = 0
   owner.props.onChange({ target: { value: 'docs' } })
-  assert.equal(host.sets.find((v) => typeof v === 'function')(null).T, 'docs')
+  assert.equal(host.sets.filter((v) => typeof v === 'function').at(-1)(null).T, 'docs')
 
   host.sets.length = 0
   field('全选成员').props.onChange({ target: { checked: true } })
