@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { Coordinator } from '../src/coordinator.mjs'
-import { RunCatalog, mountApproval, mountDashboard } from '../src/dashboard.mjs'
+import { RunCatalog, mountApproval, mountDashboard, resetProviderCache } from '../src/dashboard.mjs'
 import { RunStore, normalizeAppend, normalizeManifest, readIntegrity } from '../src/store.mjs'
 
 // R1: the plan revision binds approval to the presets the user reviewed, and the
@@ -266,6 +266,9 @@ test('one role can approve different ticket routes without leaking an override i
         return { dispose: async () => {}, result: new Promise(() => {}) }
       },
     })
+    // Other tests in this file use the same provider ID with a smaller catalog.
+    resetProviderCache()
+    t.after(resetProviderCache)
     const q = { cwd, parentId: 'captain', runId: 'ticket-routes' }
     const entry = (id, depends_on = []) => ({ id, title: id, depends_on, agent: 'debugger' })
     const llm = {
