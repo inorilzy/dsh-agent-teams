@@ -146,8 +146,7 @@ function reviewText(meta, first) {
 }
 // Tickets whose route the user chose: every ticket except those dag_add
 // appended after the approval (all appended ones when the run needed none).
-function approvedTickets(db) {
-  const approval = db.events().find((e) => e.type === 'run_approved')
+function approvedTickets(db, approval = db.events().find((e) => e.type === 'run_approved')) {
   const late = new Set(
     db
       .appended()
@@ -155,6 +154,14 @@ function approvedTickets(db) {
       .flatMap((b) => b.tickets.map((t) => t.id)),
   )
   return db.tickets().filter((t) => !late.has(t.id))
+}
+
+// For heterogeneous approvals, use the explicit role default rather than the
+// first ticket's override. Older approvals retain their legacy behavior.
+function approvedMembers(db, approval = db.events().find((e) => e.type === 'run_approved')) {
+  const members = new Map((approval?.details?.memberDefaults ?? []).map((m) => [m.agent, m]))
+  for (const t of approvedTickets(db, approval)) if (!members.has(t.agent)) members.set(t.agent, t)
+  return members
 }
 
 // A diagnostic that fails to compute shows as none instead of failing the snapshot.
@@ -1446,10 +1453,11 @@ export class Coordinator {
           t.id + ': check ' + id + ' was not shown when this run was approved, so dag_add cannot use it; start a new run',
         )
       }
-      if (run.db.events().some((e) => e.type === 'run_approved')) {
-        const approved = approvedTickets(run.db)
+      const approval = run.db.events().find((e) => e.type === 'run_approved')
+      if (approval) {
+        const members = approvedMembers(run.db, approval)
         for (const t of tickets) {
-          const chosen = t.agent && approved.find((a) => a.agent === t.agent)
+          const chosen = t.agent && members.get(t.agent)
           if (!chosen) continue
           const spec = t.agentSpec.instructions ? { instructions: t.agentSpec.instructions } : {}
           for (const field of ['provider', 'model', 'reasoningEffort'])
@@ -1544,7 +1552,7 @@ export class Coordinator {
    * @param options.revision - the opaque plan revision the board showed the user.
    * @returns the run snapshot after approval.
    */
-  async approve(file, choices, { maxWorkers, revision } = {}) {
+  async approve(file, choices, { maxWorkers, revision, memberDefaults } = {}) {
     const run = this.runs.get(file)
     requireValue(run, 'Open the captain conversation of this run first')
     await serial(run, async () => {
@@ -1608,10 +1616,34 @@ export class Coordinator {
           ...(Object.keys(spec).length && { agentSpec: spec }),
         }
       })
+      const defaults = []
+      if (memberDefaults !== undefined) {
+        requireValue(Array.isArray(memberDefaults), 'Member defaults must be an array')
+        const seen = new Set()
+        const byAgent = new Map(tickets.map((t) => [t.agent ?? '', t]))
+        for (const c of memberDefaults) {
+          requireValue(c && typeof c.agent === 'string' && byAgent.has(c.agent) && !seen.has(c.agent),
+            'Each member default must name a unique member of the approved plan')
+          seen.add(c.agent)
+          const spec = {}
+          for (const field of ['provider', 'model', 'reasoningEffort']) {
+            requireValue(c[field] == null || typeof c[field] === 'string', field + ' must be text')
+            const value = c[field]?.trim()
+            if (value) spec[field] = value
+          }
+          requireValue(spec.model || !(spec.provider || spec.reasoningEffort),
+            'Member default sets a provider or reasoning effort without a model')
+          const fallbacks = byAgent.get(c.agent).agentSpec?.fallbackModels
+          if (fallbacks?.length) spec.fallbackModels = fallbacks
+          defaults.push({ agent: c.agent, agentSpec: spec })
+        }
+      }
       // Every actually-effective route (including a preset the user kept) must
       // resolve before any worker starts. The host injects the catalog check.
-      if (this.validateRoutes) await this.validateRoutes(tickets)
-      requireValue(run.db.approve(tickets, { maxWorkers }), 'This run is not waiting for approval')
+      if (this.validateRoutes) await this.validateRoutes([
+        ...tickets, ...defaults.map((m) => ({ id: '成员默认 ' + (m.agent || '默认成员'), agentSpec: m.agentSpec })),
+      ])
+      requireValue(run.db.approve(tickets, { maxWorkers, memberDefaults: defaults }), 'This run is not waiting for approval')
       run.limit = run.db.workerLimit()
       const after = ledgerDigest(run.db)
       run.trust = { ...run.trust, mode: after.mode, approval: after.approval, approved: true }
@@ -2148,10 +2180,8 @@ export class Coordinator {
       // A malformed repair preset must not stop the repair; keep the old owner.
       return fallback
     }
-    // The first debugger ticket in plan order the user chose a route for. A
-    // ticket approved on the host default froze no route fields (or no
-    // agentSpec at all), and the repair then uses the host default too.
-    const chosen = approvedTickets(run.db).find((t) => t.agent === repairAgent)
+    // Use the approved debugger default, never a one-off ticket override.
+    const chosen = approvedMembers(run.db).get(repairAgent)
     if (chosen) {
       for (const field of ['provider', 'model', 'reasoningEffort']) {
         if (chosen.agentSpec?.[field]) spec[field] = chosen.agentSpec[field]

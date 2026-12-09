@@ -263,7 +263,7 @@ window.__ModuleLoader__.load({
 .dtd-review-title {display:flex;align-items:center;justify-content:space-between;gap:.6rem}
 .dtd-panel .dtd-review-title h3 {font-size:1.4rem;font-weight:700}
 .dtd-pill {border:1px solid var(--dtd-wait);color:var(--dtd-wait);border-radius:99px;padding:.1rem .75rem;font-size:.85rem;white-space:nowrap}
-.dtd-member-head,.dtd-member {display:grid;grid-template-columns:1.1rem 2rem minmax(0,1fr) minmax(0,auto) 7.5rem 6rem;align-items:center;gap:.5rem}
+.dtd-member-head,.dtd-member {display:grid;grid-template-columns:1.1rem 2rem minmax(2.5rem,1fr) minmax(3.4rem,.8fr) minmax(0,7.5rem) minmax(0,6rem);align-items:center;gap:.5rem}
 .dtd-member-tasks {justify-self:start;max-width:100%;padding:.12rem .5rem;border-radius:.35rem;background:color-mix(in srgb,currentColor 10%,transparent);font-size:.8rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .dtd-member-captain-model {grid-column:5 / 7;font-size:.84rem;opacity:.8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .dtd-map-hint {margin:.4rem 0 0;font-size:.82rem}
@@ -285,6 +285,22 @@ window.__ModuleLoader__.load({
 .dtd-member-head select {border-color:color-mix(in srgb,var(--dtd-work) 60%,transparent)}
 .dtd-member-name {display:grid;min-width:0}.dtd-member-name small {opacity:.7;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dtd-panel .dtd-member input[type=checkbox],.dtd-panel .dtd-member-head input[type=checkbox] {width:1.05rem;height:1.05rem;margin:0;accent-color:var(--dtd-work)}
+.dtd-panel .dtd-member-toggle {width:100%;min-width:0;padding:.25rem .3rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:start}
+.dtd-member-overrides {display:grid;container-type:inline-size;margin:0 0 .4rem 1.1rem;padding-inline-start:.65rem;border-inline-start:2px solid var(--dtd-line)}
+.dtd-ticket-route {display:grid;grid-template-columns:minmax(0,1fr);gap:.25rem;padding:.45rem .2rem;border-top:1px solid var(--dtd-line)}
+.dtd-ticket-route-title {display:flex;align-items:center;gap:.38rem;flex-wrap:wrap;min-width:0}
+.dtd-ticket-route-title strong {overflow-wrap:anywhere}
+.dtd-ticket-route-title .dtd-ticket-label {max-width:100%;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:.82rem}
+.dtd-ticket-route .dtd-grid {display:grid;grid-template-columns:minmax(0,1.4fr) minmax(0,1fr);gap:.45rem}
+.dtd-ticket-route .dtd-grid label,.dtd-ticket-route .dtd-grid select {min-width:0;width:100%}
+.dtd-member,.dtd-member-head,.dtd-ticket-route {position:relative}
+.dtd-member .dtd-model-search,.dtd-member-head .dtd-model-search,.dtd-ticket-route .dtd-model-search {position:static}
+.dtd-member .dtd-model-popup,.dtd-member-head .dtd-model-popup,.dtd-ticket-route .dtd-model-popup {inset-inline-end:0;width:min(17rem,100%)}
+.dtd-panel .dtd-ticket-clear {margin-inline-start:auto;padding:.1rem .32rem;font-size:.75rem}
+@container (min-width:36rem) {
+  .dtd-ticket-route {grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:.5rem;align-items:center}
+  .dtd-ticket-route > small {grid-column:1/-1}
+}
 .dtd-member-foot {display:flex;flex-wrap:wrap;align-items:center;gap:.5rem;padding-top:.3rem}.dtd-member-foot button {margin-inline-start:auto}
 .dtd-tasks {list-style:none;margin:0;padding:0;display:grid}
 .dtd-task {border-top:1px solid var(--dtd-line)}
@@ -768,7 +784,7 @@ window.__ModuleLoader__.load({
     // Options come from the host model catalog. A saved route the catalog no
     // longer lists stays selectable so opening the form never drops it.
     // bare: only the two controls, for table rows whose header names the columns.
-    function ModelPicker({ agent, catalog, modify, label, bare = false, searchable = false, disabled = false, emptyLabel = '宿主默认' }) {
+    function ModelPicker({ agent, catalog, modify, label, bare = false, searchable = false, disabled = false, emptyLabel = '宿主默认', effortLabel = '推理强度', preserveEffort = false }) {
       const name = label || agent.id || '未命名'
       const providers = catalog?.providers ?? []
       const current = routeKey(agent.provider, agent.model)
@@ -776,7 +792,10 @@ window.__ModuleLoader__.load({
       const efforts = known?.efforts ?? []
       const selectModel = (value) => modify((a) => {
         const [provider, model] = value ? JSON.parse(value) : ['', '']
-        Object.assign(a, { provider, model, reasoningEffort: '' })
+        if (preserveEffort && a.provider === provider && a.model === model) return
+        const nextEfforts = providers.find((p) => p.id === provider)?.models.find((m) => m.id === model)?.efforts ?? []
+        const reasoningEffort = preserveEffort && nextEfforts.some((e) => e.id === a.reasoningEffort) ? a.reasoningEffort : ''
+        Object.assign(a, { provider, model, reasoningEffort })
       })
       const modelSelect = searchable ? h(SearchableModelSelect, {
         label: name + ' 的模型', catalog, current, disabled, onSelect: selectModel, emptyLabel,
@@ -805,7 +824,7 @@ window.__ModuleLoader__.load({
       const effortSelect = h(
         'select',
         {
-          'aria-label': name + ' 的推理强度',
+          'aria-label': name + ' 的' + effortLabel,
           value: agent.reasoningEffort,
           disabled: disabled || (!efforts.length && !agent.reasoningEffort),
           onChange: (e) =>
@@ -824,7 +843,7 @@ window.__ModuleLoader__.load({
         'div',
         { className: 'dtd-grid' },
         h('label', null, h('span', null, '模型'), modelSelect),
-        h('label', null, h('span', null, '推理强度'), effortSelect),
+        h('label', null, h('span', null, effortLabel), effortSelect),
       )
     }
 
@@ -2664,12 +2683,12 @@ window.__ModuleLoader__.load({
         h(
           'select',
           {
-            'aria-label': '批量修改推理强度',
+            'aria-label': '批量修改思考强度',
             value: bulk?.effortSet ? bulk.reasoningEffort : '__pick',
             disabled: disabled || !efforts.length,
             onChange: (e) => e.target.value !== '__pick' && onEffort(e.target.value),
           },
-          h('option', { value: '__pick', disabled: true }, '推理强度'),
+          h('option', { value: '__pick', disabled: true }, '思考强度'),
           h('option', { value: '' }, '模型默认'),
           ...efforts.map((x) => h('option', { key: x.id, value: x.id }, x.name)),
         ),
@@ -2700,8 +2719,7 @@ window.__ModuleLoader__.load({
         .join(' ')
 
     // A staged run waits for the user. Members are the presets that own tasks:
-    // each member's model applies to all of its tasks; a task row expands to
-    // change its owner. Approve starts dispatch; discard cancels the plan.
+    // each member supplies defaults; work orders may override them independently. Approve starts dispatch; discard cancels the plan.
     function PlanReview({ run, refresh }) {
       const [owners, setOwners] = useState(null)
       const [routes, setRoutes] = useState(null)
@@ -2724,6 +2742,9 @@ window.__ModuleLoader__.load({
       // enables approval again after the user reconfirms the current plan.
       const [pinnedRevision, setPinnedRevision] = useState(run.revision)
       const [pinnedIds, setPinnedIds] = useState(() => run.tickets.map((t) => t.id))
+      const [openMember, setOpenMember] = useState(null)
+      const [ticketRoutes, setTicketRoutes] = useState(() => new Map())
+      const [effortNotice, setEffortNotice] = useState('')
       const models = catalog?.error ? null : catalog
       const presets = run.presets ?? []
       const presetOf = (id) => presets.find((p) => p.id === id)
@@ -2743,7 +2764,36 @@ window.__ModuleLoader__.load({
       )
       const currentRoutes = routes ?? plannedRoutes
       const routeOf = (id) => currentRoutes[id] ?? routeFields(presetOf(id))
-      const owned = (id) => run.tickets.filter((t) => currentOwners[t.id] === id).map((t) => t.id)
+      const owned = (id) => run.tickets.filter((t) => currentOwners[t.id] === id)
+      const ticketEdit = (t) => {
+        const edit = ticketRoutes.get(t.id)
+        return edit?.owner === currentOwners[t.id] ? edit.fields : null
+      }
+      const ticketRoute = (t) => {
+        const fields = ticketEdit(t)
+        const route = { ...routeOf(currentOwners[t.id]), ...fields }
+        const known = models?.providers?.find((p) => p.id === route.provider)?.models.find((m) => m.id === route.model)
+        const incompatible = Boolean(fields && route.reasoningEffort &&
+          (!route.model || (known && !known.efforts.some((e) => e.id === route.reasoningEffort))))
+        return { route: incompatible ? { ...route, reasoningEffort: '' } : route, incompatible }
+      }
+      const dropTicketRoute = (id) => setTicketRoutes((old) => {
+        const next = new Map(old)
+        next.delete(id)
+        return next
+      })
+      const changeTicketRoute = (t, fn) => {
+        const owner = currentOwners[t.id]
+        const before = ticketRoute(t).route
+        const next = { ...before }
+        fn(next)
+        const modelChanged = next.provider !== before.provider || next.model !== before.model
+        if (!modelChanged && next.reasoningEffort === before.reasoningEffort) return
+        const fields = modelChanged ? next : { ...ticketEdit(t), reasoningEffort: next.reasoningEffort }
+        setTicketRoutes((old) => new Map(old).set(t.id, { owner, fields }))
+        setEffortNotice(modelChanged && before.reasoningEffort && !next.reasoningEffort
+          ? t.id + '：新模型不支持原思考强度，已设为模型默认。' : '')
+      }
       const memberIds = [...presets.map((p) => p.id), ...allIds.filter((id) => id && !presetOf(id)), ''].filter(
         (id) => owned(id).length,
       )
@@ -2761,7 +2811,7 @@ window.__ModuleLoader__.load({
         users: run.tickets.filter((t) => (t.verify ?? []).includes(id)).map((t) => t.id),
       }))
       const unchecked = run.tickets.filter((t) => !(t.verify ?? []).length).map((t) => t.id)
-      const changed = owners !== null || routes !== null
+      const changed = owners !== null || routes !== null || ticketRoutes.size > 0
       // A poll replaced the plan under review. Name the ticket difference when
       // it is cheap to compute; a change from preset or check edits has none.
       const planChanged = pinnedRevision !== run.revision
@@ -2789,13 +2839,15 @@ window.__ModuleLoader__.load({
           return next
         })
       // A member row changes only that member.
-      const changeRoute = (id, fn) =>
-        setRoutes((old) => {
-          const next = structuredClone(old ?? plannedRoutes)
-          next[id] = { ...(next[id] ?? routeFields(presetOf(id))) }
-          fn(next[id])
-          return next
-        })
+      const changeRoute = (id, fn) => {
+        const before = routeOf(id)
+        const next = { ...before }
+        fn(next)
+        setRoutes((old) => ({ ...(old ?? plannedRoutes), [id]: next }))
+        setEffortNotice(before.reasoningEffort && !next.reasoningEffort &&
+          (before.provider !== next.provider || before.model !== next.model)
+          ? nameOf(id) + '：新模型不支持原思考强度，已设为模型默认。' : '')
+      }
       // The header picker writes to every checked member.
       const changeChecked = (fn) =>
         setRoutes((old) => {
@@ -2878,13 +2930,15 @@ window.__ModuleLoader__.load({
           setError('同时运行工单数须为 1 到 32 之间的整数。')
           return
         }
+        const overrideOwners = new Set(run.tickets.filter(ticketEdit).map((t) => currentOwners[t.id]))
         send({
           action: 'approve',
           // Echo the plan version the user started reviewing, not the latest
           // polled one; the host refuses a different version with a 409 so
           // nothing unseen is started.
           revision: pinnedRevision,
-          choices: run.tickets.map((t) => ({ id: t.id, agent: currentOwners[t.id], ...routeOf(currentOwners[t.id]) })),
+          choices: run.tickets.map((t) => ({ id: t.id, agent: currentOwners[t.id], ...ticketRoute(t).route })),
+          ...(overrideOwners.size && { memberDefaults: [...overrideOwners].map((agent) => ({ agent, ...routeOf(agent) })) }),
           ...(currentWorkers !== plannedWorkers && { maxWorkers: n }),
         })
       }
@@ -2974,7 +3028,7 @@ window.__ModuleLoader__.load({
             h('span', { className: 'dtd-hint' }, '负责任务'),
             checked.size > 0
               ? h(BulkPicker, { bulk, catalog: models, disabled: busy, onModel: bulkModel, onEffort: bulkEffort })
-              : [h('span', { key: 'm', className: 'dtd-hint' }, '模型'), h('span', { key: 'e', className: 'dtd-hint' }, '推理强度')],
+              : [h('span', { key: 'm', className: 'dtd-hint' }, '模型'), h('span', { key: 'e', className: 'dtd-hint' }, '思考强度')],
           ),
           // The captain leads the list; its model is the conversation's and cannot change here.
           h(
@@ -2990,10 +3044,15 @@ window.__ModuleLoader__.load({
               routeName(run.captain, models) || '对话未打开，模型未知',
             ),
           ),
-          ...memberIds.map((id) =>
-            h(
+          h('p', { className: 'dtd-hint' }, '模板行设置本轮默认模型与思考强度。展开后可逐张工单单独配置。'),
+          effortNotice && h('p', { className: 'dtd-hint', role: 'status' }, effortNotice),
+          ...memberIds.map((id) => {
+            const tickets = owned(id)
+            const edits = tickets.filter(ticketEdit).length
+            const open = openMember === id
+            return h('div', { key: id || '-' }, h(
               'div',
-              { key: id || '-', className: 'dtd-member', 'data-dag-member': id },
+              { className: 'dtd-member', 'data-dag-member': id },
               h('input', {
                 type: 'checkbox',
                 'aria-label': '选择 ' + nameOf(id),
@@ -3003,7 +3062,11 @@ window.__ModuleLoader__.load({
               }),
               h(Avatar, { route: routeOf(id), captain: run.captain, color: colorOf(id), size: 34 }),
               h('span', { className: 'dtd-member-name' }, h('strong', null, nameOf(id))),
-              h('span', { className: 'dtd-member-tasks', 'data-dag-member-tasks': '' }, owned(id).join(' ')),
+              h('button', {
+                type: 'button', className: 'dtd-member-toggle', 'data-dag-member-tasks': '',
+                'aria-label': (open ? '收起 ' : '展开 ') + nameOf(id) + ' 的工单模型', 'aria-expanded': open,
+                title: tickets.map((t) => t.id).join('、'), onClick: () => setOpenMember(open ? null : id),
+              }, (open ? '▾ ' : '▸ ') + tickets.length + ' 张' + (edits ? ' · ' + edits + ' 张已单独配置' : '')),
               h(ModelPicker, {
                 agent: { id, ...routeOf(id) },
                 label: nameOf(id),
@@ -3011,10 +3074,30 @@ window.__ModuleLoader__.load({
                 bare: true,
                 searchable: true,
                 disabled: busy,
+                effortLabel: '思考强度', preserveEffort: true,
                 modify: (fn) => changeRoute(id, fn),
               }),
-            ),
-          ),
+            ), open && h('div', { className: 'dtd-member-overrides', role: 'group', 'aria-label': nameOf(id) + ' 的工单模型' },
+              ...tickets.map((t) => {
+                const fields = ticketEdit(t)
+                const { route, incompatible } = ticketRoute(t)
+                return h('div', { key: t.id, className: 'dtd-ticket-route', 'data-dag-ticket-route': t.id },
+                  h('div', { className: 'dtd-ticket-route-title' },
+                    h('strong', null, t.id),
+                    t.title && t.title !== t.id && h('span', { className: 'dtd-ticket-label', title: t.title }, t.title),
+                    h('small', { className: 'dtd-hint' }, fields ? '单独配置' : '继承模板'),
+                    fields && button('恢复继承', () => { dropTicketRoute(t.id); setEffortNotice('') }, {
+                      className: 'dtd-ticket-clear', 'aria-label': t.id + ' 恢复继承', disabled: busy,
+                    }),
+                  ),
+                  h(ModelPicker, { agent: route, label: t.id, catalog: models, searchable: true, disabled: busy,
+                    effortLabel: '思考强度', preserveEffort: true, modify: (fn) => changeTicketRoute(t, fn),
+                  }),
+                  incompatible && h('small', { className: 'dtd-hint' }, '当前模型不支持原思考强度，本次将使用模型默认。'),
+                )
+              }),
+            ))
+          }),
           changed &&
             h(
               'div',
@@ -3024,6 +3107,8 @@ window.__ModuleLoader__.load({
                 () => {
                   setOwners(null)
                   setRoutes(null)
+                  setTicketRoutes(new Map())
+                  setEffortNotice('')
                 },
                 { disabled: busy },
               ),
@@ -3088,8 +3173,11 @@ window.__ModuleLoader__.load({
                           'aria-label': t.id + ' 的负责人',
                           value: owner,
                           disabled: busy,
-                          onChange: (e) =>
-                            setOwners((old) => ({ ...(old ?? plannedOwners), [t.id]: e.target.value })),
+                          onChange: (e) => {
+                            dropTicketRoute(t.id)
+                            setEffortNotice('')
+                            setOwners((old) => ({ ...(old ?? plannedOwners), [t.id]: e.target.value }))
+                          },
                         },
                         ...presets.map((p) => h('option', { key: p.id, value: p.id }, p.name || p.id)),
                         owner && !presetOf(owner) && h('option', { value: owner }, owner + '（配置中已没有）'),

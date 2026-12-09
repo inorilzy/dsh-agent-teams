@@ -908,7 +908,7 @@ export class RunStore {
    * @param tickets - every ticket definition of the run, with its approved agent fields.
    * @returns true when the run was staged and is now active.
    */
-  approve(tickets, { maxWorkers } = {}) {
+  approve(tickets, { maxWorkers, memberDefaults } = {}) {
     if (maxWorkers !== undefined && (!Number.isInteger(maxWorkers) || maxWorkers < 1 || maxWorkers > 32))
       throw new TypeError('maxWorkers must be an integer from 1 to 32')
     return this.#transaction(() => {
@@ -933,6 +933,7 @@ export class RunStore {
       // maxWorkers, when the user chose one, is the concurrency cap for this run.
       const planChecks = Object.keys(run.manifest.checks ?? {})
       const details = maxWorkers === undefined ? { planChecks } : { planChecks, maxWorkers }
+      if (memberDefaults?.length) details.memberDefaults = memberDefaults
       this.#event('run_approved', null, 'Plan approved by the user; dispatch started', details, true)
       return true
     })
