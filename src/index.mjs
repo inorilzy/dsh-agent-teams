@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
-import { isAbsolute, resolve } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
 import z from '@deepseek-ai/schemastery'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
@@ -532,7 +532,8 @@ export function apply(ctx, config = {}, { importer = importTickets, reporter = w
     }
   }
 
-  const catalog = new RunCatalog(ctx.get('profileContext')?.dir)
+  const profileDir = ctx.get('profileContext')?.dir
+  const catalog = new RunCatalog(profileDir)
   function rememberRun(file, meta, startedAt) {
     try {
       catalog.remember(file, meta, startedAt)
@@ -546,6 +547,7 @@ export function apply(ctx, config = {}, { importer = importTickets, reporter = w
     notifyMailbox: createMailboxDelivery({ ctx, captain, live, closing: () => closing, createUserMessage }),
     canRetry,
     rememberRun,
+    haltDirectory: profileDir ? join(profileDir, 'dsh-agent-teams', 'halts') : undefined,
     writeback: reporter,
     // Approving a staged plan resolves every effective route before dispatch.
     validateRoutes: (tickets) => validateTicketRoutes(tickets, () => ctx.get('llm')),

@@ -10,7 +10,7 @@
 
 ## 当前能比什么
 
-模式由 profile 的 `integrationMode`、`selectChecksByFiles`、`checkMeta` 决定（见根目录 README“集成模式”）。插件默认已是 A+F，跑对照组 each 时须显式用 `profiles/each.patch.yml` 或在清单里写 `"integration": {"mode": "each"}`。
+模式由 profile 的 `integrationMode`、`selectChecksByFiles`、`checkMeta` 决定（见[使用手册：集成模式](../docs/user-guide.md#集成模式)）。插件默认已是 A+F，跑对照组 each 时须显式用 `profiles/each.patch.yml` 或在清单里写 `"integration": {"mode": "each"}`。
 当前能跑的方案：
 
 | 方案 | profile 片段 | 设置 |

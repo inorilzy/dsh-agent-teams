@@ -4,7 +4,7 @@ import { basename, dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { routeKey } from './agents.mjs'
 import { fileOverlaps } from './selection.mjs'
-import { approvedRouteOf, END_MODES, integrationOf, latestModelRoutes, latestUndeclared, latestWorkerReports, latestWorkerResults, planRevision, readIntegrity } from './store.mjs'
+import { approvedRouteOf, END_MODES, integrationOf, latestModelRoutes, latestUndeclared, latestWorkerReports, latestWorkerResults, planRevision, readIntegrity, readSupersessions } from './store.mjs'
 import { runTiming } from './timing.mjs'
 import { workerReportView } from './handoffs.mjs'
 import { publicWorkerLifecycle, readWorkerLifecycles } from './lifecycle.mjs'
@@ -312,6 +312,8 @@ export class RunCatalog {
         mode: data.mode,
         complete: data.complete,
         counts: data.counts,
+        // The indexed total reflects dag_run, not tickets later added by dag_add.
+        total: Object.values(data.counts ?? {}).reduce((sum, count) => sum + count, 0) || entry.total,
         verifiedSha: data.verifiedSha ?? null,
         integrationRef: data.integrationRef ?? null,
         maxWorkers: capWorkers(data.rawMaxWorkers ?? data.maxWorkers, coordinator.maxWorkers),
@@ -432,6 +434,11 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
         .map((row) => [row.status, row.n]),
     )
     const total = Object.values(counts).reduce((sum, n) => sum + n, 0)
+    const supersessions = readSupersessions(db)
+    if (supersessions.size) {
+      counts.SUPERSEDED = supersessions.size
+      counts.CANCELLED -= supersessions.size
+    }
     // An end-mode run completes only once the final full check passed at its tip, as in Coordinator#_snapshot.
     const { integrationMode, manifestJson, policyHash, ...fields } = run
     const finalPending =
@@ -439,7 +446,7 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
       !db
         .prepare("SELECT 1 FROM events WHERE type='final_verified' AND json_extract(details,'$.tipSha')=? LIMIT 1")
         .get(run.verifiedSha)
-    const ready = total > 0 && counts.INTEGRATED === total && !finalPending
+    const ready = run.mode !== 'cancelled' && total > 0 && (counts.INTEGRATED ?? 0) + supersessions.size === total && !finalPending
     const runReview = manifestJson ? reviewCandidate(db, { runId: entry.runId, mode: run.mode,
       tipSha: run.verifiedSha, manifest: JSON.parse(manifestJson), policyHash }, ready) : null
     const result = {
@@ -461,6 +468,7 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
       // One shared read of the integrity rows: the same rows RunStore.integrity()
       // returns, so the append list and plan revision cannot drift from the writer.
       const integrity = readIntegrity(db)
+      if (supersessions.size) result.supersessions = Object.fromEntries(supersessions)
       result.integration = integrationOf(JSON.parse(integrity.run.manifest))
       const appended = new Map(integrity.appended.map((r) => [r.ticketId, r.createdAt]))
       const workerResults = latestWorkerResults(db)
@@ -887,15 +895,22 @@ export function mountApproval(ctx, catalog, coordinator, getLlm = () => undefine
       } catch {
         return new Response('Invalid approval request', { status: 400, headers: noStore })
       }
-      const { key, action, choices, maxWorkers, revision, candidateKey, findings } = body ?? {}
+      const { key, action, choices, memberDefaults, maxWorkers, revision, candidateKey, findings } = body ?? {}
+      const supersede = action === 'supersede'
+      const { id, attempt, replacementId, replacementSha, tipSha, reason } = body ?? {}
+      const validId = (value) => typeof value === 'string' && /^[A-Za-z0-9_.-]{1,80}$/.test(value)
+      const validSha = (value) => typeof value === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value)
       const review = action === 'review_approve' || action === 'review_changes'
       if (
         typeof key !== 'string' ||
         !/^[0-9a-f]{64}$/.test(key) ||
-        (!review && !['approve', 'discard'].includes(action)) ||
+        (!review && !supersede && !['approve', 'discard'].includes(action)) ||
+        (supersede && (!validId(id) || !validId(replacementId) || id === replacementId ||
+          !Number.isSafeInteger(attempt) || attempt < 1 || !validSha(replacementSha) || !validSha(tipSha) ||
+          typeof reason !== 'string' || !reason.trim() || reason.length > 2000)) ||
         (review && (typeof candidateKey !== 'string' || !/^[0-9a-f]{64}$/.test(candidateKey) ||
           typeof findings !== 'string' || findings.length > 2000)) ||
-        (action === 'approve' && !Array.isArray(choices)) ||
+        (action === 'approve' && (!Array.isArray(choices) || (memberDefaults !== undefined && !Array.isArray(memberDefaults)))) ||
         (maxWorkers !== undefined && (!Number.isInteger(maxWorkers) || maxWorkers < 1 || maxWorkers > 32)) ||
         // An old client sends no revision; the coordinator answers with a
         // refresh/upgrade diagnostic. A non-string or oversized one is malformed.
@@ -912,7 +927,7 @@ export function mountApproval(ctx, catalog, coordinator, getLlm = () => undefine
       }
       if (action === 'approve') {
         try {
-          await checkChoices(choices, getLlm)
+          await checkChoices(memberDefaults ? [...choices, ...memberDefaults] : choices, getLlm)
         } catch (error) {
           if (error instanceof ChoiceError) return refuse(error.status, error.message)
           // Not a refusal of the user's choices: the model catalog or host broke.
@@ -925,11 +940,14 @@ export function mountApproval(ctx, catalog, coordinator, getLlm = () => undefine
           action === 'approve'
             ? await coordinator.approve(entry.file, choices, {
                 ...(maxWorkers !== undefined && { maxWorkers }),
+                ...(memberDefaults !== undefined && { memberDefaults }),
                 ...(revision !== undefined && { revision }),
               })
             : review
               ? await coordinator.review(entry.file, candidateKey, action === 'review_approve' ? 'approved' : 'changes_requested', findings)
-              : await coordinator.discard(entry.file)
+              : supersede
+                ? await coordinator.supersede(entry.file, { id, attempt, replacementId, replacementSha, tipSha, reason })
+                : await coordinator.discard(entry.file)
         return Response.json(snapshot, { headers: noStore })
       } catch (error) {
         const message = displayDiagnostic(error?.message) || 'Approval failed'

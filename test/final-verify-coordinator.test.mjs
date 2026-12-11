@@ -350,3 +350,47 @@ async function passRunForTicket(t, integrationMode) {
   await start(co, [ticket('A', ['suite'])])
   return { co, q }
 }
+
+test('owner replaces two failed old verifiers after real Git integration, then final checks run', { timeout: limit(30000) }, async (t) => {
+  const { q, coordinator, ticket, start, events } = await fixture(t, {
+    launch: async (job) => job.ticketId.startsWith('old-')
+      ? { dispose: async () => {}, result: Promise.resolve({ ok: true }) }
+      : launch(job),
+  })
+  const co = coordinator({ suite: pass })
+  await start(co, [
+    ticket('impl', ['fast']),
+    ticket('old-1', ['suite'], { depends_on: ['impl'] }),
+    ticket('old-2', ['suite'], { depends_on: ['impl'] }),
+    ticket('retest', ['suite'], { depends_on: ['impl'] }),
+  ])
+  let last
+  const blocked = await until(async () => {
+    const snapshot = last = await co.status(q)
+    const [run] = co.runs.values()
+    return snapshot.counts.NEEDS_ATTENTION === 2 && snapshot.counts.INTEGRATED === 2 &&
+      !run.integration && !run.work.size && snapshot
+  }, 'the retest is integrated and both old verify tickets are blocked').catch((e) => {
+    throw Error(e.message + '; ' + JSON.stringify({ diagnostic: last?.diagnostic,
+      tickets: last?.tickets?.map(({ id, status, message }) => ({ id, status, message })) }), { cause: e })
+  })
+  assert.equal(blocked.complete, false)
+  assert.equal(events().filter((e) => e.type === 'final_verify_started').length, 0)
+  const replacement = blocked.tickets.find((row) => row.id === 'retest')
+  const [file] = co.runs.keys()
+  const choice = { id: 'old-1', attempt: 1, replacementId: replacement.id,
+    replacementSha: replacement.landedSha, tipSha: blocked.verifiedSha, reason: 'Retest covers the previous scope' }
+  await assert.rejects(() => co.supersede(file, { ...choice, tipSha: 'a'.repeat(40) }), /candidate changed/)
+  await co.supersede(file, choice)
+  assert.equal((await co.status(q)).counts.NEEDS_ATTENTION, 1)
+  const after = await co.supersede(file, { ...choice, id: 'old-2' })
+  assert.equal(after.counts.SUPERSEDED, 2)
+  const completed = await until(async () => {
+    const snapshot = await co.status(q)
+    return snapshot.complete && snapshot
+  }, 'final checks on the same tip')
+  assert.equal(completed.verifiedSha, blocked.verifiedSha)
+  assert.equal(events().filter((e) => e.type === 'run_completed').length, 1)
+  await assert.rejects(() => co.add({ ...q, tickets: [ticket('unsafe', [], { depends_on: ['old-1'] })] }),
+    /superseded ticket/)
+})

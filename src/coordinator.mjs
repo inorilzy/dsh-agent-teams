@@ -1,6 +1,7 @@
 import { diagnoseRun, diagnosticIdentity, diagnosticNotice } from './run-diagnostics.mjs'
 import { manifestReplayKey, specSnapshotPrompt, specSnapshotSummary } from './spec-snapshot.mjs'
 import { createHash, randomUUID } from 'node:crypto'
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { access, lstat, mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -146,8 +147,7 @@ function reviewText(meta, first) {
 }
 // Tickets whose route the user chose: every ticket except those dag_add
 // appended after the approval (all appended ones when the run needed none).
-function approvedTickets(db) {
-  const approval = db.events().find((e) => e.type === 'run_approved')
+function approvedTickets(db, approval = db.events().find((e) => e.type === 'run_approved')) {
   const late = new Set(
     db
       .appended()
@@ -155,6 +155,14 @@ function approvedTickets(db) {
       .flatMap((b) => b.tickets.map((t) => t.id)),
   )
   return db.tickets().filter((t) => !late.has(t.id))
+}
+
+// For heterogeneous approvals, use the explicit role default rather than the
+// first ticket's override. Older approvals retain their legacy behavior.
+function approvedMembers(db, approval = db.events().find((e) => e.type === 'run_approved')) {
+  const members = new Map((approval?.details?.memberDefaults ?? []).map((m) => [m.agent, m]))
+  for (const t of approvedTickets(db, approval)) if (!members.has(t.agent)) members.set(t.agent, t)
+  return members
 }
 
 // A diagnostic that fails to compute shows as none instead of failing the snapshot.
@@ -321,6 +329,7 @@ export class Coordinator {
     notifyMailbox = async () => false,
     canRetry = async () => false,
     rememberRun,
+    haltDirectory,
     checks = {},
     agents = {},
     requireApproval = false,
@@ -361,6 +370,7 @@ export class Coordinator {
       notifyMailbox,
       canRetry,
       rememberRun,
+      haltDirectory,
       checks,
       agents,
       requireApproval,
@@ -570,8 +580,22 @@ export class Coordinator {
         hash(meta.repo.commonDir).slice(0, 12),
         runId,
       )
+      // Put an emergency marker on the host profile volume when available.
+      // The repository volume that holds SQLite may be completely full.
+      const haltFile = this.haltDirectory
+        ? join(this.haltDirectory, hash(file) + '.halt')
+        : file + '.halt'
+      let recoveredHalt = ''
+      if (meta.mode !== 'cancelled') {
+        try {
+          recoveredHalt = readFileSync(haltFile, 'utf8').trim() || 'An interrupted ledger hold needs explicit recovery.'
+        } catch (error) {
+          if (error.code !== 'ENOENT') recoveredHalt = 'The emergency halt marker could not be read; inspect it before resuming.'
+        }
+      }
       const run = {
         db,
+        haltFile,
         owner,
         file,
         root,
@@ -590,7 +614,7 @@ export class Coordinator {
         timer: null,
         due: 0,
         safeChildren: new Set(),
-        haltError: '',
+        haltError: recoveredHalt,
         capacityUntil: 0,
         // What this process last wrote or loaded. A run loaded from disk takes
         // the ledger as found: an edit made while no coordinator was running
@@ -598,9 +622,11 @@ export class Coordinator {
         trust: { ...ledgerDigest(db), approved: meta.mode !== 'staged' },
       }
       try {
-        await this._reconcile(run, false)
-        this._checkPolicy(run)
-        await this._trustedTip(run)
+        if (!run.haltError) {
+          await this._reconcile(run, false)
+          this._checkPolicy(run)
+          await this._trustedTip(run)
+        }
       } catch (err) {
         this._hold(run, err)
       }
@@ -671,7 +697,7 @@ export class Coordinator {
     return hash(JSON.stringify([
       [...run.work].map(([id, job]) => [id, job.phase]),
       [...run.verifying].map(([id, job]) => [id, job.phase]),
-      run.integration?.phase ?? null, run.cleaningTicket,
+      run.integration?.phase ?? null, run.cleaningTicket, run.haltError,
     ]))
   }
 
@@ -869,6 +895,13 @@ export class Coordinator {
       const marker = ' (ledger write failed: '
       const base = run.haltError || message(err)
       if (!base.includes(marker)) run.haltError = base + marker + message(holdErr) + ')'
+      try {
+        mkdirSync(dirname(run.haltFile), { recursive: true })
+        writeFileSync(run.haltFile, run.haltError.slice(0, 2000), { flag: 'wx', mode: 0o600, flush: true })
+      } catch (error) {
+        if (error.code !== 'EEXIST' && !run.haltError.includes('Emergency halt marker could not be written'))
+          run.haltError += ' (Emergency halt marker could not be written; stop state may be lost on restart.)'
+      }
     }
   }
   // A probe or candidate checkout that release refused stays on disk. That is
@@ -1029,8 +1062,13 @@ export class Coordinator {
       unapproved = unapprovedChecks(run.db, m, run.checks)
     const appendedAt = new Map(run.db.appended().flatMap((b) => b.tickets.map((t) => [t.id, b.createdAt])))
     const planCommands = Object.entries(m.manifest.checks ?? {}).filter(([id]) => !unapproved.includes(id))
+    const supersessions = run.db.supersessions()
     const counts = Object.create(null)
     for (const t of tickets) counts[t.status] = (counts[t.status] ?? 0) + 1
+    if (supersessions.size) {
+      counts.SUPERSEDED = supersessions.size
+      counts.CANCELLED -= supersessions.size
+    }
     const workerResults = run.db.workerResults()
     const dispatches = latestDispatches(run.db.events())
     const undeclared = quietly(() => run.db.undeclaredResults(), new Map())
@@ -1044,7 +1082,7 @@ export class Coordinator {
     const runReview = run.db.reviewStatus()
     const diagnosis = quietly(() => this._runDiagnosis(run), null)
     // Final verification and the optional owner review gate still define completion.
-    const complete = tickets.every((t) => t.status === 'INTEGRATED') &&
+    const complete = m.mode !== 'cancelled' && run.db.allResolved() &&
       (!endMode(m.manifest) || run.db.finalVerified(m.tipSha)) && (!runReview || runReview.state === 'approved')
     return {
       runId: m.runId,
@@ -1066,6 +1104,7 @@ export class Coordinator {
       trainPhase: run.integration?.train ? { size: run.integration.size, ...run.integration.phase } : null,
       integrationRef: m.ref,
       verifiedSha: m.tipSha,
+      ...(supersessions.size ? { supersessions: Object.fromEntries(supersessions) } : {}),
       // The opaque version of the plan the review is showing. Sending it back
       // with approval lets the serial region refuse an approval of an older plan.
       revision: run.db.revision(this.agents),
@@ -1261,13 +1300,14 @@ export class Coordinator {
       )
       this._checkLedger(run)
       this._checkPolicy(run)
-      run.haltError = ''
-      this._setMode(run, 'active')
       try {
+        this._setMode(run, 'active')
         await this._reconcile(run)
         await this._trustedTip(run)
+        rmSync(run.haltFile, { force: true })
+        run.haltError = ''
       } catch (err) {
-        this._hold(run, err)
+        this._holdQuietly(run, err)
         throw err
       }
     })
@@ -1431,17 +1471,20 @@ export class Coordinator {
       const registry = registryOf(this.checks, run.db.meta().manifest)
       const tickets = normalizeAppend(q.tickets, { ...registry, ...run.checks }, this.agents)
       const unapproved = unapprovedChecks(run.db, run.db.meta(), run.checks)
+      const supersessions = run.db.supersessions()
       for (const t of tickets) {
+        requireValue(!t.dependsOn.some((id) => supersessions.has(id)), 'A superseded ticket cannot be a new prerequisite')
         const id = t.verify.find((name) => unapproved.includes(name))
         requireValue(
           !id,
           t.id + ': check ' + id + ' was not shown when this run was approved, so dag_add cannot use it; start a new run',
         )
       }
-      if (run.db.events().some((e) => e.type === 'run_approved')) {
-        const approved = approvedTickets(run.db)
+      const approval = run.db.events().find((e) => e.type === 'run_approved')
+      if (approval) {
+        const members = approvedMembers(run.db, approval)
         for (const t of tickets) {
-          const chosen = t.agent && approved.find((a) => a.agent === t.agent)
+          const chosen = t.agent && members.get(t.agent)
           if (!chosen) continue
           const spec = t.agentSpec.instructions ? { instructions: t.agentSpec.instructions } : {}
           for (const field of ['provider', 'model', 'reasoningEffort'])
@@ -1467,8 +1510,8 @@ export class Coordinator {
 
   // Due once every ticket is integrated and the completion notice reached the captain.
   _cleanupDue(run, rows) {
-    if (!this.autoCleanup || !rows.length || !rows.every((t) => t.status === 'INTEGRATED')) return false
-    if (!rows.some((t) => !t.cleanup) || run.db.pendingNotifications().length) return false
+    if (!this.autoCleanup || !rows.length || !run.db.allResolved()) return false
+    if (!rows.some((t) => t.status === 'INTEGRATED' && !t.cleanup) || run.db.pendingNotifications().length) return false
     const m = run.db.meta()
     const review = run.db.reviewStatus()
     if (m.manifest.reviewGate && review?.state !== 'approved') return false
@@ -1536,7 +1579,7 @@ export class Coordinator {
    * @param options.revision - the opaque plan revision the board showed the user.
    * @returns the run snapshot after approval.
    */
-  async approve(file, choices, { maxWorkers, revision } = {}) {
+  async approve(file, choices, { maxWorkers, revision, memberDefaults } = {}) {
     const run = this.runs.get(file)
     requireValue(run, 'Open the captain conversation of this run first')
     await serial(run, async () => {
@@ -1600,15 +1643,67 @@ export class Coordinator {
           ...(Object.keys(spec).length && { agentSpec: spec }),
         }
       })
+      const defaults = []
+      if (memberDefaults !== undefined) {
+        requireValue(Array.isArray(memberDefaults), 'Member defaults must be an array')
+        const seen = new Set()
+        const byAgent = new Map(tickets.map((t) => [t.agent ?? '', t]))
+        for (const c of memberDefaults) {
+          requireValue(c && typeof c.agent === 'string' && byAgent.has(c.agent) && !seen.has(c.agent),
+            'Each member default must name a unique member of the approved plan')
+          seen.add(c.agent)
+          const spec = {}
+          for (const field of ['provider', 'model', 'reasoningEffort']) {
+            requireValue(c[field] == null || typeof c[field] === 'string', field + ' must be text')
+            const value = c[field]?.trim()
+            if (value) spec[field] = value
+          }
+          requireValue(spec.model || !(spec.provider || spec.reasoningEffort),
+            'Member default sets a provider or reasoning effort without a model')
+          const fallbacks = byAgent.get(c.agent).agentSpec?.fallbackModels
+          if (fallbacks?.length) spec.fallbackModels = fallbacks
+          defaults.push({ agent: c.agent, agentSpec: spec })
+        }
+      }
       // Every actually-effective route (including a preset the user kept) must
       // resolve before any worker starts. The host injects the catalog check.
-      if (this.validateRoutes) await this.validateRoutes(tickets)
-      requireValue(run.db.approve(tickets, { maxWorkers }), 'This run is not waiting for approval')
+      if (this.validateRoutes) await this.validateRoutes([
+        ...tickets, ...defaults.map((m) => ({ id: '成员默认 ' + (m.agent || '默认成员'), agentSpec: m.agentSpec })),
+      ])
+      requireValue(run.db.approve(tickets, { maxWorkers, memberDefaults: defaults }), 'This run is not waiting for approval')
       run.limit = run.db.workerLimit()
       const after = ledgerDigest(run.db)
       run.trust = { ...run.trust, mode: after.mode, approval: after.approval, approved: true }
       run.haltError = ''
       this._drainOutbox(run)
+    })
+    this._wake(run)
+    return this._snapshot(run)
+  }
+
+  // Owner-only dashboard action; not exposed as a captain or worker tool.
+  async supersede(file, choice) {
+    const run = this.runs.get(file)
+    requireValue(run, 'Open the captain conversation of this run first')
+    await serial(run, async () => {
+      this._checkLedger(run)
+      this._checkPolicy(run)
+      const m = run.db.meta(), old = run.db.get(choice.id), next = run.db.get(choice.replacementId)
+      requireValue(m.mode === 'active' && !run.haltError, 'Run is not active')
+      requireValue(old?.status === 'NEEDS_ATTENTION' && old.attempt === choice.attempt &&
+        !run.work.has(old.id) && !run.integration, 'Ticket or run changed; refresh before replacing it')
+      requireValue(next?.status === 'INTEGRATED' && next.landedSha === choice.replacementSha &&
+        m.tipSha === choice.tipSha, 'Integrated candidate changed; refresh before replacing it')
+      const tip = await this._trustedTip(run)
+      requireValue(await git.isAncestor(m.repo, next.landedSha, tip), 'Replacement is not in the integrated candidate')
+      for (const id of old.dependsOn) {
+        const parent = run.db.get(id)
+        requireValue(parent?.status === 'INTEGRATED' &&
+          await git.isAncestor(m.repo, parent.landedSha, next.landedSha),
+        'Replacement does not cover integrated prerequisite ' + id)
+      }
+      requireValue(run.db.supersede(old.id, choice),
+        'Only a failed leaf can be superseded by a later integrated ticket covering its checks')
     })
     this._wake(run)
     return this._snapshot(run)
@@ -1756,7 +1851,7 @@ export class Coordinator {
     if (
       endMode(m.manifest) &&
       rows.length &&
-      rows.every((t) => t.status === 'INTEGRATED') &&
+      run.db.allResolved() &&
       !run.db.finalVerified(m.tipSha)
     ) {
       if (run.integration) return
@@ -1999,7 +2094,7 @@ export class Coordinator {
           childId: row.childId,
           lease: row.lease,
         }),
-        { flag: 'wx', mode: 0o600 },
+        { flag: 'wx', mode: 0o600, flush: true },
       )
       job.ctrl.signal.throwIfAborted()
       const dispatch = dispatchIdentity(m.runId, row)
@@ -2112,10 +2207,8 @@ export class Coordinator {
       // A malformed repair preset must not stop the repair; keep the old owner.
       return fallback
     }
-    // The first debugger ticket in plan order the user chose a route for. A
-    // ticket approved on the host default froze no route fields (or no
-    // agentSpec at all), and the repair then uses the host default too.
-    const chosen = approvedTickets(run.db).find((t) => t.agent === repairAgent)
+    // Use the approved debugger default, never a one-off ticket override.
+    const chosen = approvedMembers(run.db).get(repairAgent)
     if (chosen) {
       for (const field of ['provider', 'model', 'reasoningEffort']) {
         if (chosen.agentSpec?.[field]) spec[field] = chosen.agentSpec[field]

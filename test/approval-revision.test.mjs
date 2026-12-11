@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { Coordinator } from '../src/coordinator.mjs'
-import { RunCatalog, mountApproval, mountDashboard } from '../src/dashboard.mjs'
+import { RunCatalog, mountApproval, mountDashboard, resetProviderCache } from '../src/dashboard.mjs'
 import { RunStore, normalizeAppend, normalizeManifest, readIntegrity } from '../src/store.mjs'
 
 // R1: the plan revision binds approval to the presets the user reviewed, and the
@@ -251,3 +251,69 @@ test('RunStore.integrity() and the dashboard use one shared integrity read', (t)
     db.close()
   }
 })
+
+test('one role can approve different ticket routes without leaking an override into later tickets or repairs',
+  { timeout: limit(90000) }, async (t) => {
+    const cwd = await repo(t)
+    const catalog = new RunCatalog()
+    const agents = { debugger: { instructions: 'Investigate the issue.', provider: 'acme', model: 'fast-1' } }
+    const launches = []
+    const co = new Coordinator({
+      requireApproval: true, agents,
+      rememberRun: (...args) => catalog.remember(...args),
+      launch: async (options) => {
+        launches.push(options)
+        return { dispose: async () => {}, result: new Promise(() => {}) }
+      },
+    })
+    // Other tests in this file use the same provider ID with a smaller catalog.
+    resetProviderCache()
+    t.after(resetProviderCache)
+    const q = { cwd, parentId: 'captain', runId: 'ticket-routes' }
+    const entry = (id, depends_on = []) => ({ id, title: id, depends_on, agent: 'debugger' })
+    const llm = {
+      listProviders: () => [{ id: 'acme', name: 'Acme' }],
+      async listModels() { return ['fast-1', 'deep-2', 'alternate'].map((id) => ({ id, name: id })) },
+      async resolveModelInfo(_provider, model) {
+        return { reasoning: { efforts: model === 'fast-1' ? [] : [{ id: 'high', name: 'High' }] } }
+      },
+    }
+    try {
+      await co.start({ ...q, manifest: { spec_id: 'ticket-routes', max_workers: 1,
+        tickets: [entry('A'), entry('B', ['A']), entry('C', ['A'])] } })
+      const { board, post } = handlers(catalog, co, () => llm)
+      const { selected } = await board()
+      const role = { agent: 'debugger', provider: 'acme', model: 'fast-1', reasoningEffort: '' }
+      const body = { key: selected.key, action: 'approve', revision: selected.revision,
+        choices: [
+          { id: 'A', ...role, model: 'deep-2', reasoningEffort: 'high' },
+          { id: 'B', ...role, model: 'alternate', reasoningEffort: 'high' },
+          { id: 'C', ...role },
+        ], memberDefaults: [role],
+      }
+      const duplicate = await post({ ...body, memberDefaults: [role, role] })
+      assert.equal(duplicate.status, 409, await duplicate.text())
+      const invalid = await post({ ...body, memberDefaults: [{ ...role, reasoningEffort: 'high' }] })
+      assert.equal(invalid.status, 400, await invalid.text())
+      assert.equal((await co.status(q)).mode, 'staged')
+      assert.equal(launches.length, 0)
+
+      const ok = await post(body)
+      assert.equal(ok.status, 200, await ok.text())
+      await co.add({ ...q, tickets: [entry('D', ['A'])] })
+      const run = [...co.runs.values()][0]
+      const rows = new Map(run.db.tickets().map((x) => [x.id, x]))
+      assert.deepEqual([...rows].map(([id, x]) => [id, x.agentSpec.model, x.agentSpec.reasoningEffort ?? '']),
+        [['A', 'deep-2', 'high'], ['B', 'alternate', 'high'], ['C', 'fast-1', ''], ['D', 'fast-1', '']])
+      assert.equal(co._repairOwner(run, rows.get('A')).spec.model, 'fast-1')
+      assert.equal(agents.debugger.model, 'fast-1', 'profile defaults are untouched')
+      const first = Date.now()
+      while (!launches.length && Date.now() - first < limit(4000))
+        await new Promise((r) => setTimeout(r, 25))
+      assert.deepEqual(launches.map((x) => [x.ticketId, x.agentOptions]), [
+        ['A', { provider: 'acme', model: 'deep-2', reasoningEffort: 'high' }],
+      ])
+    } finally {
+      await co.close()
+    }
+  })

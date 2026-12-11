@@ -137,7 +137,8 @@ window.__ModuleLoader__.load({
 .dtd-panel {display:grid;gap:1.2rem;max-width:50rem;color:inherit;font:inherit;line-height:1.5}
 .dtd-panel.dtd-dashboard {max-width:none;gap:.8rem;grid-template-columns:minmax(0,1fr)}
 .dtd-panel * {box-sizing:border-box}
-.dtd-panel select {background:Canvas;color:CanvasText;font:inherit;border:1px solid color-mix(in srgb,currentColor 30%,transparent);border-radius:.4rem;padding:.4rem;min-width:0;max-width:100%}
+.dtd-panel select {background:var(--dsw-alias-bg-layer-1,Canvas);color:var(--dsw-alias-text-primary,CanvasText);font:inherit;border:1px solid color-mix(in srgb,currentColor 30%,transparent);border-radius:.4rem;padding:.4rem;min-width:0;max-width:100%}
+.dtd-panel select option,.dtd-panel select optgroup {background-color:var(--dsw-alias-bg-layer-1,Canvas);color:var(--dsw-alias-text-primary,CanvasText)}
 .dtd-dashboard {margin:1rem 0;overflow-wrap:anywhere}
 .dtd-dashboard progress {width:100%;height:.7rem;accent-color:#337cbd}
 .dtd-counts {display:flex;gap:.45rem;flex-wrap:wrap}.dtd-counts span,.dtd-badge {background:color-mix(in srgb,currentColor 7%,transparent);border-radius:.35rem;padding:.18rem .5rem;font-size:.83rem}
@@ -180,6 +181,7 @@ window.__ModuleLoader__.load({
 [data-tone=wait]>.dtd-dot,.dtd-dot[data-tone=wait] {background:var(--dtd-wait)}
 .dtd-progress [data-tone=wait]>.dtd-dot,.dtd-progress .dtd-dot[data-tone=wait],.dtd-bar [data-dag-segment=wait] {background:var(--dtd-pending)}
 [data-tone=done]>.dtd-dot,.dtd-bar [data-dag-segment=done],.dtd-dot[data-tone=done] {background:var(--dtd-done)}
+.dtd-bar [data-dag-segment=superseded],.dtd-dot[data-tone=superseded] {background:var(--dtd-pending)}
 [data-tone=blocked]>.dtd-dot,.dtd-bar [data-dag-segment=blocked],.dtd-dot[data-tone=blocked] {background:var(--dtd-blocked)}
 .dtd-badge.wait {background:color-mix(in srgb,var(--dtd-wait) 24%,transparent)}.dtd-progress .dtd-badge.wait {background:color-mix(in srgb,var(--dtd-pending) 24%,transparent)}.dtd-badge.blocked {background:color-mix(in srgb,var(--dtd-blocked) 24%,transparent)}
 .dtd-badge.warn {background:color-mix(in srgb,var(--dtd-wait) 24%,transparent)}
@@ -262,16 +264,23 @@ window.__ModuleLoader__.load({
 .dtd-review-title {display:flex;align-items:center;justify-content:space-between;gap:.6rem}
 .dtd-panel .dtd-review-title h3 {font-size:1.4rem;font-weight:700}
 .dtd-pill {border:1px solid var(--dtd-wait);color:var(--dtd-wait);border-radius:99px;padding:.1rem .75rem;font-size:.85rem;white-space:nowrap}
-.dtd-member-head,.dtd-member {display:grid;grid-template-columns:1.1rem 2rem minmax(0,1fr) minmax(0,auto) 7.5rem 6rem;align-items:center;gap:.5rem}
-.dtd-member-tasks {justify-self:start;max-width:100%;padding:.12rem .5rem;border-radius:.35rem;background:color-mix(in srgb,currentColor 10%,transparent);font-size:.8rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.dtd-member-captain-model {grid-column:5 / 7;font-size:.84rem;opacity:.8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dtd-members-block {padding:0;gap:0;container-type:inline-size}
+.dtd-member-head,.dtd-member,.dtd-ticket-route {display:grid;grid-template-columns:minmax(12rem,1.65fr) minmax(8.5rem,1.05fr) minmax(7rem,10.8rem) minmax(5.2rem,6.2rem);align-items:center;gap:.5rem;padding:.5rem .75rem;position:relative}
+.dtd-member-head {background:color-mix(in srgb,currentColor 4%,transparent);border-bottom:1px solid var(--dtd-line);border-radius:.75rem .75rem 0 0}
+.dtd-member-head h4 {margin:0;font-size:.86rem;font-weight:700}.dtd-member-head h4 small {font-weight:400;font-size:.78rem}
+.dtd-member-id {display:flex;align-items:center;gap:.5rem;min-width:0}
+.dtd-check-pad {display:inline-block;width:1.05rem;flex:none}
+.dtd-member-tasks {justify-self:start;max-width:100%;padding:.14rem .5rem;border-radius:.38rem;background:color-mix(in srgb,currentColor 8%,transparent);border:1px solid color-mix(in srgb,var(--dtd-line) 75%,transparent);font-size:.78rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dtd-member-captain-model {grid-column:3 / 5;font-family:ui-monospace,monospace;font-size:.8rem;opacity:.75;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dtd-member-tip {margin:0;padding:.4rem .75rem;font-size:.78rem;background:color-mix(in srgb,currentColor 2.5%,transparent);border-top:1px solid color-mix(in srgb,var(--dtd-line) 70%,transparent)}
+.dtd-member-notice {margin:0;padding:.38rem .75rem;font-size:.8rem;border-top:1px solid var(--dtd-line)}
+.dtd-member-group {border-top:1px solid var(--dtd-line)}
+.dtd-member:hover {background:color-mix(in srgb,currentColor 3%,transparent)}
 .dtd-map-hint {margin:.4rem 0 0;font-size:.82rem}
-.dtd-member-head h4 {grid-column:2 / 4}.dtd-member-head h4 small {font-weight:400;font-size:.8rem}
-.dtd-member {padding:.4rem 0;border-top:1px solid var(--dtd-line)}
-.dtd-member .dtd-route,.dtd-member-head .dtd-route {display:contents}
-.dtd-panel .dtd-member select,.dtd-panel .dtd-member-head select {width:100%;padding:.25rem .35rem;font-size:.84rem}
+.dtd-member .dtd-route,.dtd-member-head .dtd-route,.dtd-ticket-route .dtd-route {display:contents}
+.dtd-panel .dtd-member select,.dtd-panel .dtd-member-head select,.dtd-panel .dtd-ticket-route .dtd-route select {width:100%;padding:.25rem .35rem;font-size:.83rem}
 .dtd-model-search {position:relative;min-width:0}
-.dtd-panel .dtd-model-trigger {display:flex;align-items:center;justify-content:space-between;gap:.28rem;width:100%;text-align:left;font-size:.84rem;padding:.25rem .35rem}
+.dtd-panel .dtd-model-trigger {display:flex;align-items:center;justify-content:space-between;gap:.28rem;width:100%;text-align:left;font-size:.83rem;padding:.25rem .38rem}
 .dtd-model-trigger span:first-child {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dtd-model-popup {position:absolute;inset-inline-end:-6.5rem;top:calc(100% + .25rem);z-index:5;width:min(17rem,calc(100vw - 2rem));display:grid;gap:.35rem;padding:.4rem;border:1px solid var(--dtd-line);border-radius:.55rem;background:var(--dsw-alias-bg-layer-1,Canvas);box-shadow:0 .35rem 1.2rem #0004}
 .dtd-panel .dtd-model-popup input {width:100%;min-width:0;font-size:.84rem}
@@ -283,19 +292,59 @@ window.__ModuleLoader__.load({
 .dtd-panel .dtd-model-option:focus-visible {outline:2px solid var(--dtd-work);outline-offset:-2px}
 .dtd-member-head select {border-color:color-mix(in srgb,var(--dtd-work) 60%,transparent)}
 .dtd-member-name {display:grid;min-width:0}.dtd-member-name small {opacity:.7;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.dtd-panel .dtd-member input[type=checkbox],.dtd-panel .dtd-member-head input[type=checkbox] {width:1.05rem;height:1.05rem;margin:0;accent-color:var(--dtd-work)}
-.dtd-member-foot {display:flex;flex-wrap:wrap;align-items:center;gap:.5rem;padding-top:.3rem}.dtd-member-foot button {margin-inline-start:auto}
-.dtd-tasks {list-style:none;margin:0;padding:0;display:grid}
-.dtd-task {border-top:1px solid var(--dtd-line)}
-.dtd-panel .dtd-task-row {display:grid;grid-template-columns:auto minmax(0,1fr) auto auto;align-items:center;gap:.75rem;width:100%;border:0;border-radius:0;padding:.55rem .15rem;text-align:start;background:transparent}
-.dtd-panel .dtd-task-row:hover {background:color-mix(in srgb,currentColor 5%,transparent)}
+.dtd-panel .dtd-member input[type=checkbox],.dtd-panel .dtd-member-head input[type=checkbox] {width:1.05rem;height:1.05rem;margin:0;flex:none;accent-color:var(--dtd-work)}
+.dtd-member-col-tasks {display:flex;align-items:center;min-width:0}
+.dtd-panel .dtd-member-toggle {display:inline-flex;align-items:center;gap:.25rem;width:auto;max-width:100%;min-width:0;padding:.15rem .6rem;border-radius:999px;font-size:.8rem;font-variant-numeric:tabular-nums;background:color-mix(in srgb,currentColor 7%,transparent);border-color:var(--dtd-line);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dtd-panel .dtd-member-toggle:hover {border-color:color-mix(in srgb,currentColor 38%,transparent)}
+.dtd-member-overrides {display:grid;background:color-mix(in srgb,currentColor 2.2%,transparent);border-top:1px solid color-mix(in srgb,var(--dtd-line) 65%,transparent)}
+.dtd-ticket-item {border-top:1px solid color-mix(in srgb,var(--dtd-line) 50%,transparent)}
+.dtd-ticket-item:first-child {border-top:0}
+.dtd-ticket-route {padding:.42rem .75rem}
+.dtd-ticket-route:hover {background:color-mix(in srgb,currentColor 3%,transparent)}
+.dtd-ticket-route-main {display:flex;align-items:flex-start;gap:.38rem;min-width:0;padding-inline-start:1rem}
+.dtd-tree-elbow {width:.55rem;height:.62rem;flex:none;margin-top:.12rem;border-inline-start:1px solid color-mix(in srgb,currentColor 28%,transparent);border-bottom:1px solid color-mix(in srgb,currentColor 28%,transparent);border-end-start-radius:3px}
+.dtd-chip-sm {min-width:1.45rem;height:1.3rem;padding:0 .32rem;font-family:ui-monospace,monospace;font-size:.75rem;font-weight:600;flex:none}
+.dtd-ticket-title-wrap {display:flex;flex-wrap:wrap;align-items:center;gap:.16rem .38rem;min-width:0;flex:1}
+.dtd-ticket-label {min-width:0;font-size:.83rem;line-height:1.32;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+.dtd-override-badge {display:inline-flex;align-items:center;gap:.24rem;flex:none}
+.dtd-override-dot {width:.4rem;height:.4rem;border-radius:50%;background:var(--dtd-work);flex:none}
+.dtd-panel .dtd-ticket-clear {padding:0 .12rem;border:0;background:transparent;color:var(--dtd-work);font-size:.75rem;line-height:1.2}
+.dtd-panel .dtd-ticket-clear:hover {text-decoration:underline;background:transparent}
+.dtd-ticket-meta {display:flex;align-items:center;gap:.24rem .3rem;flex-wrap:wrap;min-width:0}
+.dtd-dep-pill {display:inline-flex;align-items:center;padding:.08rem .36rem;border-radius:.32rem;background:color-mix(in srgb,currentColor 9%,transparent);border:1px solid color-mix(in srgb,var(--dtd-line) 85%,transparent);font-size:.73rem;font-variant-numeric:tabular-nums;white-space:nowrap;opacity:.88}
+.dtd-panel .dtd-files-toggle {display:inline-flex;align-items:center;gap:.2rem;padding:.08rem .36rem;border-radius:.32rem;font-family:ui-monospace,monospace;font-size:.72rem;font-variant-numeric:tabular-nums;background:color-mix(in srgb,currentColor 4%,transparent);border-color:color-mix(in srgb,var(--dtd-line) 80%,transparent);white-space:nowrap}
+.dtd-panel .dtd-files-toggle:hover,.dtd-panel .dtd-files-toggle[aria-expanded=true] {border-color:color-mix(in srgb,currentColor 38%,transparent)}
+.dtd-panel .dtd-reassign {width:auto;field-sizing:content;max-width:6.2rem;min-width:0;padding:.08rem .22rem;font-size:.75rem;background:var(--dsw-alias-bg-layer-1,Canvas);border-color:transparent;opacity:.86}
+.dtd-panel .dtd-reassign:hover,.dtd-panel .dtd-reassign:focus {border-color:var(--dtd-line);background:var(--dsw-alias-bg-layer-2,Canvas);opacity:1}
+.dtd-panel .dtd-ticket-route[data-model-overridden=false] .dtd-model-trigger {opacity:.72;border-color:color-mix(in srgb,var(--dtd-line) 75%,transparent);background:color-mix(in srgb,currentColor 2%,transparent)}
+.dtd-panel .dtd-ticket-route[data-effort-overridden=false] .dtd-route select {opacity:.78;border-color:color-mix(in srgb,var(--dtd-line) 75%,transparent);background:var(--dsw-alias-bg-layer-1,Canvas)}
+.dtd-panel .dtd-ticket-route[data-model-overridden=false] .dtd-model-trigger:hover,.dtd-panel .dtd-ticket-route[data-effort-overridden=false] .dtd-route select:hover,.dtd-panel .dtd-ticket-route[data-model-overridden=false] .dtd-model-trigger:focus-visible,.dtd-panel .dtd-ticket-route[data-effort-overridden=false] .dtd-route select:focus {opacity:1}
+.dtd-panel .dtd-ticket-route[data-model-overridden=true] .dtd-model-trigger {opacity:1;border-color:color-mix(in srgb,var(--dtd-work) 65%,transparent);background:color-mix(in srgb,var(--dtd-work) 8%,transparent)}
+.dtd-panel .dtd-ticket-route[data-effort-overridden=true] .dtd-route select {opacity:1;border-color:color-mix(in srgb,var(--dtd-work) 65%,transparent);background:var(--dsw-alias-bg-layer-2,Canvas)}
+.dtd-ticket-route > small {grid-column:1 / -1;padding-inline-start:2.1rem}
+.dtd-ticket-files {padding:0 .75rem .45rem 2.75rem}
+.dtd-ticket-files-box {display:flex;flex-wrap:wrap;align-items:center;gap:.35rem .45rem;padding:.38rem .6rem;border-radius:.45rem;background:color-mix(in srgb,currentColor 4%,transparent);border:1px solid color-mix(in srgb,var(--dtd-line) 75%,transparent);font-size:.78rem}
+.dtd-file-chip {font-family:ui-monospace,monospace;font-size:.75rem;padding:.08rem .38rem;border-radius:.3rem;background:color-mix(in srgb,currentColor 8%,transparent);overflow-wrap:anywhere}
+.dtd-member .dtd-model-search,.dtd-member-head .dtd-model-search,.dtd-ticket-route .dtd-model-search {position:static}
+.dtd-member .dtd-model-popup,.dtd-member-head .dtd-model-popup,.dtd-ticket-route .dtd-model-popup {inset-inline-end:.9rem;width:min(17rem,calc(100% - 1.8rem))}
+@container (max-width:36rem) {
+  .dtd-member-head,.dtd-member,.dtd-ticket-route {grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);gap:.35rem .45rem;padding:.48rem .65rem}
+  .dtd-member-head-tasks {display:none}
+  .dtd-member-head .dtd-member-id {grid-column:1 / -1}
+  .dtd-member-col-tasks {justify-content:flex-end}
+  .dtd-member-captain-model {grid-column:1 / -1;padding-inline-start:1.6rem}
+  .dtd-ticket-route-main {grid-column:1 / -1;padding-inline-start:.55rem}
+  .dtd-ticket-meta {grid-column:1 / -1;padding-inline-start:1.65rem}
+  .dtd-ticket-route > small {padding-inline-start:1.65rem}
+  .dtd-ticket-files {padding:0 .65rem .48rem 1.65rem}
+  .dtd-member .dtd-model-popup,.dtd-member-head .dtd-model-popup,.dtd-ticket-route .dtd-model-popup {inset-inline-end:.65rem;width:min(17rem,calc(100% - 1.3rem))}
+}
+.dtd-member-foot {display:flex;flex-wrap:wrap;align-items:center;gap:.5rem;padding:.5rem .9rem;border-top:1px solid var(--dtd-line)}.dtd-member-foot button {margin-inline-start:auto}
 .dtd-chip {display:inline-grid;place-items:center;min-width:1.75rem;height:1.6rem;padding:0 .3rem;border-radius:.35rem;background:color-mix(in srgb,currentColor 14%,transparent);font-weight:700;font-size:.84rem}
 .dtd-task-title {font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dtd-checks {list-style:none;margin:0;padding:0;display:grid}
 .dtd-check {display:flex;flex-wrap:wrap;align-items:center;gap:.4rem .75rem;border-top:1px solid var(--dtd-line);padding:.5rem .15rem}
 .dtd-check-cmd {flex-basis:100%;font-family:ui-monospace,monospace;font-size:.84rem;white-space:pre-wrap;word-break:break-all}
-.dtd-chevron {opacity:.6;font-size:1.15rem;line-height:1;transition:transform .15s}.dtd-task-row[aria-expanded=true] .dtd-chevron {transform:rotate(90deg)}
-.dtd-task-edit {padding:.1rem .15rem .75rem 2.5rem}.dtd-task-edit select {width:100%}
 .dtd-panel .dtd-node.dtd-node-compact {padding:.55rem .7rem;border-radius:.6rem;gap:.3rem;background:color-mix(in srgb,currentColor 4%,var(--dsw-alias-bg-layer-1,Canvas))}
 .dtd-node-compact .dtd-node-head small {font-size:.88em}
 .dtd-node-compact .dtd-node-title {opacity:.8}
@@ -767,7 +816,7 @@ window.__ModuleLoader__.load({
     // Options come from the host model catalog. A saved route the catalog no
     // longer lists stays selectable so opening the form never drops it.
     // bare: only the two controls, for table rows whose header names the columns.
-    function ModelPicker({ agent, catalog, modify, label, bare = false, searchable = false, disabled = false, emptyLabel = '宿主默认' }) {
+    function ModelPicker({ agent, catalog, modify, label, bare = false, searchable = false, disabled = false, emptyLabel = '宿主默认', effortLabel = '推理强度', preserveEffort = false }) {
       const name = label || agent.id || '未命名'
       const providers = catalog?.providers ?? []
       const current = routeKey(agent.provider, agent.model)
@@ -775,7 +824,10 @@ window.__ModuleLoader__.load({
       const efforts = known?.efforts ?? []
       const selectModel = (value) => modify((a) => {
         const [provider, model] = value ? JSON.parse(value) : ['', '']
-        Object.assign(a, { provider, model, reasoningEffort: '' })
+        if (preserveEffort && a.provider === provider && a.model === model) return
+        const nextEfforts = providers.find((p) => p.id === provider)?.models.find((m) => m.id === model)?.efforts ?? []
+        const reasoningEffort = preserveEffort && nextEfforts.some((e) => e.id === a.reasoningEffort) ? a.reasoningEffort : ''
+        Object.assign(a, { provider, model, reasoningEffort })
       })
       const modelSelect = searchable ? h(SearchableModelSelect, {
         label: name + ' 的模型', catalog, current, disabled, onSelect: selectModel, emptyLabel,
@@ -804,7 +856,7 @@ window.__ModuleLoader__.load({
       const effortSelect = h(
         'select',
         {
-          'aria-label': name + ' 的推理强度',
+          'aria-label': name + ' 的' + effortLabel,
           value: agent.reasoningEffort,
           disabled: disabled || (!efforts.length && !agent.reasoningEffort),
           onChange: (e) =>
@@ -823,7 +875,7 @@ window.__ModuleLoader__.load({
         'div',
         { className: 'dtd-grid' },
         h('label', null, h('span', null, '模型'), modelSelect),
-        h('label', null, h('span', null, '推理强度'), effortSelect),
+        h('label', null, h('span', null, effortLabel), effortSelect),
       )
     }
 
@@ -1481,6 +1533,9 @@ window.__ModuleLoader__.load({
       const missing = ticket.dependsOn.filter((id) => byId.get(id)?.status !== 'INTEGRATED')
       let [label, tone] = states[ticket.status] ?? [ticket.status, 'neutral']
       let glyph = ticket.status === 'CANCELLED' ? 'cancelled' : tone
+      if (run.supersessions?.[ticket.id]) label = '已由后续工单替代'
+      if (isSafetyHalted(run) && ['PENDING', 'RUNNING', 'SUBMITTED', 'PUBLISHING'].includes(ticket.status))
+        return { label: ticket.status === 'PENDING' ? '停止派工' : '待核对状态', tone: 'wait', glyph: 'wait', missing }
       if (ticket.status === 'PENDING') {
         tone = 'wait'
         glyph = 'wait'
@@ -1524,11 +1579,12 @@ window.__ModuleLoader__.load({
     }
 
     const isSafetyHalted = (run) => run.mode === 'active' && !run.complete && run.halted === true
+    const isHaltUnsaved = (run) => isSafetyHalted(run) && run.diagnostic?.includes('ledger write failed:')
 
     function runMode(run) {
       if (run.available === false) return '记录不可读取'
       if (run.complete) return '已完成'
-      if (isSafetyHalted(run)) return '已停住'
+      if (isSafetyHalted(run)) return isHaltUnsaved(run) ? '已停住 · 状态未保存' : '已停住'
       if (run.mode === 'active' && run.counts?.NEEDS_ATTENTION > 0) return '运行中 · 有待处理工单'
       if (run.mode === 'active' && run.finalPhase) return run.finalPhase.stage === 'bisect' ? '二分定位中' : '最终验收中'
       return modes[run.mode] ?? run.mode
@@ -1790,16 +1846,20 @@ window.__ModuleLoader__.load({
       const memberOf = (t) => ({ name: memberName(t.agent, presets), color: memberColor(memberIds, t.agent ?? '') })
       const counts = run.counts
       const complete = counts.INTEGRATED ?? 0
+      const superseded = countSuperseded(run)
+      const resolved = complete + superseded
       const count = (s) => counts[s] ?? 0
       const attention = count('NEEDS_ATTENTION')
-      const finalStage = run.mode === 'active' && !run.complete ? run.finalPhase?.stage : null
-      const badgeTone = isSafetyHalted(run) ? 'warn' : attention > 0 ? 'blocked' : finalStage === 'bisect' ? 'warn' : finalStage === 'final' ? 'work' : 'neutral'
-      const awaitingFinal = run.tickets.length > 0 && complete === run.tickets.length && !run.complete && Boolean(run.finalPhase)
+      const halted = isSafetyHalted(run)
+      const finalStage = run.mode === 'active' && !run.complete && !halted ? run.finalPhase?.stage : null
+      const badgeTone = halted ? 'warn' : attention > 0 ? 'blocked' : finalStage === 'bisect' ? 'warn' : finalStage === 'final' ? 'work' : 'neutral'
+      const awaitingFinal = run.tickets.length > 0 && resolved === run.tickets.length && !run.complete && !halted && Boolean(run.finalPhase)
       const groups = [
         ['done', '已集成', complete],
         ['work', '进行中', rows.filter((r) => r.view.tone === 'work').length],
         ['wait', '等待', rows.filter((r) => r.view.tone === 'wait').length],
         ['blocked', '需要处理', attention],
+        ['superseded', '已替代', superseded],
         ['neutral', '已取消', count('CANCELLED')],
       ]
       const visible = rows.filter(
@@ -1881,6 +1941,7 @@ window.__ModuleLoader__.load({
           open,
           captain: run.captain,
           ownerOf: memberOf,
+          supersessions: run.supersessions,
         })
       const listBlock = h(
         'section',
@@ -1918,7 +1979,7 @@ window.__ModuleLoader__.load({
               'div',
               { className: 'dtd-elapsed' },
               h('span', { className: 'dtd-hint' }, '累计用时'),
-              h(ElapsedTime, { timing: run.timing, receivedAt: run.receivedAt }),
+              h(ElapsedTime, { timing: halted ? { ...run.timing, runningSince: null } : run.timing, receivedAt: run.receivedAt }),
               run.mode === 'paused' && !run.complete && h('span', { className: 'dtd-hint' }, '已暂停'),
               h(
                 'details',
@@ -1937,8 +1998,8 @@ window.__ModuleLoader__.load({
           h('progress', {
             className: 'dtd-sr',
             max: run.total || 1,
-            value: complete,
-            'aria-label': '已集成工单',
+            value: resolved,
+            'aria-label': superseded ? '已处理工单' : '已集成工单',
           }),
           h(
             'div',
@@ -1953,7 +2014,7 @@ window.__ModuleLoader__.load({
             'div',
             { className: 'dtd-legend', 'data-dag-legend': '' },
             ...groups
-              .filter(([tone, , n]) => tone !== 'neutral' || n > 0)
+              .filter(([tone, , n]) => !['neutral', 'superseded'].includes(tone) || n > 0)
               .map(([tone, title, n]) =>
                 h(
                   'span',
@@ -1964,7 +2025,7 @@ window.__ModuleLoader__.load({
               ),
           ),
           awaitingFinal &&
-            h('p', { className: 'dtd-awaiting-final', 'data-dag-awaiting-final': '' }, '工单已全部集成，等待最终验收通过后完成'),
+            h('p', { className: 'dtd-awaiting-final', 'data-dag-awaiting-final': '' }, superseded ? '工单已收齐，等待最终验收通过后完成' : '工单已全部集成，等待最终验收通过后完成'),
           h('p', { className: 'dtd-hint', 'data-dag-integration': '' }, integrationText(run.integration)),
           run.finalPhase && h(FinalPhaseBanner, { phase: run.finalPhase, serverNow: run.now, receivedAt: run.receivedAt }),
           run.complete &&
@@ -2078,7 +2139,7 @@ window.__ModuleLoader__.load({
 
     // Each node card names its ID, owner and task; ownerOf(ticket) returns the
     // owner's { name, color }. compact (plan review) has no focus or detail card.
-    function DependencyMap({ rows, hovered, setHovered, selected, setSelected, open, captain, compact = false, ownerOf }) {
+    function DependencyMap({ rows, hovered, setHovered, selected, setSelected, open, captain, compact = false, ownerOf, supersessions }) {
       // The map area's width, measured after layout and on every resize.
       const [available, setAvailable] = useState(null)
       const frame = useRef(null)
@@ -2254,7 +2315,7 @@ window.__ModuleLoader__.load({
             }),
           ),
         ),
-        h(TicketDetail, { ...focus, tickets, open, member: ownerOf(focus.ticket) }),
+        h(TicketDetail, { ...focus, tickets, open, member: ownerOf(focus.ticket), supersession: supersessions?.[focus.ticket.id] }),
       )
     }
 
@@ -2349,7 +2410,7 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function TicketDetail({ ticket, view, tickets, open, member }) {
+    function TicketDetail({ ticket, view, tickets, open, member, supersession }) {
       const downstream = tickets.filter((t) => t.dependsOn.includes(ticket.id)).map((t) => t.id)
       const chat = chatButton(ticket, open)
       const life = ticket.workerLifecycle
@@ -2376,6 +2437,7 @@ window.__ModuleLoader__.load({
           h('span', { className: 'dtd-badge ' + view.tone }, view.label),
         ),
         h('p', null, upstream),
+        supersession && h('p', null, '替代工单：' + supersession.replacementId + ' · ' + supersession.reason),
         h(DispatchEvidence, { ticket }),
         ticket.agent &&
           h('p', { className: 'dtd-hint' }, memberTag(member), ' · ' +
@@ -2660,12 +2722,12 @@ window.__ModuleLoader__.load({
         h(
           'select',
           {
-            'aria-label': '批量修改推理强度',
+            'aria-label': '批量修改思考强度',
             value: bulk?.effortSet ? bulk.reasoningEffort : '__pick',
             disabled: disabled || !efforts.length,
             onChange: (e) => e.target.value !== '__pick' && onEffort(e.target.value),
           },
-          h('option', { value: '__pick', disabled: true }, '推理强度'),
+          h('option', { value: '__pick', disabled: true }, '思考强度'),
           h('option', { value: '' }, '模型默认'),
           ...efforts.map((x) => h('option', { key: x.id, value: x.id }, x.name)),
         ),
@@ -2696,8 +2758,7 @@ window.__ModuleLoader__.load({
         .join(' ')
 
     // A staged run waits for the user. Members are the presets that own tasks:
-    // each member's model applies to all of its tasks; a task row expands to
-    // change its owner. Approve starts dispatch; discard cancels the plan.
+    // each member supplies defaults; work orders may override them independently. Approve starts dispatch; discard cancels the plan.
     function PlanReview({ run, refresh }) {
       const [owners, setOwners] = useState(null)
       const [routes, setRoutes] = useState(null)
@@ -2720,6 +2781,21 @@ window.__ModuleLoader__.load({
       // enables approval again after the user reconfirms the current plan.
       const [pinnedRevision, setPinnedRevision] = useState(run.revision)
       const [pinnedIds, setPinnedIds] = useState(() => run.tickets.map((t) => t.id))
+      const [collapsedMembers, setCollapsedMembers] = useState(() => new Set())
+      const [ticketRoutes, setTicketRoutes] = useState(() => new Map())
+      const [effortNotice, setEffortNotice] = useState('')
+      const isMemberOpen = (id) => !(typeof collapsedMembers?.has === 'function' && collapsedMembers.has(id))
+      const toggleMemberGroup = (id) => setCollapsedMembers((old) => {
+        const next = new Set(typeof old?.has === 'function' ? old : [])
+        if (!next.delete(id)) next.add(id)
+        return next
+      })
+      const openMemberGroup = (id) => setCollapsedMembers((old) => {
+        if (typeof old?.has !== 'function' || !old.has(id)) return old
+        const next = new Set(old)
+        next.delete(id)
+        return next
+      })
       const models = catalog?.error ? null : catalog
       const presets = run.presets ?? []
       const presetOf = (id) => presets.find((p) => p.id === id)
@@ -2739,7 +2815,36 @@ window.__ModuleLoader__.load({
       )
       const currentRoutes = routes ?? plannedRoutes
       const routeOf = (id) => currentRoutes[id] ?? routeFields(presetOf(id))
-      const owned = (id) => run.tickets.filter((t) => currentOwners[t.id] === id).map((t) => t.id)
+      const owned = (id) => run.tickets.filter((t) => currentOwners[t.id] === id)
+      const ticketEdit = (t) => {
+        const edit = ticketRoutes.get(t.id)
+        return edit?.owner === currentOwners[t.id] ? edit.fields : null
+      }
+      const ticketRoute = (t) => {
+        const fields = ticketEdit(t)
+        const route = { ...routeOf(currentOwners[t.id]), ...fields }
+        const known = models?.providers?.find((p) => p.id === route.provider)?.models.find((m) => m.id === route.model)
+        const incompatible = Boolean(fields && route.reasoningEffort &&
+          (!route.model || (known && !known.efforts.some((e) => e.id === route.reasoningEffort))))
+        return { route: incompatible ? { ...route, reasoningEffort: '' } : route, incompatible }
+      }
+      const dropTicketRoute = (id) => setTicketRoutes((old) => {
+        const next = new Map(old)
+        next.delete(id)
+        return next
+      })
+      const changeTicketRoute = (t, fn) => {
+        const owner = currentOwners[t.id]
+        const before = ticketRoute(t).route
+        const next = { ...before }
+        fn(next)
+        const modelChanged = next.provider !== before.provider || next.model !== before.model
+        if (!modelChanged && next.reasoningEffort === before.reasoningEffort) return
+        const fields = modelChanged ? next : { ...ticketEdit(t), reasoningEffort: next.reasoningEffort }
+        setTicketRoutes((old) => new Map(old).set(t.id, { owner, fields }))
+        setEffortNotice(modelChanged && before.reasoningEffort && !next.reasoningEffort
+          ? t.id + '：新模型不支持原思考强度，已设为模型默认。' : '')
+      }
       const memberIds = [...presets.map((p) => p.id), ...allIds.filter((id) => id && !presetOf(id)), ''].filter(
         (id) => owned(id).length,
       )
@@ -2757,7 +2862,7 @@ window.__ModuleLoader__.load({
         users: run.tickets.filter((t) => (t.verify ?? []).includes(id)).map((t) => t.id),
       }))
       const unchecked = run.tickets.filter((t) => !(t.verify ?? []).length).map((t) => t.id)
-      const changed = owners !== null || routes !== null
+      const changed = owners !== null || routes !== null || ticketRoutes.size > 0
       // A poll replaced the plan under review. Name the ticket difference when
       // it is cheap to compute; a change from preset or check edits has none.
       const planChanged = pinnedRevision !== run.revision
@@ -2785,13 +2890,15 @@ window.__ModuleLoader__.load({
           return next
         })
       // A member row changes only that member.
-      const changeRoute = (id, fn) =>
-        setRoutes((old) => {
-          const next = structuredClone(old ?? plannedRoutes)
-          next[id] = { ...(next[id] ?? routeFields(presetOf(id))) }
-          fn(next[id])
-          return next
-        })
+      const changeRoute = (id, fn) => {
+        const before = routeOf(id)
+        const next = { ...before }
+        fn(next)
+        setRoutes((old) => ({ ...(old ?? plannedRoutes), [id]: next }))
+        setEffortNotice(before.reasoningEffort && !next.reasoningEffort &&
+          (before.provider !== next.provider || before.model !== next.model)
+          ? nameOf(id) + '：新模型不支持原思考强度，已设为模型默认。' : '')
+      }
       // The header picker writes to every checked member.
       const changeChecked = (fn) =>
         setRoutes((old) => {
@@ -2874,13 +2981,15 @@ window.__ModuleLoader__.load({
           setError('同时运行工单数须为 1 到 32 之间的整数。')
           return
         }
+        const overrideOwners = new Set(run.tickets.filter(ticketEdit).map((t) => currentOwners[t.id]))
         send({
           action: 'approve',
           // Echo the plan version the user started reviewing, not the latest
           // polled one; the host refuses a different version with a 409 so
           // nothing unseen is started.
           revision: pinnedRevision,
-          choices: run.tickets.map((t) => ({ id: t.id, agent: currentOwners[t.id], ...routeOf(currentOwners[t.id]) })),
+          choices: run.tickets.map((t) => ({ id: t.id, agent: currentOwners[t.id], ...ticketRoute(t).route })),
+          ...(overrideOwners.size && { memberDefaults: [...overrideOwners].map((agent) => ({ agent, ...routeOf(agent) })) }),
           ...(currentWorkers !== plannedWorkers && { maxWorkers: n }),
         })
       }
@@ -2955,62 +3064,167 @@ window.__ModuleLoader__.load({
         ...catalogNotice(catalog, reloadCatalog, '仍可保留预设里的模型。'),
         h(
           'section',
-          { className: 'dtd-block', 'aria-label': '成员与模型' },
+          { className: 'dtd-block dtd-members-block', 'aria-label': '成员与模型' },
           h(
             'div',
             { className: 'dtd-member-head' },
-            h('input', {
-              type: 'checkbox',
-              'aria-label': '全选成员',
-              checked: allChecked,
-              disabled: busy,
-              onChange: (e) => setChecked(e.target.checked ? new Set(memberIds) : new Set()),
-            }),
-            h('h4', null, '成员', checked.size > 0 && h('small', { className: 'dtd-hint' }, ' 已选 ' + checked.size)),
-            h('span', { className: 'dtd-hint' }, '负责任务'),
+            h(
+              'div',
+              { className: 'dtd-member-id' },
+              h('input', {
+                type: 'checkbox',
+                'aria-label': '全选成员',
+                checked: allChecked,
+                disabled: busy,
+                onChange: (e) => setChecked(e.target.checked ? new Set(memberIds) : new Set()),
+              }),
+              h('h4', null, '成员', checked.size > 0 && h('small', { className: 'dtd-hint' }, ' 已选 ' + checked.size)),
+            ),
+            h('span', { className: 'dtd-hint dtd-member-head-tasks' }, '任务与依赖'),
             checked.size > 0
               ? h(BulkPicker, { bulk, catalog: models, disabled: busy, onModel: bulkModel, onEffort: bulkEffort })
-              : [h('span', { key: 'm', className: 'dtd-hint' }, '模型'), h('span', { key: 'e', className: 'dtd-hint' }, '推理强度')],
+              : [h('span', { key: 'm', className: 'dtd-hint' }, '模型'), h('span', { key: 'e', className: 'dtd-hint' }, '思考强度')],
           ),
           // The captain leads the list; its model is the conversation's and cannot change here.
           h(
             'div',
             { key: 'captain', className: 'dtd-member', 'data-dag-captain': '' },
-            h('span', null),
-            h(Avatar, { route: run.captain, size: 34, tag: false }),
-            h('span', { className: 'dtd-member-name' }, h('strong', null, '队长')),
-            h('span', { className: 'dtd-member-tasks' }, '拆解 · 派发 · 汇总'),
+            h(
+              'div',
+              { className: 'dtd-member-id' },
+              h('span', { className: 'dtd-check-pad', 'aria-hidden': true }),
+              h(Avatar, { route: run.captain, size: 28, tag: false }),
+              h('span', { className: 'dtd-member-name' }, h('strong', null, '队长')),
+            ),
+            h('div', { className: 'dtd-member-col-tasks' }, h('span', { className: 'dtd-member-tasks' }, '拆解 · 派发 · 汇总')),
             h(
               'span',
               { className: 'dtd-member-captain-model', title: '队长使用当前对话的模型，这里不能修改' },
               routeName(run.captain, models) || '对话未打开，模型未知',
             ),
           ),
-          ...memberIds.map((id) =>
-            h(
+          h('p', { className: 'dtd-hint dtd-member-tip' }, '模板行设置本轮默认模型与思考强度。展开后可逐张工单单独配置，也可直接改派负责人或查看预计修改文件。'),
+          effortNotice && h('p', { className: 'dtd-hint dtd-member-notice', role: 'status' }, effortNotice),
+          ...memberIds.map((id) => {
+            const tickets = owned(id)
+            const edits = tickets.filter(ticketEdit).length
+            const open = isMemberOpen(id)
+            const template = routeOf(id)
+            return h('div', { key: id || '-', className: 'dtd-member-group' }, h(
               'div',
-              { key: id || '-', className: 'dtd-member', 'data-dag-member': id },
-              h('input', {
-                type: 'checkbox',
-                'aria-label': '选择 ' + nameOf(id),
-                checked: checked.has(id),
-                disabled: busy,
-                onChange: () => toggle(id),
-              }),
-              h(Avatar, { route: routeOf(id), captain: run.captain, color: colorOf(id), size: 34 }),
-              h('span', { className: 'dtd-member-name' }, h('strong', null, nameOf(id))),
-              h('span', { className: 'dtd-member-tasks', 'data-dag-member-tasks': '' }, owned(id).join(' ')),
+              { className: 'dtd-member', 'data-dag-member': id },
+              h(
+                'div',
+                { className: 'dtd-member-id' },
+                h('input', {
+                  type: 'checkbox',
+                  'aria-label': '选择 ' + nameOf(id),
+                  checked: checked.has(id),
+                  disabled: busy,
+                  onChange: () => toggle(id),
+                }),
+                h(Avatar, { route: template, captain: run.captain, color: colorOf(id), size: 28 }),
+                h('span', { className: 'dtd-member-name' }, h('strong', null, nameOf(id))),
+              ),
+              h(
+                'div',
+                { className: 'dtd-member-col-tasks' },
+                h('button', {
+                  type: 'button', className: 'dtd-member-toggle', 'data-dag-member-tasks': '',
+                  'aria-label': (open ? '收起 ' : '展开 ') + nameOf(id) + ' 的工单', 'aria-expanded': open,
+                  title: tickets.map((t) => t.id).join('、'), onClick: () => toggleMemberGroup(id),
+                }, (open ? '▾ ' : '▸ ') + tickets.length + ' 张' + (edits ? ' · ' + edits + ' 张单独' : '')),
+              ),
               h(ModelPicker, {
-                agent: { id, ...routeOf(id) },
+                agent: { id, ...template },
                 label: nameOf(id),
                 catalog: models,
                 bare: true,
                 searchable: true,
                 disabled: busy,
+                effortLabel: '思考强度', preserveEffort: true,
                 modify: (fn) => changeRoute(id, fn),
               }),
-            ),
-          ),
+            ), open && h('div', { className: 'dtd-member-overrides', role: 'group', 'aria-label': nameOf(id) + ' 的工单' },
+              ...tickets.map((t) => {
+                const owner = currentOwners[t.id]
+                const fields = ticketEdit(t)
+                const { route, incompatible } = ticketRoute(t)
+                const modelOverridden = Boolean(fields && (route.provider !== template.provider || route.model !== template.model))
+                const effortOverridden = Boolean(fields && route.reasoningEffort !== template.reasoningEffort)
+                const files = t.files ?? []
+                const detailOpen = expanded === t.id && files.length > 0
+                return h('div', { key: t.id, className: 'dtd-ticket-item', 'data-dag-task': t.id, 'data-dag-ticket-route': t.id },
+                  h('div', {
+                    className: 'dtd-ticket-route',
+                    'data-overridden': Boolean(fields),
+                    'data-model-overridden': modelOverridden,
+                    'data-effort-overridden': effortOverridden,
+                  },
+                    h('div', { className: 'dtd-ticket-route-main' },
+                      h('span', { className: 'dtd-tree-elbow', 'aria-hidden': true }),
+                      h('span', { className: 'dtd-chip dtd-chip-sm' }, t.id),
+                      h('div', { className: 'dtd-ticket-title-wrap' },
+                        t.title && t.title !== t.id && h('span', { className: 'dtd-ticket-label', title: t.title }, t.title),
+                        appendedTag(t),
+                        fields && h('span', { className: 'dtd-override-badge' },
+                          h('span', { className: 'dtd-override-dot', 'aria-hidden': true }),
+                          button('恢复继承', () => { dropTicketRoute(t.id); setEffortNotice('') }, {
+                            className: 'dtd-ticket-clear', 'aria-label': t.id + ' 恢复继承', disabled: busy,
+                          }),
+                        ),
+                      ),
+                    ),
+                    h('div', { className: 'dtd-ticket-meta' },
+                      t.dependsOn.length > 0 && h('span', {
+                        className: 'dtd-dep-pill', 'data-dag-deps': t.id,
+                        title: '依赖 ' + t.dependsOn.join('、'),
+                      }, '等 ' + t.dependsOn.join(', ')),
+                      files.length > 0 && h('button', {
+                        type: 'button', className: 'dtd-files-toggle', 'data-dag-files-toggle': t.id,
+                        'aria-expanded': detailOpen, 'aria-label': t.id + ' 预计修改文件',
+                        onClick: () => setExpanded(detailOpen ? null : t.id),
+                      },
+                        h('svg', { width: 12, height: 12, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.4, 'aria-hidden': true },
+                          h('path', { d: 'M4 2h5l3 3v9H4V2Z' }),
+                          h('path', { d: 'M9 2v3h3' }),
+                        ),
+                        h('span', null, files.length + ' 文件'),
+                      ),
+                      h('select', {
+                        className: 'dtd-reassign',
+                        'aria-label': t.id + ' 的负责人',
+                        value: owner,
+                        disabled: busy,
+                        onChange: (e) => {
+                          const nextOwner = e.target.value
+                          dropTicketRoute(t.id)
+                          setEffortNotice('')
+                          setOwners((old) => ({ ...(old ?? plannedOwners), [t.id]: nextOwner }))
+                          openMemberGroup(nextOwner)
+                        },
+                      },
+                        ...presets.map((p) => h('option', { key: p.id, value: p.id }, p.name || p.id)),
+                        owner && !presetOf(owner) && h('option', { value: owner }, owner + '（配置中已没有）'),
+                        h('option', { value: '' }, '默认成员（不使用预设）'),
+                      ),
+                    ),
+                    h(ModelPicker, {
+                      agent: route, label: t.id, catalog: models, bare: true, searchable: true, disabled: busy,
+                      effortLabel: '思考强度', preserveEffort: true, modify: (fn) => changeTicketRoute(t, fn),
+                    }),
+                    incompatible && h('small', { className: 'dtd-hint' }, '当前模型不支持原思考强度，本次将使用模型默认。'),
+                  ),
+                  detailOpen && h('div', { className: 'dtd-ticket-files', 'data-dag-files': t.id },
+                    h('div', { className: 'dtd-ticket-files-box' },
+                      h('span', { className: 'dtd-hint' }, '预计修改文件：'),
+                      ...files.map((file) => h('code', { key: file, className: 'dtd-file-chip' }, file)),
+                    ),
+                  ),
+                )
+              }),
+            ))
+          }),
           changed &&
             h(
               'div',
@@ -3020,6 +3234,8 @@ window.__ModuleLoader__.load({
                 () => {
                   setOwners(null)
                   setRoutes(null)
+                  setTicketRoutes(new Map())
+                  setEffortNotice('')
                 },
                 { disabled: busy },
               ),
@@ -3043,62 +3259,6 @@ window.__ModuleLoader__.load({
               ),
             ),
           ),
-        h(
-          'section',
-          { className: 'dtd-block', 'aria-label': '任务与依赖' },
-          h('h4', null, '任务与依赖'),
-          h(
-            'ul',
-            { className: 'dtd-tasks' },
-            ...run.tickets.map((t) => {
-              const owner = currentOwners[t.id]
-              const open = expanded === t.id
-              return h(
-                'li',
-                { key: t.id, className: 'dtd-task', 'data-dag-task': t.id },
-                h(
-                  'button',
-                  {
-                    type: 'button',
-                    className: 'dtd-task-row',
-                    'aria-expanded': open,
-                    onClick: () => setExpanded(open ? null : t.id),
-                  },
-                  h('span', { className: 'dtd-chip' }, t.id),
-                  h('span', { className: 'dtd-task-title' }, t.title || t.id),
-                  appendedTag(t),
-                  h('span', { className: 'dtd-hint' }, nameOf(owner)),
-                  h('span', { className: 'dtd-chevron', 'aria-hidden': true }, '›'),
-                ),
-                open &&
-                  h(
-                    'div',
-                    { className: 'dtd-task-edit' },
-                    h(
-                      'label',
-                      null,
-                      h('span', null, '负责人'),
-                      h(
-                        'select',
-                        {
-                          'aria-label': t.id + ' 的负责人',
-                          value: owner,
-                          disabled: busy,
-                          onChange: (e) =>
-                            setOwners((old) => ({ ...(old ?? plannedOwners), [t.id]: e.target.value })),
-                        },
-                        ...presets.map((p) => h('option', { key: p.id, value: p.id }, p.name || p.id)),
-                        owner && !presetOf(owner) && h('option', { value: owner }, owner + '（配置中已没有）'),
-                        h('option', { value: '' }, '默认成员（不使用预设）'),
-                      ),
-                    ),
-                    (t.files ?? []).length > 0 &&
-                      h('p', { className: 'dtd-hint', 'data-dag-files': t.id }, '预计修改：' + t.files.join('、')),
-                  ),
-              )
-            }),
-          ),
-        ),
         h(
           'section',
           { className: 'dtd-block', 'aria-label': '验收命令' },
@@ -3475,7 +3635,69 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function RunWorkspace({ run, openChild }) {
+    const countSuperseded = (run) => Object.keys(run.supersessions ?? {}).length
+    const eligibleSupersessions = (tickets) => tickets.filter((t) => t.status === 'NEEDS_ATTENTION' && t.attempt > 0 &&
+      !tickets.some((child) => child.dependsOn.includes(t.id)))
+
+    function SupersedeTicket({ run, refresh, eligible }) {
+      const [id, setId] = useState('')
+      const [replacementId, setReplacement] = useState('')
+      const [reason, setReason] = useState('')
+      const [error, setError] = useState('')
+      const [busy, setBusy] = useState(false)
+      const inFlight = useRef(false)
+      const tickets = run.tickets
+      const old = eligible.find((t) => t.id === id)
+      const replacements = old ? tickets.slice(tickets.indexOf(old) + 1).filter((t) =>
+        t.status === 'INTEGRATED' && t.landedSha && (old.verify ?? []).every((c) => t.verify?.includes(c))) : []
+      const replacement = replacements.find((t) => t.id === replacementId)
+      async function submit() {
+        if (!old || !replacement || !reason.trim() || inFlight.current) return
+        inFlight.current = true
+        setBusy(true)
+        setError('')
+        try {
+          const response = await fetch('api/agent-teams.approve', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'x-dsh-agent-teams': '1' },
+            body: JSON.stringify({
+              key: run.key, action: 'supersede', id: old.id, attempt: old.attempt, replacementId,
+              replacementSha: replacement.landedSha, tipSha: run.verifiedSha, reason,
+            }),
+          })
+          if (!response.ok) {
+            const body = (await response.text()).trim()
+            let detail = body
+            try { detail = JSON.parse(body).message ?? body } catch {}
+            if (response.status === 409) refresh?.()
+            throw new Error(detail || 'HTTP ' + response.status)
+          }
+          setId('')
+          setReplacement('')
+          setReason('')
+          await withFetchTimeout(refresh?.())
+        } catch (e) { setError(e.message) }
+        finally { inFlight.current = false; setBusy(false) }
+      }
+      const option = (t) => h('option', { key: t.id, value: t.id }, t.id + ' · ' + t.title)
+      return h('details', { className: 'dtd-card', 'data-dag-supersede': '' },
+        h('summary', null, '用已集成工单替代旧失败工单'),
+        h('p', null, '只在你已核对后续工单覆盖旧工单验收范围时确认。保留旧失败与工作树；不跳过整轮验收。'),
+        h('select', { 'aria-label': '旧失败工单', value: old ? id : '', disabled: busy,
+          onChange: (e) => { setId(e.target.value); setReplacement('') } },
+          h('option', { value: '' }, '选择旧失败工单'), ...eligible.map(option)),
+        h('select', { 'aria-label': '后续已集成工单', value: replacement ? replacementId : '', disabled: busy || !old,
+          onChange: (e) => setReplacement(e.target.value) },
+          h('option', { value: '' }, '选择后续已集成工单'), ...replacements.map(option)),
+        replacement && h('p', null, '替代工单集成提交：', h('code', { title: replacement.landedSha }, replacement.landedSha.slice(0,12))),
+        h('textarea', { 'aria-label': '替代理由', maxLength: 2000, value: reason, disabled: busy,
+          onChange: (e) => setReason(e.target.value) }),
+        button('确认替代（保留旧记录）', submit, { disabled: busy || !old || !replacement || !reason.trim() }),
+        error && h('p', { role: 'alert' }, error),
+      )
+    }
+
+    function RunWorkspace({ run, openChild, refresh }) {
       const [jump, setJump] = useState(null)
       const progress = useRef(null)
       useEffect(() => {
@@ -3487,10 +3709,14 @@ window.__ModuleLoader__.load({
         }
       }, [jump])
       const openTicket = (id) => setJump((old) => ({ id, seq: (old?.seq ?? 0) + 1 }))
+      const eligible = run.mode === 'active' && run.attached !== false && run.verifiedSha
+        ? eligibleSupersessions(run.tickets) : []
       return h('div', null,
         h(RunDiagnosisCard, { diagnosis: run.runDiagnosis, tickets: run.tickets, openTicket }),
         h('div', { ref: progress },
           h(RunProgress, { key: jump?.seq ?? 0, run, openChild, initialTicket: jump?.id, openTicket })),
+        eligible.length > 0 && h(SupersedeTicket, { run, refresh, eligible,
+          key: JSON.stringify([run.verifiedSha, eligible.map((t) => [t.id,t.attempt])]) }),
       )
     }
 
@@ -3773,7 +3999,7 @@ window.__ModuleLoader__.load({
           selected.available !== false &&
           (selected.mode === 'staged'
             ? h(PlanReview, { run: selected, key: selected.key, refresh: () => refresh.current?.() })
-            : h(RunWorkspace, { run: selected, key: selected.key, openChild })),
+            : h(RunWorkspace, { run: selected, key: selected.key, openChild, refresh: () => refresh.current?.() })),
         selected?.runReview?.key && h(RunReviewGate, { run: selected, key: selected.runReview.key,
           refresh: () => refresh.current?.() }),
         data?.runs.length > 0 && !selected && !error && h('p', { role: 'status' }, '正在读取所选运行…'),

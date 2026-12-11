@@ -1,3 +1,4 @@
+import { sqliteTransaction } from './sqlite-transaction.mjs'
 import { randomUUID } from 'node:crypto'
 
 export const mailboxLimits = Object.freeze({ text: 4000, threads: 256, pending: 8, ttlMs: 900000, maxTtlMs: 3600000 })
@@ -96,15 +97,7 @@ export class TicketMailbox {
     db.exec(schema)
   }
   #transaction(work) {
-    this.#db.exec('BEGIN IMMEDIATE')
-    try {
-      const value = work()
-      this.#db.exec('COMMIT')
-      return value
-    } catch (error) {
-      this.#db.exec('ROLLBACK')
-      throw error
-    }
+    return sqliteTransaction(this.#db, work)
   }
   #get(id) {
     const row = this.#db.prepare('SELECT * FROM mailbox WHERE id=?').get(id)
