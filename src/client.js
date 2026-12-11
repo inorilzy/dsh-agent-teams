@@ -137,7 +137,8 @@ window.__ModuleLoader__.load({
 .dtd-panel {display:grid;gap:1.2rem;max-width:50rem;color:inherit;font:inherit;line-height:1.5}
 .dtd-panel.dtd-dashboard {max-width:none;gap:.8rem;grid-template-columns:minmax(0,1fr)}
 .dtd-panel * {box-sizing:border-box}
-.dtd-panel select {background:Canvas;color:CanvasText;font:inherit;border:1px solid color-mix(in srgb,currentColor 30%,transparent);border-radius:.4rem;padding:.4rem;min-width:0;max-width:100%}
+.dtd-panel select {background:var(--dsw-alias-bg-layer-1,Canvas);color:var(--dsw-alias-text-primary,CanvasText);font:inherit;border:1px solid color-mix(in srgb,currentColor 30%,transparent);border-radius:.4rem;padding:.4rem;min-width:0;max-width:100%}
+.dtd-panel select option,.dtd-panel select optgroup {background-color:var(--dsw-alias-bg-layer-1,Canvas);color:var(--dsw-alias-text-primary,CanvasText)}
 .dtd-dashboard {margin:1rem 0;overflow-wrap:anywhere}
 .dtd-dashboard progress {width:100%;height:.7rem;accent-color:#337cbd}
 .dtd-counts {display:flex;gap:.45rem;flex-wrap:wrap}.dtd-counts span,.dtd-badge {background:color-mix(in srgb,currentColor 7%,transparent);border-radius:.35rem;padding:.18rem .5rem;font-size:.83rem}
@@ -263,16 +264,23 @@ window.__ModuleLoader__.load({
 .dtd-review-title {display:flex;align-items:center;justify-content:space-between;gap:.6rem}
 .dtd-panel .dtd-review-title h3 {font-size:1.4rem;font-weight:700}
 .dtd-pill {border:1px solid var(--dtd-wait);color:var(--dtd-wait);border-radius:99px;padding:.1rem .75rem;font-size:.85rem;white-space:nowrap}
-.dtd-member-head,.dtd-member {display:grid;grid-template-columns:1.1rem 2rem minmax(2.5rem,1fr) minmax(3.4rem,.8fr) minmax(0,7.5rem) minmax(0,6rem);align-items:center;gap:.5rem}
-.dtd-member-tasks {justify-self:start;max-width:100%;padding:.12rem .5rem;border-radius:.35rem;background:color-mix(in srgb,currentColor 10%,transparent);font-size:.8rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.dtd-member-captain-model {grid-column:5 / 7;font-size:.84rem;opacity:.8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dtd-members-block {padding:0;gap:0;container-type:inline-size}
+.dtd-member-head,.dtd-member,.dtd-ticket-route {display:grid;grid-template-columns:minmax(12rem,1.65fr) minmax(8.5rem,1.05fr) minmax(7rem,10.8rem) minmax(5.2rem,6.2rem);align-items:center;gap:.5rem;padding:.5rem .75rem;position:relative}
+.dtd-member-head {background:color-mix(in srgb,currentColor 4%,transparent);border-bottom:1px solid var(--dtd-line);border-radius:.75rem .75rem 0 0}
+.dtd-member-head h4 {margin:0;font-size:.86rem;font-weight:700}.dtd-member-head h4 small {font-weight:400;font-size:.78rem}
+.dtd-member-id {display:flex;align-items:center;gap:.5rem;min-width:0}
+.dtd-check-pad {display:inline-block;width:1.05rem;flex:none}
+.dtd-member-tasks {justify-self:start;max-width:100%;padding:.14rem .5rem;border-radius:.38rem;background:color-mix(in srgb,currentColor 8%,transparent);border:1px solid color-mix(in srgb,var(--dtd-line) 75%,transparent);font-size:.78rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dtd-member-captain-model {grid-column:3 / 5;font-family:ui-monospace,monospace;font-size:.8rem;opacity:.75;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dtd-member-tip {margin:0;padding:.4rem .75rem;font-size:.78rem;background:color-mix(in srgb,currentColor 2.5%,transparent);border-top:1px solid color-mix(in srgb,var(--dtd-line) 70%,transparent)}
+.dtd-member-notice {margin:0;padding:.38rem .75rem;font-size:.8rem;border-top:1px solid var(--dtd-line)}
+.dtd-member-group {border-top:1px solid var(--dtd-line)}
+.dtd-member:hover {background:color-mix(in srgb,currentColor 3%,transparent)}
 .dtd-map-hint {margin:.4rem 0 0;font-size:.82rem}
-.dtd-member-head h4 {grid-column:2 / 4}.dtd-member-head h4 small {font-weight:400;font-size:.8rem}
-.dtd-member {padding:.4rem 0;border-top:1px solid var(--dtd-line)}
-.dtd-member .dtd-route,.dtd-member-head .dtd-route {display:contents}
-.dtd-panel .dtd-member select,.dtd-panel .dtd-member-head select {width:100%;padding:.25rem .35rem;font-size:.84rem}
+.dtd-member .dtd-route,.dtd-member-head .dtd-route,.dtd-ticket-route .dtd-route {display:contents}
+.dtd-panel .dtd-member select,.dtd-panel .dtd-member-head select,.dtd-panel .dtd-ticket-route .dtd-route select {width:100%;padding:.25rem .35rem;font-size:.83rem}
 .dtd-model-search {position:relative;min-width:0}
-.dtd-panel .dtd-model-trigger {display:flex;align-items:center;justify-content:space-between;gap:.28rem;width:100%;text-align:left;font-size:.84rem;padding:.25rem .35rem}
+.dtd-panel .dtd-model-trigger {display:flex;align-items:center;justify-content:space-between;gap:.28rem;width:100%;text-align:left;font-size:.83rem;padding:.25rem .38rem}
 .dtd-model-trigger span:first-child {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dtd-model-popup {position:absolute;inset-inline-end:-6.5rem;top:calc(100% + .25rem);z-index:5;width:min(17rem,calc(100vw - 2rem));display:grid;gap:.35rem;padding:.4rem;border:1px solid var(--dtd-line);border-radius:.55rem;background:var(--dsw-alias-bg-layer-1,Canvas);box-shadow:0 .35rem 1.2rem #0004}
 .dtd-panel .dtd-model-popup input {width:100%;min-width:0;font-size:.84rem}
@@ -284,35 +292,59 @@ window.__ModuleLoader__.load({
 .dtd-panel .dtd-model-option:focus-visible {outline:2px solid var(--dtd-work);outline-offset:-2px}
 .dtd-member-head select {border-color:color-mix(in srgb,var(--dtd-work) 60%,transparent)}
 .dtd-member-name {display:grid;min-width:0}.dtd-member-name small {opacity:.7;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.dtd-panel .dtd-member input[type=checkbox],.dtd-panel .dtd-member-head input[type=checkbox] {width:1.05rem;height:1.05rem;margin:0;accent-color:var(--dtd-work)}
-.dtd-panel .dtd-member-toggle {width:100%;min-width:0;padding:.25rem .3rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:start}
-.dtd-member-overrides {display:grid;container-type:inline-size;margin:0 0 .4rem 1.1rem;padding-inline-start:.65rem;border-inline-start:2px solid var(--dtd-line)}
-.dtd-ticket-route {display:grid;grid-template-columns:minmax(0,1fr);gap:.25rem;padding:.45rem .2rem;border-top:1px solid var(--dtd-line)}
-.dtd-ticket-route-title {display:flex;align-items:center;gap:.38rem;flex-wrap:wrap;min-width:0}
-.dtd-ticket-route-title strong {overflow-wrap:anywhere}
-.dtd-ticket-route-title .dtd-ticket-label {max-width:100%;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:.82rem}
-.dtd-ticket-route .dtd-grid {display:grid;grid-template-columns:minmax(0,1.4fr) minmax(0,1fr);gap:.45rem}
-.dtd-ticket-route .dtd-grid label,.dtd-ticket-route .dtd-grid select {min-width:0;width:100%}
-.dtd-member,.dtd-member-head,.dtd-ticket-route {position:relative}
+.dtd-panel .dtd-member input[type=checkbox],.dtd-panel .dtd-member-head input[type=checkbox] {width:1.05rem;height:1.05rem;margin:0;flex:none;accent-color:var(--dtd-work)}
+.dtd-member-col-tasks {display:flex;align-items:center;min-width:0}
+.dtd-panel .dtd-member-toggle {display:inline-flex;align-items:center;gap:.25rem;width:auto;max-width:100%;min-width:0;padding:.15rem .6rem;border-radius:999px;font-size:.8rem;font-variant-numeric:tabular-nums;background:color-mix(in srgb,currentColor 7%,transparent);border-color:var(--dtd-line);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dtd-panel .dtd-member-toggle:hover {border-color:color-mix(in srgb,currentColor 38%,transparent)}
+.dtd-member-overrides {display:grid;background:color-mix(in srgb,currentColor 2.2%,transparent);border-top:1px solid color-mix(in srgb,var(--dtd-line) 65%,transparent)}
+.dtd-ticket-item {border-top:1px solid color-mix(in srgb,var(--dtd-line) 50%,transparent)}
+.dtd-ticket-item:first-child {border-top:0}
+.dtd-ticket-route {padding:.42rem .75rem}
+.dtd-ticket-route:hover {background:color-mix(in srgb,currentColor 3%,transparent)}
+.dtd-ticket-route-main {display:flex;align-items:flex-start;gap:.38rem;min-width:0;padding-inline-start:1rem}
+.dtd-tree-elbow {width:.55rem;height:.62rem;flex:none;margin-top:.12rem;border-inline-start:1px solid color-mix(in srgb,currentColor 28%,transparent);border-bottom:1px solid color-mix(in srgb,currentColor 28%,transparent);border-end-start-radius:3px}
+.dtd-chip-sm {min-width:1.45rem;height:1.3rem;padding:0 .32rem;font-family:ui-monospace,monospace;font-size:.75rem;font-weight:600;flex:none}
+.dtd-ticket-title-wrap {display:flex;flex-wrap:wrap;align-items:center;gap:.16rem .38rem;min-width:0;flex:1}
+.dtd-ticket-label {min-width:0;font-size:.83rem;line-height:1.32;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+.dtd-override-badge {display:inline-flex;align-items:center;gap:.24rem;flex:none}
+.dtd-override-dot {width:.4rem;height:.4rem;border-radius:50%;background:var(--dtd-work);flex:none}
+.dtd-panel .dtd-ticket-clear {padding:0 .12rem;border:0;background:transparent;color:var(--dtd-work);font-size:.75rem;line-height:1.2}
+.dtd-panel .dtd-ticket-clear:hover {text-decoration:underline;background:transparent}
+.dtd-ticket-meta {display:flex;align-items:center;gap:.24rem .3rem;flex-wrap:wrap;min-width:0}
+.dtd-dep-pill {display:inline-flex;align-items:center;padding:.08rem .36rem;border-radius:.32rem;background:color-mix(in srgb,currentColor 9%,transparent);border:1px solid color-mix(in srgb,var(--dtd-line) 85%,transparent);font-size:.73rem;font-variant-numeric:tabular-nums;white-space:nowrap;opacity:.88}
+.dtd-panel .dtd-files-toggle {display:inline-flex;align-items:center;gap:.2rem;padding:.08rem .36rem;border-radius:.32rem;font-family:ui-monospace,monospace;font-size:.72rem;font-variant-numeric:tabular-nums;background:color-mix(in srgb,currentColor 4%,transparent);border-color:color-mix(in srgb,var(--dtd-line) 80%,transparent);white-space:nowrap}
+.dtd-panel .dtd-files-toggle:hover,.dtd-panel .dtd-files-toggle[aria-expanded=true] {border-color:color-mix(in srgb,currentColor 38%,transparent)}
+.dtd-panel .dtd-reassign {width:auto;field-sizing:content;max-width:6.2rem;min-width:0;padding:.08rem .22rem;font-size:.75rem;background:var(--dsw-alias-bg-layer-1,Canvas);border-color:transparent;opacity:.86}
+.dtd-panel .dtd-reassign:hover,.dtd-panel .dtd-reassign:focus {border-color:var(--dtd-line);background:var(--dsw-alias-bg-layer-2,Canvas);opacity:1}
+.dtd-panel .dtd-ticket-route[data-model-overridden=false] .dtd-model-trigger {opacity:.72;border-color:color-mix(in srgb,var(--dtd-line) 75%,transparent);background:color-mix(in srgb,currentColor 2%,transparent)}
+.dtd-panel .dtd-ticket-route[data-effort-overridden=false] .dtd-route select {opacity:.78;border-color:color-mix(in srgb,var(--dtd-line) 75%,transparent);background:var(--dsw-alias-bg-layer-1,Canvas)}
+.dtd-panel .dtd-ticket-route[data-model-overridden=false] .dtd-model-trigger:hover,.dtd-panel .dtd-ticket-route[data-effort-overridden=false] .dtd-route select:hover,.dtd-panel .dtd-ticket-route[data-model-overridden=false] .dtd-model-trigger:focus-visible,.dtd-panel .dtd-ticket-route[data-effort-overridden=false] .dtd-route select:focus {opacity:1}
+.dtd-panel .dtd-ticket-route[data-model-overridden=true] .dtd-model-trigger {opacity:1;border-color:color-mix(in srgb,var(--dtd-work) 65%,transparent);background:color-mix(in srgb,var(--dtd-work) 8%,transparent)}
+.dtd-panel .dtd-ticket-route[data-effort-overridden=true] .dtd-route select {opacity:1;border-color:color-mix(in srgb,var(--dtd-work) 65%,transparent);background:var(--dsw-alias-bg-layer-2,Canvas)}
+.dtd-ticket-route > small {grid-column:1 / -1;padding-inline-start:2.1rem}
+.dtd-ticket-files {padding:0 .75rem .45rem 2.75rem}
+.dtd-ticket-files-box {display:flex;flex-wrap:wrap;align-items:center;gap:.35rem .45rem;padding:.38rem .6rem;border-radius:.45rem;background:color-mix(in srgb,currentColor 4%,transparent);border:1px solid color-mix(in srgb,var(--dtd-line) 75%,transparent);font-size:.78rem}
+.dtd-file-chip {font-family:ui-monospace,monospace;font-size:.75rem;padding:.08rem .38rem;border-radius:.3rem;background:color-mix(in srgb,currentColor 8%,transparent);overflow-wrap:anywhere}
 .dtd-member .dtd-model-search,.dtd-member-head .dtd-model-search,.dtd-ticket-route .dtd-model-search {position:static}
-.dtd-member .dtd-model-popup,.dtd-member-head .dtd-model-popup,.dtd-ticket-route .dtd-model-popup {inset-inline-end:0;width:min(17rem,100%)}
-.dtd-panel .dtd-ticket-clear {margin-inline-start:auto;padding:.1rem .32rem;font-size:.75rem}
-@container (min-width:36rem) {
-  .dtd-ticket-route {grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:.5rem;align-items:center}
-  .dtd-ticket-route > small {grid-column:1/-1}
+.dtd-member .dtd-model-popup,.dtd-member-head .dtd-model-popup,.dtd-ticket-route .dtd-model-popup {inset-inline-end:.9rem;width:min(17rem,calc(100% - 1.8rem))}
+@container (max-width:36rem) {
+  .dtd-member-head,.dtd-member,.dtd-ticket-route {grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);gap:.35rem .45rem;padding:.48rem .65rem}
+  .dtd-member-head-tasks {display:none}
+  .dtd-member-head .dtd-member-id {grid-column:1 / -1}
+  .dtd-member-col-tasks {justify-content:flex-end}
+  .dtd-member-captain-model {grid-column:1 / -1;padding-inline-start:1.6rem}
+  .dtd-ticket-route-main {grid-column:1 / -1;padding-inline-start:.55rem}
+  .dtd-ticket-meta {grid-column:1 / -1;padding-inline-start:1.65rem}
+  .dtd-ticket-route > small {padding-inline-start:1.65rem}
+  .dtd-ticket-files {padding:0 .65rem .48rem 1.65rem}
+  .dtd-member .dtd-model-popup,.dtd-member-head .dtd-model-popup,.dtd-ticket-route .dtd-model-popup {inset-inline-end:.65rem;width:min(17rem,calc(100% - 1.3rem))}
 }
-.dtd-member-foot {display:flex;flex-wrap:wrap;align-items:center;gap:.5rem;padding-top:.3rem}.dtd-member-foot button {margin-inline-start:auto}
-.dtd-tasks {list-style:none;margin:0;padding:0;display:grid}
-.dtd-task {border-top:1px solid var(--dtd-line)}
-.dtd-panel .dtd-task-row {display:grid;grid-template-columns:auto minmax(0,1fr) auto auto;align-items:center;gap:.75rem;width:100%;border:0;border-radius:0;padding:.55rem .15rem;text-align:start;background:transparent}
-.dtd-panel .dtd-task-row:hover {background:color-mix(in srgb,currentColor 5%,transparent)}
+.dtd-member-foot {display:flex;flex-wrap:wrap;align-items:center;gap:.5rem;padding:.5rem .9rem;border-top:1px solid var(--dtd-line)}.dtd-member-foot button {margin-inline-start:auto}
 .dtd-chip {display:inline-grid;place-items:center;min-width:1.75rem;height:1.6rem;padding:0 .3rem;border-radius:.35rem;background:color-mix(in srgb,currentColor 14%,transparent);font-weight:700;font-size:.84rem}
 .dtd-task-title {font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dtd-checks {list-style:none;margin:0;padding:0;display:grid}
 .dtd-check {display:flex;flex-wrap:wrap;align-items:center;gap:.4rem .75rem;border-top:1px solid var(--dtd-line);padding:.5rem .15rem}
 .dtd-check-cmd {flex-basis:100%;font-family:ui-monospace,monospace;font-size:.84rem;white-space:pre-wrap;word-break:break-all}
-.dtd-chevron {opacity:.6;font-size:1.15rem;line-height:1;transition:transform .15s}.dtd-task-row[aria-expanded=true] .dtd-chevron {transform:rotate(90deg)}
-.dtd-task-edit {padding:.1rem .15rem .75rem 2.5rem}.dtd-task-edit select {width:100%}
 .dtd-panel .dtd-node.dtd-node-compact {padding:.55rem .7rem;border-radius:.6rem;gap:.3rem;background:color-mix(in srgb,currentColor 4%,var(--dsw-alias-bg-layer-1,Canvas))}
 .dtd-node-compact .dtd-node-head small {font-size:.88em}
 .dtd-node-compact .dtd-node-title {opacity:.8}
@@ -2742,9 +2774,21 @@ window.__ModuleLoader__.load({
       // enables approval again after the user reconfirms the current plan.
       const [pinnedRevision, setPinnedRevision] = useState(run.revision)
       const [pinnedIds, setPinnedIds] = useState(() => run.tickets.map((t) => t.id))
-      const [openMember, setOpenMember] = useState(null)
+      const [collapsedMembers, setCollapsedMembers] = useState(() => new Set())
       const [ticketRoutes, setTicketRoutes] = useState(() => new Map())
       const [effortNotice, setEffortNotice] = useState('')
+      const isMemberOpen = (id) => !(typeof collapsedMembers?.has === 'function' && collapsedMembers.has(id))
+      const toggleMemberGroup = (id) => setCollapsedMembers((old) => {
+        const next = new Set(typeof old?.has === 'function' ? old : [])
+        if (!next.delete(id)) next.add(id)
+        return next
+      })
+      const openMemberGroup = (id) => setCollapsedMembers((old) => {
+        if (typeof old?.has !== 'function' || !old.has(id)) return old
+        const next = new Set(old)
+        next.delete(id)
+        return next
+      })
       const models = catalog?.error ? null : catalog
       const presets = run.presets ?? []
       const presetOf = (id) => presets.find((p) => p.id === id)
@@ -3013,19 +3057,23 @@ window.__ModuleLoader__.load({
         ...catalogNotice(catalog, reloadCatalog, '仍可保留预设里的模型。'),
         h(
           'section',
-          { className: 'dtd-block', 'aria-label': '成员与模型' },
+          { className: 'dtd-block dtd-members-block', 'aria-label': '成员与模型' },
           h(
             'div',
             { className: 'dtd-member-head' },
-            h('input', {
-              type: 'checkbox',
-              'aria-label': '全选成员',
-              checked: allChecked,
-              disabled: busy,
-              onChange: (e) => setChecked(e.target.checked ? new Set(memberIds) : new Set()),
-            }),
-            h('h4', null, '成员', checked.size > 0 && h('small', { className: 'dtd-hint' }, ' 已选 ' + checked.size)),
-            h('span', { className: 'dtd-hint' }, '负责任务'),
+            h(
+              'div',
+              { className: 'dtd-member-id' },
+              h('input', {
+                type: 'checkbox',
+                'aria-label': '全选成员',
+                checked: allChecked,
+                disabled: busy,
+                onChange: (e) => setChecked(e.target.checked ? new Set(memberIds) : new Set()),
+              }),
+              h('h4', null, '成员', checked.size > 0 && h('small', { className: 'dtd-hint' }, ' 已选 ' + checked.size)),
+            ),
+            h('span', { className: 'dtd-hint dtd-member-head-tasks' }, '任务与依赖'),
             checked.size > 0
               ? h(BulkPicker, { bulk, catalog: models, disabled: busy, onModel: bulkModel, onEffort: bulkEffort })
               : [h('span', { key: 'm', className: 'dtd-hint' }, '模型'), h('span', { key: 'e', className: 'dtd-hint' }, '思考强度')],
@@ -3034,41 +3082,54 @@ window.__ModuleLoader__.load({
           h(
             'div',
             { key: 'captain', className: 'dtd-member', 'data-dag-captain': '' },
-            h('span', null),
-            h(Avatar, { route: run.captain, size: 34, tag: false }),
-            h('span', { className: 'dtd-member-name' }, h('strong', null, '队长')),
-            h('span', { className: 'dtd-member-tasks' }, '拆解 · 派发 · 汇总'),
+            h(
+              'div',
+              { className: 'dtd-member-id' },
+              h('span', { className: 'dtd-check-pad', 'aria-hidden': true }),
+              h(Avatar, { route: run.captain, size: 28, tag: false }),
+              h('span', { className: 'dtd-member-name' }, h('strong', null, '队长')),
+            ),
+            h('div', { className: 'dtd-member-col-tasks' }, h('span', { className: 'dtd-member-tasks' }, '拆解 · 派发 · 汇总')),
             h(
               'span',
               { className: 'dtd-member-captain-model', title: '队长使用当前对话的模型，这里不能修改' },
               routeName(run.captain, models) || '对话未打开，模型未知',
             ),
           ),
-          h('p', { className: 'dtd-hint' }, '模板行设置本轮默认模型与思考强度。展开后可逐张工单单独配置。'),
-          effortNotice && h('p', { className: 'dtd-hint', role: 'status' }, effortNotice),
+          h('p', { className: 'dtd-hint dtd-member-tip' }, '模板行设置本轮默认模型与思考强度。展开后可逐张工单单独配置，也可直接改派负责人或查看预计修改文件。'),
+          effortNotice && h('p', { className: 'dtd-hint dtd-member-notice', role: 'status' }, effortNotice),
           ...memberIds.map((id) => {
             const tickets = owned(id)
             const edits = tickets.filter(ticketEdit).length
-            const open = openMember === id
-            return h('div', { key: id || '-' }, h(
+            const open = isMemberOpen(id)
+            const template = routeOf(id)
+            return h('div', { key: id || '-', className: 'dtd-member-group' }, h(
               'div',
               { className: 'dtd-member', 'data-dag-member': id },
-              h('input', {
-                type: 'checkbox',
-                'aria-label': '选择 ' + nameOf(id),
-                checked: checked.has(id),
-                disabled: busy,
-                onChange: () => toggle(id),
-              }),
-              h(Avatar, { route: routeOf(id), captain: run.captain, color: colorOf(id), size: 34 }),
-              h('span', { className: 'dtd-member-name' }, h('strong', null, nameOf(id))),
-              h('button', {
-                type: 'button', className: 'dtd-member-toggle', 'data-dag-member-tasks': '',
-                'aria-label': (open ? '收起 ' : '展开 ') + nameOf(id) + ' 的工单模型', 'aria-expanded': open,
-                title: tickets.map((t) => t.id).join('、'), onClick: () => setOpenMember(open ? null : id),
-              }, (open ? '▾ ' : '▸ ') + tickets.length + ' 张' + (edits ? ' · ' + edits + ' 张已单独配置' : '')),
+              h(
+                'div',
+                { className: 'dtd-member-id' },
+                h('input', {
+                  type: 'checkbox',
+                  'aria-label': '选择 ' + nameOf(id),
+                  checked: checked.has(id),
+                  disabled: busy,
+                  onChange: () => toggle(id),
+                }),
+                h(Avatar, { route: template, captain: run.captain, color: colorOf(id), size: 28 }),
+                h('span', { className: 'dtd-member-name' }, h('strong', null, nameOf(id))),
+              ),
+              h(
+                'div',
+                { className: 'dtd-member-col-tasks' },
+                h('button', {
+                  type: 'button', className: 'dtd-member-toggle', 'data-dag-member-tasks': '',
+                  'aria-label': (open ? '收起 ' : '展开 ') + nameOf(id) + ' 的工单', 'aria-expanded': open,
+                  title: tickets.map((t) => t.id).join('、'), onClick: () => toggleMemberGroup(id),
+                }, (open ? '▾ ' : '▸ ') + tickets.length + ' 张' + (edits ? ' · ' + edits + ' 张单独' : '')),
+              ),
               h(ModelPicker, {
-                agent: { id, ...routeOf(id) },
+                agent: { id, ...template },
                 label: nameOf(id),
                 catalog: models,
                 bare: true,
@@ -3077,23 +3138,82 @@ window.__ModuleLoader__.load({
                 effortLabel: '思考强度', preserveEffort: true,
                 modify: (fn) => changeRoute(id, fn),
               }),
-            ), open && h('div', { className: 'dtd-member-overrides', role: 'group', 'aria-label': nameOf(id) + ' 的工单模型' },
+            ), open && h('div', { className: 'dtd-member-overrides', role: 'group', 'aria-label': nameOf(id) + ' 的工单' },
               ...tickets.map((t) => {
+                const owner = currentOwners[t.id]
                 const fields = ticketEdit(t)
                 const { route, incompatible } = ticketRoute(t)
-                return h('div', { key: t.id, className: 'dtd-ticket-route', 'data-dag-ticket-route': t.id },
-                  h('div', { className: 'dtd-ticket-route-title' },
-                    h('strong', null, t.id),
-                    t.title && t.title !== t.id && h('span', { className: 'dtd-ticket-label', title: t.title }, t.title),
-                    h('small', { className: 'dtd-hint' }, fields ? '单独配置' : '继承模板'),
-                    fields && button('恢复继承', () => { dropTicketRoute(t.id); setEffortNotice('') }, {
-                      className: 'dtd-ticket-clear', 'aria-label': t.id + ' 恢复继承', disabled: busy,
+                const modelOverridden = Boolean(fields && (route.provider !== template.provider || route.model !== template.model))
+                const effortOverridden = Boolean(fields && route.reasoningEffort !== template.reasoningEffort)
+                const files = t.files ?? []
+                const detailOpen = expanded === t.id && files.length > 0
+                return h('div', { key: t.id, className: 'dtd-ticket-item', 'data-dag-task': t.id, 'data-dag-ticket-route': t.id },
+                  h('div', {
+                    className: 'dtd-ticket-route',
+                    'data-overridden': Boolean(fields),
+                    'data-model-overridden': modelOverridden,
+                    'data-effort-overridden': effortOverridden,
+                  },
+                    h('div', { className: 'dtd-ticket-route-main' },
+                      h('span', { className: 'dtd-tree-elbow', 'aria-hidden': true }),
+                      h('span', { className: 'dtd-chip dtd-chip-sm' }, t.id),
+                      h('div', { className: 'dtd-ticket-title-wrap' },
+                        t.title && t.title !== t.id && h('span', { className: 'dtd-ticket-label', title: t.title }, t.title),
+                        appendedTag(t),
+                        fields && h('span', { className: 'dtd-override-badge' },
+                          h('span', { className: 'dtd-override-dot', 'aria-hidden': true }),
+                          button('恢复继承', () => { dropTicketRoute(t.id); setEffortNotice('') }, {
+                            className: 'dtd-ticket-clear', 'aria-label': t.id + ' 恢复继承', disabled: busy,
+                          }),
+                        ),
+                      ),
+                    ),
+                    h('div', { className: 'dtd-ticket-meta' },
+                      t.dependsOn.length > 0 && h('span', {
+                        className: 'dtd-dep-pill', 'data-dag-deps': t.id,
+                        title: '依赖 ' + t.dependsOn.join('、'),
+                      }, '等 ' + t.dependsOn.join(', ')),
+                      files.length > 0 && h('button', {
+                        type: 'button', className: 'dtd-files-toggle', 'data-dag-files-toggle': t.id,
+                        'aria-expanded': detailOpen, 'aria-label': t.id + ' 预计修改文件',
+                        onClick: () => setExpanded(detailOpen ? null : t.id),
+                      },
+                        h('svg', { width: 12, height: 12, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.4, 'aria-hidden': true },
+                          h('path', { d: 'M4 2h5l3 3v9H4V2Z' }),
+                          h('path', { d: 'M9 2v3h3' }),
+                        ),
+                        h('span', null, files.length + ' 文件'),
+                      ),
+                      h('select', {
+                        className: 'dtd-reassign',
+                        'aria-label': t.id + ' 的负责人',
+                        value: owner,
+                        disabled: busy,
+                        onChange: (e) => {
+                          const nextOwner = e.target.value
+                          dropTicketRoute(t.id)
+                          setEffortNotice('')
+                          setOwners((old) => ({ ...(old ?? plannedOwners), [t.id]: nextOwner }))
+                          openMemberGroup(nextOwner)
+                        },
+                      },
+                        ...presets.map((p) => h('option', { key: p.id, value: p.id }, p.name || p.id)),
+                        owner && !presetOf(owner) && h('option', { value: owner }, owner + '（配置中已没有）'),
+                        h('option', { value: '' }, '默认成员（不使用预设）'),
+                      ),
+                    ),
+                    h(ModelPicker, {
+                      agent: route, label: t.id, catalog: models, bare: true, searchable: true, disabled: busy,
+                      effortLabel: '思考强度', preserveEffort: true, modify: (fn) => changeTicketRoute(t, fn),
                     }),
+                    incompatible && h('small', { className: 'dtd-hint' }, '当前模型不支持原思考强度，本次将使用模型默认。'),
                   ),
-                  h(ModelPicker, { agent: route, label: t.id, catalog: models, searchable: true, disabled: busy,
-                    effortLabel: '思考强度', preserveEffort: true, modify: (fn) => changeTicketRoute(t, fn),
-                  }),
-                  incompatible && h('small', { className: 'dtd-hint' }, '当前模型不支持原思考强度，本次将使用模型默认。'),
+                  detailOpen && h('div', { className: 'dtd-ticket-files', 'data-dag-files': t.id },
+                    h('div', { className: 'dtd-ticket-files-box' },
+                      h('span', { className: 'dtd-hint' }, '预计修改文件：'),
+                      ...files.map((file) => h('code', { key: file, className: 'dtd-file-chip' }, file)),
+                    ),
+                  ),
                 )
               }),
             ))
@@ -3132,65 +3252,6 @@ window.__ModuleLoader__.load({
               ),
             ),
           ),
-        h(
-          'section',
-          { className: 'dtd-block', 'aria-label': '任务与依赖' },
-          h('h4', null, '任务与依赖'),
-          h(
-            'ul',
-            { className: 'dtd-tasks' },
-            ...run.tickets.map((t) => {
-              const owner = currentOwners[t.id]
-              const open = expanded === t.id
-              return h(
-                'li',
-                { key: t.id, className: 'dtd-task', 'data-dag-task': t.id },
-                h(
-                  'button',
-                  {
-                    type: 'button',
-                    className: 'dtd-task-row',
-                    'aria-expanded': open,
-                    onClick: () => setExpanded(open ? null : t.id),
-                  },
-                  h('span', { className: 'dtd-chip' }, t.id),
-                  h('span', { className: 'dtd-task-title' }, t.title || t.id),
-                  appendedTag(t),
-                  h('span', { className: 'dtd-hint' }, nameOf(owner)),
-                  h('span', { className: 'dtd-chevron', 'aria-hidden': true }, '›'),
-                ),
-                open &&
-                  h(
-                    'div',
-                    { className: 'dtd-task-edit' },
-                    h(
-                      'label',
-                      null,
-                      h('span', null, '负责人'),
-                      h(
-                        'select',
-                        {
-                          'aria-label': t.id + ' 的负责人',
-                          value: owner,
-                          disabled: busy,
-                          onChange: (e) => {
-                            dropTicketRoute(t.id)
-                            setEffortNotice('')
-                            setOwners((old) => ({ ...(old ?? plannedOwners), [t.id]: e.target.value }))
-                          },
-                        },
-                        ...presets.map((p) => h('option', { key: p.id, value: p.id }, p.name || p.id)),
-                        owner && !presetOf(owner) && h('option', { value: owner }, owner + '（配置中已没有）'),
-                        h('option', { value: '' }, '默认成员（不使用预设）'),
-                      ),
-                    ),
-                    (t.files ?? []).length > 0 &&
-                      h('p', { className: 'dtd-hint', 'data-dag-files': t.id }, '预计修改：' + t.files.join('、')),
-                  ),
-              )
-            }),
-          ),
-        ),
         h(
           'section',
           { className: 'dtd-block', 'aria-label': '验收命令' },
