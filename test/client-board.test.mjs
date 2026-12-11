@@ -2329,7 +2329,8 @@ test('the run card uses the same status words as the board and still opens that 
   const cases = [
     [cardSnapshot({ mode: 'active', counts: { RUNNING: 4 } }), '运行中', /运行中 · 4 张工单/],
     [cardSnapshot({ mode: 'active', counts: { NEEDS_ATTENTION: 1, RUNNING: 3 } }), '运行中 · 有待处理工单', /运行中 · 有待处理工单 · 4 张工单/],
-    [cardSnapshot({ mode: 'paused', counts: { PENDING: 4 } }), '已暂停', /已暂停 · 4 张工单/],
+    [cardSnapshot({ mode: 'active', halted: true, diagnostic: 'database or disk is full (ledger write failed: disk full)', counts: { RUNNING: 3, PENDING: 1 } }), '已停住 · 状态未保存', /已停住 · 状态未保存 · 4 张工单/],
+    [cardSnapshot({ mode: 'paused', halted: true, counts: { PENDING: 4 } }), '已暂停', /已暂停 · 4 张工单/],
     [cardSnapshot({ mode: 'cancelled', counts: { CANCELLED: 4 } }), '已取消', /已取消 · 4 张工单/],
     [cardSnapshot({ mode: 'active', complete: true, counts: { INTEGRATED: 4 } }), '已完成', /已完成 · 4 张工单/],
   ]
@@ -2889,6 +2890,17 @@ function definitions(node) {
   const cells = findAll(node, (n) => n.type === 'dt' || n.type === 'dd').map(text)
   return Object.fromEntries(cells.flatMap((c, i) => (i % 2 ? [] : [[c, cells[i + 1]]])))
 }
+
+test('an unsaved safety halt takes priority over stale running and final-check badges', () => {
+  const { paint } = elapsedBoard(timingOf(), {
+    mode: 'active', halted: true, diagnostic: 'disk full (ledger write failed: disk full)',
+    counts: { RUNNING: 1, PENDING: 1 }, finalPhase: { stage: 'final' },
+  })
+  const head = find(blockOf(paint()), (n) => n.props.className === 'dtd-run-head')
+  const badges = findAll(head, (n) => n.props.className?.startsWith('dtd-badge '))
+  assert.deepEqual(badges.map(text), ['已停住 · 状态未保存'])
+  assert.equal(badges[0].props.className, 'dtd-badge warn')
+})
 
 test('a running board counts each second locally, without another request or double counting', () => {
   // A pause earlier in the run: runningSince is far back, but accumulatedMs already

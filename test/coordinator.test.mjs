@@ -1042,8 +1042,10 @@ test('a hold failure then another wake does not pump', { timeout: limit(60000) }
   const cwd = await repo(t)
   const worker = gate()
   const launched = []
+  const haltDirectory = join(cwd, '..', 'host-profile', 'halts')
   const co = new Coordinator({
     maxWorkers: 1,
+    haltDirectory,
     checks: noopChecks,
     autoCleanup: false,
     launch: async (job) => {
@@ -1109,18 +1111,35 @@ test('a hold failure then another wake does not pump', { timeout: limit(60000) }
     assert.equal(after.diagnostic, held.diagnostic)
     assert.ok(run.haltError)
 
-    // A fresh process has no in-memory haltError and recovers from the still-active ledger.
+    assert.match(await readFile(run.haltFile, 'utf8'), /SQLITE_FULL/)
+    assert.ok(run.haltFile.startsWith(haltDirectory))
+
+    // Reattachment must not launch B from the still-active SQLite state.
     await co.close()
+    const recoveredLaunches = []
     reopened = new Coordinator({
       maxWorkers: 2,
+      haltDirectory,
       checks: noopChecks,
       autoCleanup: false,
-      launch: async () => ({ dispose: async () => {}, result: new Promise(() => {}) }),
+      launch: async ({ ticketId }) => {
+        recoveredLaunches.push(ticketId)
+        return { dispose: async () => {}, result: new Promise(() => {}) }
+      },
     })
-    const loaded = await reopened.status(q)
+    assert.deepEqual((await reopened.attach(q)).attached, [q.runId])
     const fresh = [...reopened.runs.values()][0]
-    assert.equal(fresh.haltError, '')
+    if (fresh.pump) await fresh.pump
+    const loaded = await reopened.status(q)
+    assert.equal(loaded.halted, true)
     assert.equal(loaded.mode, 'active')
+    assert.match(loaded.diagnostic, /SQLITE_FULL/)
+    assert.deepEqual(recoveredLaunches, [])
+    assert.equal(loaded.tickets.find((row) => row.id === 'B').status, 'PENDING')
+    await reopened.resume(q)
+    await until(() => recoveredLaunches.includes('B'), 'explicit resume dispatches B')
+    assert.equal((await reopened.status(q)).halted, false)
+    await assert.rejects(readFile(fresh.haltFile), { code: 'ENOENT' })
   } finally {
     worker.release()
     await co.close()

@@ -1,3 +1,4 @@
+import { sqliteTransaction } from './sqlite-transaction.mjs'
 import { createHash, randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -763,15 +764,7 @@ export class RunStore {
   }
 
   #transaction(work) {
-    this.#db.exec('BEGIN IMMEDIATE')
-    try {
-      const value = work()
-      this.#db.exec('COMMIT')
-      return value
-    } catch (error) {
-      this.#db.exec('ROLLBACK')
-      throw error
-    }
+    return sqliteTransaction(this.#db, work)
   }
 
   #event(type, ticket, message, details = {}, notify = false) {

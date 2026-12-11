@@ -1534,6 +1534,8 @@ window.__ModuleLoader__.load({
       let [label, tone] = states[ticket.status] ?? [ticket.status, 'neutral']
       let glyph = ticket.status === 'CANCELLED' ? 'cancelled' : tone
       if (run.supersessions?.[ticket.id]) label = '已由后续工单替代'
+      if (isSafetyHalted(run) && ['PENDING', 'RUNNING', 'SUBMITTED', 'PUBLISHING'].includes(ticket.status))
+        return { label: ticket.status === 'PENDING' ? '停止派工' : '待核对状态', tone: 'wait', glyph: 'wait', missing }
       if (ticket.status === 'PENDING') {
         tone = 'wait'
         glyph = 'wait'
@@ -1576,9 +1578,13 @@ window.__ModuleLoader__.load({
       return { label, tone, glyph, stage, missing, worker }
     }
 
+    const isSafetyHalted = (run) => run.mode === 'active' && !run.complete && run.halted === true
+    const isHaltUnsaved = (run) => isSafetyHalted(run) && run.diagnostic?.includes('ledger write failed:')
+
     function runMode(run) {
       if (run.available === false) return '记录不可读取'
       if (run.complete) return '已完成'
+      if (isSafetyHalted(run)) return isHaltUnsaved(run) ? '已停住 · 状态未保存' : '已停住'
       if (run.mode === 'active' && run.counts?.NEEDS_ATTENTION > 0) return '运行中 · 有待处理工单'
       if (run.mode === 'active' && run.finalPhase) return run.finalPhase.stage === 'bisect' ? '二分定位中' : '最终验收中'
       return modes[run.mode] ?? run.mode
@@ -1844,9 +1850,10 @@ window.__ModuleLoader__.load({
       const resolved = complete + superseded
       const count = (s) => counts[s] ?? 0
       const attention = count('NEEDS_ATTENTION')
-      const finalStage = run.mode === 'active' && !run.complete ? run.finalPhase?.stage : null
-      const badgeTone = attention > 0 ? 'blocked' : finalStage === 'bisect' ? 'warn' : finalStage === 'final' ? 'work' : 'neutral'
-      const awaitingFinal = run.tickets.length > 0 && resolved === run.tickets.length && !run.complete && Boolean(run.finalPhase)
+      const halted = isSafetyHalted(run)
+      const finalStage = run.mode === 'active' && !run.complete && !halted ? run.finalPhase?.stage : null
+      const badgeTone = halted ? 'warn' : attention > 0 ? 'blocked' : finalStage === 'bisect' ? 'warn' : finalStage === 'final' ? 'work' : 'neutral'
+      const awaitingFinal = run.tickets.length > 0 && resolved === run.tickets.length && !run.complete && !halted && Boolean(run.finalPhase)
       const groups = [
         ['done', '已集成', complete],
         ['work', '进行中', rows.filter((r) => r.view.tone === 'work').length],
@@ -1972,7 +1979,7 @@ window.__ModuleLoader__.load({
               'div',
               { className: 'dtd-elapsed' },
               h('span', { className: 'dtd-hint' }, '累计用时'),
-              h(ElapsedTime, { timing: run.timing, receivedAt: run.receivedAt }),
+              h(ElapsedTime, { timing: halted ? { ...run.timing, runningSince: null } : run.timing, receivedAt: run.receivedAt }),
               run.mode === 'paused' && !run.complete && h('span', { className: 'dtd-hint' }, '已暂停'),
               h(
                 'details',

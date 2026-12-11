@@ -1,6 +1,7 @@
 import { diagnoseRun, diagnosticIdentity, diagnosticNotice } from './run-diagnostics.mjs'
 import { manifestReplayKey, specSnapshotPrompt, specSnapshotSummary } from './spec-snapshot.mjs'
 import { createHash, randomUUID } from 'node:crypto'
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { access, lstat, mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -328,6 +329,7 @@ export class Coordinator {
     notifyMailbox = async () => false,
     canRetry = async () => false,
     rememberRun,
+    haltDirectory,
     checks = {},
     agents = {},
     requireApproval = false,
@@ -368,6 +370,7 @@ export class Coordinator {
       notifyMailbox,
       canRetry,
       rememberRun,
+      haltDirectory,
       checks,
       agents,
       requireApproval,
@@ -577,8 +580,22 @@ export class Coordinator {
         hash(meta.repo.commonDir).slice(0, 12),
         runId,
       )
+      // Put an emergency marker on the host profile volume when available.
+      // The repository volume that holds SQLite may be completely full.
+      const haltFile = this.haltDirectory
+        ? join(this.haltDirectory, hash(file) + '.halt')
+        : file + '.halt'
+      let recoveredHalt = ''
+      if (meta.mode !== 'cancelled') {
+        try {
+          recoveredHalt = readFileSync(haltFile, 'utf8').trim() || 'An interrupted ledger hold needs explicit recovery.'
+        } catch (error) {
+          if (error.code !== 'ENOENT') recoveredHalt = 'The emergency halt marker could not be read; inspect it before resuming.'
+        }
+      }
       const run = {
         db,
+        haltFile,
         owner,
         file,
         root,
@@ -597,7 +614,7 @@ export class Coordinator {
         timer: null,
         due: 0,
         safeChildren: new Set(),
-        haltError: '',
+        haltError: recoveredHalt,
         capacityUntil: 0,
         // What this process last wrote or loaded. A run loaded from disk takes
         // the ledger as found: an edit made while no coordinator was running
@@ -605,9 +622,11 @@ export class Coordinator {
         trust: { ...ledgerDigest(db), approved: meta.mode !== 'staged' },
       }
       try {
-        await this._reconcile(run, false)
-        this._checkPolicy(run)
-        await this._trustedTip(run)
+        if (!run.haltError) {
+          await this._reconcile(run, false)
+          this._checkPolicy(run)
+          await this._trustedTip(run)
+        }
       } catch (err) {
         this._hold(run, err)
       }
@@ -678,7 +697,7 @@ export class Coordinator {
     return hash(JSON.stringify([
       [...run.work].map(([id, job]) => [id, job.phase]),
       [...run.verifying].map(([id, job]) => [id, job.phase]),
-      run.integration?.phase ?? null, run.cleaningTicket,
+      run.integration?.phase ?? null, run.cleaningTicket, run.haltError,
     ]))
   }
 
@@ -876,6 +895,13 @@ export class Coordinator {
       const marker = ' (ledger write failed: '
       const base = run.haltError || message(err)
       if (!base.includes(marker)) run.haltError = base + marker + message(holdErr) + ')'
+      try {
+        mkdirSync(dirname(run.haltFile), { recursive: true })
+        writeFileSync(run.haltFile, run.haltError.slice(0, 2000), { flag: 'wx', mode: 0o600, flush: true })
+      } catch (error) {
+        if (error.code !== 'EEXIST' && !run.haltError.includes('Emergency halt marker could not be written'))
+          run.haltError += ' (Emergency halt marker could not be written; stop state may be lost on restart.)'
+      }
     }
   }
   // A probe or candidate checkout that release refused stays on disk. That is
@@ -1274,13 +1300,14 @@ export class Coordinator {
       )
       this._checkLedger(run)
       this._checkPolicy(run)
-      run.haltError = ''
-      this._setMode(run, 'active')
       try {
+        this._setMode(run, 'active')
         await this._reconcile(run)
         await this._trustedTip(run)
+        rmSync(run.haltFile, { force: true })
+        run.haltError = ''
       } catch (err) {
-        this._hold(run, err)
+        this._holdQuietly(run, err)
         throw err
       }
     })
@@ -2067,7 +2094,7 @@ export class Coordinator {
           childId: row.childId,
           lease: row.lease,
         }),
-        { flag: 'wx', mode: 0o600 },
+        { flag: 'wx', mode: 0o600, flush: true },
       )
       job.ctrl.signal.throwIfAborted()
       const dispatch = dispatchIdentity(m.runId, row)
