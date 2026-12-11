@@ -1167,25 +1167,28 @@ test('plan review: named members with their tasks and model, compact task list, 
   const members = findAll(review, (n) => n.props['data-dag-member'] !== undefined)
   assert.deepEqual(members.map((m) => m.props['data-dag-member']), ['implementer', 'test-writer', 'docs'])
   assert.match(text(members[0]), /实现者/)
-  // Owned tasks have their own column, outside the name cell.
+  // Owned tasks have their own column, outside the name cell; groups start expanded.
   const ownedCell = find(members[0], (n) => n.props['data-dag-member-tasks'] !== undefined)
-  assert.equal(text(ownedCell), '▸ 3 张')
+  assert.equal(text(ownedCell), '▾ 3 张')
   assert.equal(ownedCell.props.title, 'A、C、B', 'collapsed rows retain the actual ticket IDs')
-  assert.equal(ownedCell.props['aria-expanded'], false)
+  assert.equal(ownedCell.props['aria-expanded'], true)
   assert.doesNotMatch(text(find(members[0], (n) => n.props.className === 'dtd-member-name')), /负责/)
-  assert.match(text(find(block, (n) => n.props.className === 'dtd-member-head')), /成员.*负责任务.*模型.*思考强度/)
+  assert.match(text(find(block, (n) => n.props.className === 'dtd-member-head')), /成员.*任务与依赖.*模型.*思考强度/)
   assert.doesNotMatch(text(members[0]), /implementer/, 'members show their name, not the preset ID')
   const field = (label) => find(review, (n) => n.props['aria-label'] === label)
   assert.equal(field('实现者 的模型').props['data-dag-model-value'], JSON.stringify(['acme', 'deep-2']))
   assert.equal(field('实现者 的思考强度').props.value, 'high')
   assert.equal(field('文档员 的模型').props['data-dag-model-value'], '')
   assert.equal(field('批量修改模型'), undefined, 'the bulk picker appears only once members are checked')
+  assert.equal(find(review, (n) => n.props['aria-label'] === '任务与依赖'), undefined, 'no separate redundant task list')
 
-  const tasks = findAll(review, (n) => n.props['data-dag-task'] !== undefined)
-  assert.deepEqual(tasks.map((t) => t.props['data-dag-task']), ['A', 'C', 'T', 'B', 'D'])
-  assert.match(text(tasks[0]), /定义接口.*实现者/)
-  assert.doesNotMatch(text(tasks[2]), /等待|可开始/, 'dependencies are left to the map')
-  assert.equal(field('A 的负责人'), undefined, 'task rows stay collapsed')
+  // Ticket sub-rows live inside the unified member table, grouped by member.
+  const tasks = findAll(block, (n) => n.props['data-dag-task'] !== undefined)
+  assert.deepEqual(tasks.map((t) => t.props['data-dag-task']), ['A', 'C', 'B', 'T', 'D'])
+  assert.match(text(tasks[0]), /A定义接口/)
+  assert.match(text(tasks[2]), /等 A/, 'dependencies appear inline in the unified table')
+  assert.equal(field('A 的负责人').props.value, 'implementer', 'owner reassign select sits inline in the ticket row')
+  assert.doesNotMatch(text(tasks[0]), /继承模板/, 'inherited rows avoid noisy default labels')
 
   const node = find(review, (n) => n.props['data-dag-node'] === 'A')
   assert.equal(text(node), 'A实现者定义接口', 'a map node shows its ID, owner and task')
@@ -1334,11 +1337,11 @@ test('plan review keeps the edits that still apply when a ticket is appended', (
   const pane = host.renderSlot('sidebar.right.pane.tab', { sessionId: 'session-captain' })
   const review = find(pane, (n) => n.props['data-dag-review'] !== undefined)
   const tasks = findAll(review, (n) => n.props['data-dag-task'] !== undefined)
-  assert.deepEqual(tasks.map((t) => t.props['data-dag-task']), ['A', 'C', 'T', 'B', 'D', 'E'])
+  assert.deepEqual(tasks.map((t) => t.props['data-dag-task']), ['A', 'C', 'B', 'D', 'T', 'E'])
   // The appended ticket keeps its planned owner rather than becoming undefined.
-  assert.match(text(tasks[5]), /文档员/)
-  // The edit the user made (D -> implementer) survived the refresh.
-  assert.match(text(tasks[4]), /实现者/)
+  assert.equal(find(review, (n) => n.props['aria-label'] === 'E 的负责人').props.value, 'docs')
+  // The edit the user made (D -> implementer) survived the refresh and moved D under implementer.
+  assert.equal(find(review, (n) => n.props['aria-label'] === 'D 的负责人').props.value, 'implementer')
   assert.equal(find(review, (n) => n.props['aria-label'] === '同时运行工单数').props.value, '8')
 })
 
@@ -1405,9 +1408,9 @@ test('plan review pins the version it opened and asks to reconfirm when a poll c
   // The appended ticket is shown with its planned owner, and the edit the user
   // made before the poll still applies to the ticket it named.
   const tasks = findAll(review, (n) => n.props['data-dag-task'] !== undefined)
-  assert.deepEqual(tasks.map((t) => t.props['data-dag-task']), ['A', 'C', 'T', 'B', 'D', 'E'])
-  assert.match(text(tasks[5]), /文档员/)
-  assert.match(text(tasks[4]), /实现者/)
+  assert.deepEqual(tasks.map((t) => t.props['data-dag-task']), ['A', 'C', 'B', 'D', 'T', 'E'])
+  assert.equal(find(review, (n) => n.props['aria-label'] === 'E 的负责人').props.value, 'docs')
+  assert.equal(find(review, (n) => n.props['aria-label'] === 'D 的负责人').props.value, 'implementer')
 
   // Approval is refused until the user explicitly reconfirms the new plan.
   const approve = find(review, (n) => n.type === 'button' && text(n) === '确认并启动')
@@ -2093,8 +2096,8 @@ test('checked members get a header bulk model picker; a member row changes only 
   const host = loadHost([
     ...seeds, new Set(['implementer', 'docs']), 'T', null, null, null, selected.revision,
     selected.tickets.map((t) => t.id),
-    null, new Map(), '', // expanded member, ticket routes, effort notice
-    true, ' acme FAST-1 ', false, '', false, '', true, 'Ｄｅｅｐ 2',
+    new Set(['implementer', 'docs']), new Map(), '', // collapsedMembers, ticketRoutes, effortNotice
+    true, ' acme FAST-1 ', false, '', false, '', false, '', true, 'Ｄｅｅｐ 2',
   ])
   const pane = host.renderSlot('sidebar.right.pane.tab', { sessionId: 'session-captain' })
   const field = (label) => find(pane, (n) => n.props['aria-label'] === label)
@@ -2139,11 +2142,60 @@ test('checked members get a header bulk model picker; a member row changes only 
   assert.match(text(owner), /实现者.*测试员.*文档员/)
   host.sets.length = 0
   owner.props.onChange({ target: { value: 'docs' } })
-  assert.equal(host.sets.filter((v) => typeof v === 'function').at(-1)(null).T, 'docs')
+  const fns = host.sets.filter((v) => typeof v === 'function')
+  assert.equal(fns[1](null).T, 'docs', 'owner change writes the reassigned agent')
+  assert.equal(fns[2](new Set(['implementer', 'docs'])).has('docs'), false,
+    'reassigning into a collapsed member expands that member so the moved ticket stays visible')
 
   host.sets.length = 0
   field('全选成员').props.onChange({ target: { checked: true } })
   assert.deepEqual([...host.sets[0]], ['implementer', 'test-writer', 'docs'])
+})
+
+test('unified plan table shows file drawer toggle and per-field override highlights without duplicate task list', () => {
+  const selected = reviewRun()
+  selected.tickets[0] = { ...selected.tickets[0], files: ['src/api.mjs', 'test/api.test.mjs'] }
+  const overrides = new Map([
+    ['A', { owner: 'implementer', fields: { provider: 'acme', model: 'fast-1', reasoningEffort: '' } }],
+    ['C', { owner: 'implementer', fields: { reasoningEffort: 'low' } }],
+  ])
+  const seeds = [{ runs: [selected], selected }, selected.key, '', null, null, null, catalog, false, '', false]
+  const host = loadHost([
+    ...seeds, new Set(), 'A', null, null, null, selected.revision,
+    selected.tickets.map((t) => t.id),
+    new Set(['docs']), overrides, '',
+  ])
+  const pane = host.renderSlot('sidebar.right.pane.tab', { sessionId: 'session-captain' })
+  assert.equal(find(pane, (n) => n.props['aria-label'] === '任务与依赖'), undefined)
+
+  const rowA = find(pane, (n) => n.props['data-dag-ticket-route'] === 'A')
+  const gridA = find(rowA, (n) => n.props.className === 'dtd-ticket-route')
+  assert.equal(gridA.props['data-overridden'], true)
+  assert.equal(gridA.props['data-model-overridden'], true)
+  assert.equal(gridA.props['data-effort-overridden'], true)
+  assert.ok(find(rowA, (n) => n.props['aria-label'] === 'A 恢复继承'))
+  assert.match(text(find(rowA, (n) => n.props['data-dag-files-toggle'] === 'A')), /2 文件/)
+  const filesA = find(rowA, (n) => n.props['data-dag-files'] === 'A')
+  assert.match(text(filesA), /src\/api\.mjs.*test\/api\.test\.mjs/)
+
+  const rowC = find(pane, (n) => n.props['data-dag-ticket-route'] === 'C')
+  const gridC = find(rowC, (n) => n.props.className === 'dtd-ticket-route')
+  assert.equal(gridC.props['data-overridden'], true)
+  assert.equal(gridC.props['data-model-overridden'], false, 'effort-only override highlights effort only')
+  assert.equal(gridC.props['data-effort-overridden'], true)
+
+  const rowB = find(pane, (n) => n.props['data-dag-ticket-route'] === 'B')
+  const gridB = find(rowB, (n) => n.props.className === 'dtd-ticket-route')
+  assert.equal(gridB.props['data-overridden'], false)
+  assert.equal(find(rowB, (n) => n.props['aria-label'] === 'B 恢复继承'), undefined)
+  assert.equal(text(find(rowB, (n) => n.props['data-dag-deps'] === 'B')), '等 A')
+
+  // Collapsed member hides its ticket rows while expanded members remain visible.
+  assert.equal(find(pane, (n) => n.props['data-dag-task'] === 'D'), undefined)
+  const docsToggle = find(find(pane, (n) => n.props['data-dag-member'] === 'docs'),
+    (n) => n.props['data-dag-member-tasks'] !== undefined)
+  assert.equal(text(docsToggle), '▸ 1 张')
+  assert.equal(docsToggle.props['aria-expanded'], false)
 })
 
 test('settings carry the approval switch, on by default', () => {
@@ -2277,7 +2329,8 @@ test('the run card uses the same status words as the board and still opens that 
   const cases = [
     [cardSnapshot({ mode: 'active', counts: { RUNNING: 4 } }), '运行中', /运行中 · 4 张工单/],
     [cardSnapshot({ mode: 'active', counts: { NEEDS_ATTENTION: 1, RUNNING: 3 } }), '运行中 · 有待处理工单', /运行中 · 有待处理工单 · 4 张工单/],
-    [cardSnapshot({ mode: 'paused', counts: { PENDING: 4 } }), '已暂停', /已暂停 · 4 张工单/],
+    [cardSnapshot({ mode: 'active', halted: true, diagnostic: 'database or disk is full (ledger write failed: disk full)', counts: { RUNNING: 3, PENDING: 1 } }), '已停住 · 状态未保存', /已停住 · 状态未保存 · 4 张工单/],
+    [cardSnapshot({ mode: 'paused', halted: true, counts: { PENDING: 4 } }), '已暂停', /已暂停 · 4 张工单/],
     [cardSnapshot({ mode: 'cancelled', counts: { CANCELLED: 4 } }), '已取消', /已取消 · 4 张工单/],
     [cardSnapshot({ mode: 'active', complete: true, counts: { INTEGRATED: 4 } }), '已完成', /已完成 · 4 张工单/],
   ]
@@ -2837,6 +2890,17 @@ function definitions(node) {
   const cells = findAll(node, (n) => n.type === 'dt' || n.type === 'dd').map(text)
   return Object.fromEntries(cells.flatMap((c, i) => (i % 2 ? [] : [[c, cells[i + 1]]])))
 }
+
+test('an unsaved safety halt takes priority over stale running and final-check badges', () => {
+  const { paint } = elapsedBoard(timingOf(), {
+    mode: 'active', halted: true, diagnostic: 'disk full (ledger write failed: disk full)',
+    counts: { RUNNING: 1, PENDING: 1 }, finalPhase: { stage: 'final' },
+  })
+  const head = find(blockOf(paint()), (n) => n.props.className === 'dtd-run-head')
+  const badges = findAll(head, (n) => n.props.className?.startsWith('dtd-badge '))
+  assert.deepEqual(badges.map(text), ['已停住 · 状态未保存'])
+  assert.equal(badges[0].props.className, 'dtd-badge warn')
+})
 
 test('a running board counts each second locally, without another request or double counting', () => {
   // A pause earlier in the run: runningSince is far back, but accumulatedMs already

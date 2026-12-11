@@ -178,7 +178,7 @@ test(
     const env = {
       ...process.env,
       DSH_HOME: root,
-      DSH_TELEMETRY_MODE: 'OFF',
+      DSH_TELEMETRY_MODE: 'DISABLED',
       DEEPSEEK_API_KEY: 'local-fixture-only',
       DEEPSEEK_BASE_URL: fixture.url,
       DSH_PERMISSION_MODE: 'danger-full-access',
@@ -354,10 +354,13 @@ test(
       mode: 'queue',
       content: [{ type: 'text', text: 'ROOT-WEB-CAPTAIN. Submit the plan, then stop for my review.' }],
     })
+    const timeline = third.locator('::-p-text(Fixture turn complete.)').setTimeout(10000)
+    await timeline.click()
     // The durable dag_run card and the conversation-header entry appear once staged.
     await third.waitForSelector('[data-dag-run-card="web-board"]', { visible: true })
-    await third.locator(button('查看工单')).click()
-    await third.locator('::-p-aria(工单 · web-board[role="tab"])').click()
+    await third.locator('[data-dag-run-card="web-board"] button[title*="web-board"]').setTimeout(10000).click()
+    await third.waitForFunction(() => Array.from(document.querySelectorAll('[role="tab"]'))
+      .some(el => el.textContent.trim() === '工单 · web-board'))
     await third.waitForSelector('[aria-label="执行前计划审查"]', { visible: true })
 
     const first = await planReaching(
@@ -428,7 +431,11 @@ test(
     assert.equal((await planReaching((run) => run.mode === 'staged')).selected.tickets.length, 3)
 
     // Confirm the refreshed plan from the real review button and watch dispatch.
-    await third.locator(button('确认并启动')).click()
+    const approveButton = '[data-dag-actions] button.dtd-primary'
+    assert.equal(await third.$eval(approveButton, element => element.disabled), true)
+    await third.locator('[data-dag-plan-changed] button').click()
+    await third.waitForSelector(approveButton + ':not(:disabled)', { visible: true })
+    await third.locator(approveButton).click()
     await third.waitForFunction(() => !document.querySelector('[aria-label="执行前计划审查"]'), {
       timeout: 20000,
     })
@@ -461,6 +468,14 @@ test(
         )
       }
     }
+    const openTickets = async () => {
+      const fold = await third.waitForFunction(() => Array.from(document.querySelectorAll('.dtd-fold > button'))
+        .find(el => el.textContent.includes('3 张工单')))
+      const target = fold.asElement()
+      if (await target.evaluate(el => el.getAttribute('aria-expanded') === 'false')) await target.click()
+      await third.waitForSelector('[data-dag-ticket="C"]', { visible: true })
+    }
+    await openTickets()
     await waitForProgress('A', '执行中', 0)
     assert.ok((await third.$eval('[data-dag-ticket="B"]', (e) => e.innerText)).includes('等待依赖'))
     assert.ok((await third.$eval('[data-dag-ticket="C"]', (e) => e.innerText)).includes('等待依赖'))
@@ -471,25 +486,32 @@ test(
     await waitForProgress('C', '执行中', 1)
     fixture.gates.B.resolve()
     fixture.gates.C.resolve()
+    const completed = await planReaching(run => run.counts.INTEGRATED === 3)
+    assert.equal(completed.selected.total, completed.selected.tickets.length)
+    await third.waitForFunction(() => document.querySelector('progress[aria-label="已集成工单"]')?.getAttribute('value') === '3')
+    const progress = await third.$eval('progress[aria-label="已集成工单"]', el => ({max: el.max, value: el.value, rawValue: el.getAttribute('value')}))
+    assert.deepEqual(progress, { max: 3, value: 3, rawValue: '3' })
     await waitForProgress('B', '已集成', 3)
     await waitForProgress('C', '已集成', 3)
     assert.equal(git('show', 'integration/web-board:B.txt'), 'done')
     assert.equal(git('show', 'integration/web-board:C.txt'), 'done')
 
-    // The durable conversation card reflects the current snapshot: finished,
-    // three tickets, one member.
-    const card = await third.$eval('[data-dag-run-card="web-board"]', (el) => el.innerText)
+    // The sidebar is live; the durable conversation card reads once per mount.
+    // Reloading must refresh that card and reopen the same completed run.
+    await third.reload()
+    await third.waitForSelector('[data-composer-input]', { visible: true, timeout: 30000 })
+    if (!(await third.$('[data-dag-run-card="web-board"]')))
+      await third.locator('::-p-text(Fixture turn complete.)').setTimeout(10000).click()
+    await third.waitForFunction(() =>
+      document.querySelector('[data-dag-run-card="web-board"] [data-dag-run-state]')?.getAttribute('data-dag-run-state') === '已完成')
+    const card = await third.$eval('[data-dag-run-card="web-board"]', el => el.innerText)
     assert.match(card, /已完成/)
     assert.match(card, /3 张工单/)
     assert.match(card, /实现者 · 3 张/)
-
-    // Reloading the page keeps the same completed run in its own sidebar tab.
-    await third.reload()
-    await third.waitForSelector('[data-composer-input]', { visible: true, timeout: 30000 })
-    await third.waitForSelector('[data-dag-run-card="web-board"]', { visible: true })
-    assert.match(await third.$eval('[data-dag-run-card="web-board"]', (el) => el.innerText), /已完成/)
-    await third.locator(button('查看工单')).click()
-    await third.locator('::-p-aria(工单 · web-board[role="tab"])').click()
+    await third.locator('[data-dag-run-card="web-board"] button[title*="web-board"]').click()
+    await third.waitForFunction(() => Array.from(document.querySelectorAll('[role="tab"]'))
+      .some(el => el.textContent.trim() === '工单 · web-board'))
+    await openTickets()
     await waitForProgress('B', '已集成', 3)
     t.diagnostic('The 工单 · web-board right-sidebar tab reloaded the same completed run.')
     t.diagnostic(

@@ -668,3 +668,31 @@ test('natural language never injects a forced captain directive', async () => {
   assert.notEqual((await run([user('Agent Teams X')], h.child)).messages?.at(-1)?.source?.kind, 'dsh-agent-teams-command')
   await h.close()
 })
+
+test('/dag carries the built-in orchestration workflow: no default auto-checks, default final verifier ticket', async () => {
+  const h = harness()
+  const section = h.sections.find((s) => s.name === 'tool:dsh-agent-teams')
+  const sys = typeof section.text === 'function' ? section.text() : section.text
+  assert.match(sys, /no separate auto-dag skill is required/i)
+  assert.match(sys, /do NOT add manifest "checks"/i)
+  assert.match(sys, /include one distinct verifier ticket at the end of the DAG by default/i)
+
+  const step = h.events.get('agent/pre-step')
+  const user = (text) => ({ id: 'u', source: { kind: 'user' }, content: [{ type: 'text', text }] })
+  const enter = { kind: 'enter', messages: [] }
+  const run = (messages) => step({ agent: h.root, messages, signal: new AbortController().signal }, async () => enter)
+
+  const dagText = (await run([user('/dag 给设置页加导出功能')])).messages.at(-1).content[0].text
+  assert.match(dagText, /built-in captain orchestration workflow/i)
+  assert.match(dagText, /spec_snapshot/)
+  assert.match(dagText, /per member or per individual ticket/i)
+  assert.match(dagText, /Do NOT add manifest "checks" \/ "check_meta" or populate ticket verify by default/i)
+  assert.match(dagText, /include 1 distinct verifier ticket at the end of the DAG by default/i)
+  assert.match(dagText, /git merge --ff-only integration\/<runId>/)
+  assert.doesNotMatch(dagText, /dag_template/)
+
+  const tplText = (await run([user('/dag template feature 给设置页加导出功能')])).messages.at(-1).content[0].text
+  assert.match(tplText, /dag_template/)
+  assert.match(tplText, /do NOT add extra stages outside the template or manifest checks\/verify unless/i)
+  await h.close()
+})

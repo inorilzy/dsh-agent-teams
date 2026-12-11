@@ -127,13 +127,12 @@ test('Chrome: search and select models in the staged sidebar', {
   await page.select(member + ' select', 'high')
   const toggle = member + ' [data-dag-member-tasks]'
   await page.waitForSelector(member + input, { hidden: true })
-  await page.$eval(toggle, (el) => el.scrollIntoView({ block: 'center' }))
-  await page.click(toggle)
   const a = '[data-dag-ticket-route="A"]', a2 = '[data-dag-ticket-route="A2"]', a3 = '[data-dag-ticket-route="A3"]'
+  const effort = ' .dtd-route select'
   await page.waitForSelector(a)
-  assert.equal(await page.$$eval('[data-dag-ticket-route]', (rows) => rows.length), 9)
+  assert.equal(await page.$$eval('[data-dag-ticket-route]', (rows) => rows.length), 10)
   assert.equal(await title(a), 'Old')
-  assert.equal(await page.$eval(a + ' select', (el) => el.value), 'high')
+  assert.equal(await page.$eval(a + effort, (el) => el.value), 'high')
   async function choose(row, name) {
     await page.$eval(row + trigger, (el) => el.scrollIntoView({ block: 'center' }))
     await page.click(row + trigger)
@@ -144,15 +143,16 @@ test('Chrome: search and select models in the staged sidebar', {
   }
   await choose(a, 'Gemini')
   assert.equal(await title(a), 'Gemini')
-  assert.equal(await page.$eval(a + ' select', (el) => el.value), '')
+  assert.equal(await page.$eval(a + effort, (el) => el.value), '')
   assert.match(await page.$eval(scope, (el) => el.textContent), /A：新模型不支持原思考强度/)
   await choose(a2, 'Opus 5.5')
-  await page.select(a2 + ' select', 'low')
+  await page.select(a2 + effort, 'low')
   await page.click(a2 + ' .dtd-ticket-clear')
   assert.equal(await title(a2), 'Old')
-  assert.equal(await page.$eval(a2 + ' select', (el) => el.value), 'high')
+  assert.equal(await page.$eval(a2 + effort, (el) => el.value), 'high')
   await choose(a3, 'Opus 5.5')
-  await page.select(a3 + ' select', 'low')
+  await page.select(a3 + effort, 'low')
+  await page.$eval(toggle, (el) => el.scrollIntoView({ block: 'center' }))
   await page.click(toggle)
   await page.click(toggle)
   assert.equal(await title(a), 'Gemini', 'collapse does not discard overrides')

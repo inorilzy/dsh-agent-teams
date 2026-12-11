@@ -4,27 +4,27 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      windows_full:
+        description: Run the full Windows suite (for high-risk changes or before releasing)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   unit:
-    # The whole node --test suite on every supported Node line and OS; the
+    # The whole node --test suite on Linux and macOS; the
     # harness job below only runs a targeted subset plus the SDK e2e.
     name: node --test on ${{ matrix.os }} / Node ${{ matrix.node }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest]
         node: ['22.19.0', '24.14.1']
-        # Windows is the slowest cell; Node 22 is covered on Linux and macOS.
-        exclude:
-          - os: windows-latest
-            node: '22.19.0'
     runs-on: ${{ matrix.os }}
-    # Windows spawns git and node far slower; the full suite there takes well over 20 minutes.
-    timeout-minutes: ${{ matrix.os == 'windows-latest' && 60 || 20 }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -35,6 +35,18 @@ jobs:
         # applies --test-timeout per test (slowest about 1 minute on Windows);
         # Node 22 applies it per file (a whole macOS Node 22 run takes about 5 minutes).
         run: node --test --test-timeout=${{ startsWith(matrix.node, '22.') && 900000 || 300000 }}
+
+  windows-full:
+    name: Windows Node 24 full regression (on demand)
+    if: github.event_name == 'workflow_dispatch' && inputs.windows_full
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.14.1'
+      - run: node --test --test-timeout=300000
 
   harness:
     name: Harness rc.5 on ${{ matrix.os }}
@@ -57,6 +69,15 @@ jobs:
           node --test --test-concurrency=2 test/fixture-platform.test.mjs test/approval-revision.test.mjs test/cancel-host.test.mjs test/review-gate.test.mjs test/model-route-history.test.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node --test --test-name-pattern='workflow stages' test/coordinator.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Check Windows worktrees and the /dag entry point
+        if: runner.os == 'Windows'
+        run: |
+          node --test --test-timeout=300000 --test-concurrency=2 test/host.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --test --test-timeout=300000 --test-name-pattern='leftover worktree|commondir cleanup|cleanup keeps a worktree|cleanup removes only merged|Windows \.cmd' test/git.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --test --test-timeout=300000 --test-name-pattern='cleanup keeps local files' test/coordinator.test.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test the exact package with the real SDK and local mock provider
         run: |

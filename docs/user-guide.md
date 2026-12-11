@@ -55,6 +55,9 @@
 | 设置 | 默认值 | 用途 |
 | --- | --- | --- |
 | 最大 Agent 数量（并发工单数） | 16（可设 1–32） | 所有运行合计同时派发的工单 Agent 数，单次运行还受清单的 `max_workers` 和宿主容量约束 |
+| `maxConcurrentChecks` | 4（可设 1–32） | 同一宿主进程所有运行共享的并发验收批次数，与模型工单并发独立 |
+| `workerTimeoutMs` | `0`（关闭） | 工单派发后累计时长的软提醒，单位毫秒，不自动停止或重派 |
+| `workerIdleTimeoutMs` | `0`（关闭） | 距上一次可信模型步骤或工具活动的软提醒，单位毫秒，不自动停止或重派 |
 | 验收超时 | 120 秒 | 单条验收命令的时限；在配置文件中以毫秒保存为 `checkTimeoutMs` |
 | 验收项 | 空 | 为每个 ID 填入可执行程序和参数，工单用 `verify` 引用。同一个 ID 可以依次执行多条命令 |
 | 预设 Agent | 按工单需要多难的判断分三档，内置预设都不指定模型：高档 `architect`（架构：先定下游共用的接口、骨架与共享注册点）、`debugger`（修复：复现、定位根因、最小修复加回归测试；自动追加的 `fix-*` 工单也用它）；普通档 `implementer`（实现者，也负责给已有代码补测试）、`frontend`（前端）、`verifier`（验收员，同时运行上限 1，每项按 VERIFIED / PARTIAL / MISSING / NOT RUN 如实记录）；便宜档 `scribe`（文书：文档、注释、配置，以及照上游产出做的机械登记） | 每个预设有显示名、简介、角色说明、模型和推理强度，简介里写着建议的模型档位。模型与推理强度从宿主已配置的 provider 模型目录中选择，选“宿主默认”则沿用宿主路由。“同时运行上限”限制用该预设的工单最多同时跑几个，0 表示不单独限制。工单用 `agent` 引用预设 ID。所有 worker 共用的工程规则（改动尽量小、照仓库写法、只改声明的 `files`、修根因不放宽测试、只报告实际跑过的结果、同一问题失败 3 次就停下报告）写在 worker 公共提示词里，不在预设里重复 |
@@ -192,6 +195,38 @@ worker 的完成回复会在 Git 完成提交通过核对后，与 `SUBMITTED` �
 
 这是异步协作：工具不等待答案、不挂起工单、不释放并发名额，也不保证已结束的 worker 会再收到答复。发问后继续可独立完成的工作；关键答案未到时报告阻塞，不循环轮询或宣告成功。收件文本明确标作不可信协作数据，只供参考，不能修改原工单的任务、权限或验收要求。
 
+## 看板刷新
+
+选中的运行会在两次完整刷新之间读取有界的账本事件游标。游标变更或失效时，重新读取完整快照；定期完整刷新也会更新宿主内存里的临时进度。事件接口需要身份验证，只返回 ID、类型和时间，不返回报告正文或诊断详情。工单详情在有依据时显示验收容量等待、预算暂停、未确认停止或未回复的问题。当前使用轮询，不使用 SSE。
+
+## 全局验收并发
+
+`maxConcurrentChecks`（1–32，默认 4）限制同一 Harness 进程里所有运行的并发验收批次，与模型 worker 数无关。试合并验收、探测、最终验收和二分定位共用一个先到先服务的队列。排队时间不计入单条验收命令超时。尚在排队的任务取消后不会启动；已在执行的任务要等验收进程结束才释放名额。
+
+## 可选的最终签收
+
+在运行清单中设置 `review_gate: true` 或 `{mode: 'owner'}`。集成与适用的验收全部通过后，看板显示候选提交和需求哈希，只有经验证的所有者能签收或填写问题要求返工。队长和 worker 的工具不能代签。修复仍走现有工单流程；候选提交或计划变更后须重新签收，重启不会取消待签收状态。这不是自动 AI 审查，也不是 GitHub 审批规则。
+
+## 可选的预算预留
+
+在运行清单中设置 `budget: {capMicros, perAttemptMicros}`，在认领工单前预留美元微单位、启动前再次核对。预算只阻止新的尝试，不阻止已提交工单的验收或发布。预留跨重启保留，没有费用数据不会自动释放。执行结束且队长核实实际费用后，可用 `dag_budget_settle({ runId, id, attempt, actualMicros, reason })` 结算并释放未使用的预留。后到的计价记录仍可能提高观测总额；这不是供应商账单的硬上限。
+
+## 宿主观测用量
+
+`dag_usage({runId, id?, offset?, limit?})` 供队长读取宿主观测的逐请求账本。已结算的 DSH 回复流事件以子会话和持久化事件序号标识，也记录观测到的失败尝试。账本保存 token 分类和请求开始时的模型路由；未观测到的用量保持未知，不改变工单状态。它不会回填旧会话，也不是供应商账单。
+
+可选的 `usage_prices: {version, routes}` 固定本轮价目表。每条路由指定 `provider`、`model`，并分别为 `inputTokens`、`outputTokens`、`cacheReadTokens`、`cacheWriteTokens` 提供每百万 token 的整数美元微单位价格。失败或切换模型按各自实际观测路由计价。缺价或计费计数不全的请求不会估价，已计价小计不一定是全部成本。
+
+## 显式选择上游输入
+
+工单可设置 `context_inputs: { max_chars: 6000, inputs: [{ ticketId: 'A', kind: 'summary' }] }`。支持 `summary`、`report` 和 `artifact`；后者的 `name` 也必须列在 `consumes` 中。只允许引用直接依赖。按清单顺序分配上下文额度，而不是按 worker 完成顺序。缺失输入和截断报告会明确标记；产物用 `dag_artifact` 按引用校验哈希后读取。账本保留准备好的上下文摘要值、来源执行代次、提交和哈希，不重复保存注入正文。省略此项保留原自动交接行为。
+
+## 已验证的工单产物
+
+工单如果声明了 `produces`，可以把证据文件写入 worker 提示提供的当前 attempt 收件目录，并在结构化完成报告中加上 `artifacts: [{name, file}]`。名称必须在 `produces` 中；文件名必须是单层文件名，每次最多 4 个文件，每个不超过 1 MiB，支持 Markdown、纯文本、JSON、PNG 和 JPEG。不要登记秘密或凭据。
+
+协调器核对 Git 完成提交后才读取文件，将内容和 SHA-256 随同该次提交记录持久化。只有当前已经集成的尝试可供读取。队长可用 `dag_artifact` 取得校验后的本地文件路径；worker 只能取得直接依赖中由自身 `consumes` 声明的产物。审核证据不代替验收命令，且不随 worktree 清理丢失。
+
 ## 从 spec 和工单导入（`dag_import`）
 
 > 用 `import_from` 启动时，运行账本固定父 spec 原文（UTF-8 64 KiB 上限；超过时不再导入失败，而是按字符边界截断到上限以内，正文末尾写明“已截断、保留了多少字节”，同时 `dag_import` 的 `warnings` 给出原始大小，建议拆分 spec 或把细节写进工单提示词）、来源、SHA-256 和抓取时间。worker 首次执行和重试均使用这份快照；修改源需求后要启用新 run ID，不覆盖旧运行。已有运行及无父 spec 的清单不受影响。
@@ -200,39 +235,7 @@ worker 的完成回复会在 Git 完成提交通过核对后，与 `SUBMITTED` �
 
 | 来源 | spec | 工单 | 依赖 |
 | --- | --- | --- | --- |
-| GitHub | 父 issue（`#1`、`1` 或 issue URL，可用 `repo` 指定 `owner/name`） | 父 issue 的 sub-issues；仓库不支持 sub-issues 时，取正文以 `Part of #1` 开头的 issue | GitHub 原生依赖（blocked-by），以及正文中的 `Blocked by: #n` 行或 `######### Dashboard event cursors
-
-The selected run's board checks a bounded ledger cursor between full refreshes. A changed or invalid cursor triggers an authoritative snapshot; the full-refresh fallback also covers volatile host phases. Events are authenticated and include IDs, types and timing, not report bodies or diagnostic text. Ticket details identify check-capacity waits, budget holds, unconfirmed stops and unanswered questions when evidence is available. This first version uses cursor polling, not Server-Sent Events.
-
-## Global verification capacity
-
-Set profile `maxConcurrentChecks` (1–32, default 4) to limit automated check batches across all runs in that Harness process. This is independent of model workers. The lane, probes, final verification and bisection use one FIFO pool; queue wait is not part of the per-command timeout. Cancelled queued checks do not start, and active work retains its slot until the check runner settles.
-
-## Optional final acceptance review
-
-Set `review_gate: true` (or `{mode: 'owner'}`) on the run. After all integration and applicable checks pass, the dashboard displays the exact commit and requirement hash. The authenticated owner can accept that candidate or request changes with findings; worker/captain tools cannot submit the decision. Add fixes through the existing ticket path. A changed commit or plan requires a fresh review, and restarting does not clear the waiting state. This is a final owner gate, not an automatic AI reviewer or GitHub approval rule.
-
-## Optional budget admission
-
-Set `budget: {capMicros, perAttemptMicros}` on a run to reserve USD micros before claiming a worker and recheck before launch. This blocks new attempts, not verification or publishing already submitted work. Reservations survive restart. Missing cost never frees a reservation. Once an attempt has stopped and the captain has verified the actual charge, `dag_budget_settle({ runId, id, attempt, actualMicros, reason })` records it and releases any unused reservation. Later priced usage can still increase the observed total. This is admission control, not a guarantee that the provider invoice cannot exceed the cap.
-
-## Observed request usage
-
-`dag_usage({runId, id?, offset?, limit?})` reads the captain's host-observed per-request ledger. A settled DSH assistant-stream event is keyed by child session and durable event sequence, including failed attempts if the host reports them. The ledger records token buckets and the selected route at request start; missing observations remain unknown and cannot alter ticket state. It does not backfill old sessions and is not the provider bill.
-
-Optional `usage_prices: {version, routes}` pins the run's price table. Each route names `provider`, `model`, and an integer USD micros per million tokens for each of `inputTokens`, `outputTokens`, `cacheReadTokens`, and `cacheWriteTokens`. A failure or fallback uses its own observed route. Usage with missing price or incomplete billable counters is unpriced. A priced subtotal is not necessarily the whole cost.
-
-## Explicit upstream inputs
-
-A ticket may set `context_inputs: { max_chars: 6000, inputs: [{ ticketId: 'A', kind: 'summary' }] }`. The supported kinds are `summary`, `report`, and `artifact` (with `name` also listed in `consumes`). Only direct dependencies may be selected. The list order, not worker completion order, determines the budget. Missing inputs and truncated reports are explicit; artifact content is retrieved by hash-checked reference via `dag_artifact`. The run ledger records the prepared context digest and source attempt, commits and hashes, not a duplicate of the injected text. Omitting the rule preserves legacy automatic handoffs.
-
-## 已验证的工单产物
-
-工单如果声明了 `produces`，可以把证据文件写入 worker 提示提供的当前 attempt 收件目录，并在结构化完成报告中加上 `artifacts: [{name, file}]`。名称必须在 `produces` 中；文件名必须是单层文件名，每次最多 4 个文件，每个不超过 1 MiB，支持 Markdown、纯文本、JSON、PNG 和 JPEG。不要登记秘密或凭据。
-
-协调器核对 Git 完成提交后才读取文件，将内容和 SHA-256 随同该次提交记录持久化。只有当前已经集成的尝试可供读取。队长可用 `dag_artifact` 取得校验后的本地文件路径；worker 只能取得直接依赖中由自身 `consumes` 声明的产物。审核证据不代替验收命令，且不随 worktree 清理丢失。
-
-## Blocked by` 段落 |
+| GitHub | 父 issue（`#1`、`1` 或 issue URL，可用 `repo` 指定 `owner/name`） | 父 issue 的 sub-issues；仓库不支持 sub-issues 时，取正文以 `Part of #1` 开头的 issue | GitHub 原生依赖（blocked-by），以及正文中的 `Blocked by: #n` 行或 `## Blocked by` 段落 |
 | 本地 | `.scratch/<slug>/spec.md` | `.scratch/<slug>/issues/NN-*.md` | 文件中的 `Blocked by: 01, 02` 行 |
 
 本地来源可以传 `.scratch/<slug>` 目录、其中的 `spec.md`，或 `issues` 目录。读取 GitHub 需要本机已安装并登录 `gh`。
@@ -267,9 +270,9 @@ A ticket may set `context_inputs: { max_chars: 6000, inputs: [{ ticketId: 'A', k
 - 本地工单不回写。
 - 集成分支此时还没有合入默认分支。选 `close` 前，请确认提前关闭 issue 符合你的流程。
 
-**怎么触发。** 用 `/dag <目标>` 明确请求运行；消息以 `/dag` 开头时，插件会为当前顶层会话注入派工提示，工单 worker 不会收到它。普通对话或 `/auto-dag` 技能仍可按用户明确的执行意图调用 `dag_run`，但只提到 “Agent Teams”、询问用法、要求仅预览或明确拒绝都不算授权。只看计划时先给草稿，不提交运行。
+**怎么触发。** 用 `/dag <目标>`（或模板 `/dag template feature|fix|refactor <目标>`）明确请求运行；消息以 `/dag` 开头时，插件会为当前顶层会话注入内置的完整队长编排规程（替代单独的 `auto-dag` 技能），工单 worker 不会收到它。默认不让队长临时编写插件自动验收命令（`checks` / `verify`，仅在用户明确要求时才配置），而是对代码或行为改动默认在 DAG 末尾安排 1 张独立的 `verifier` 验收工单做真实候选验收；普通对话仍可按用户明确的执行意图调用 `dag_run`，但只提到 “Agent Teams”、询问用法、要求仅预览或明确拒绝都不算授权。只看计划时先给草稿，不提交运行。
 
-**启动前确认（默认开启）。** 配置项 `requireApproval`（配置页“启动前需要我确认”）开启时，`dag_run` 只创建一轮“待确认”的运行，不派出任何工单，对话右侧栏随即显示 **执行前计划审查**：自上而下是步骤条、队长卡、**成员与模型**、**任务与依赖**、**验收命令** 和依赖图，操作按钮固定在底部。**验收命令** 区块逐条列出这轮要跑的命令、来源（队长编写或插件配置）和使用它的工单，并写明哪些工单没有本票专属验收命令（其候选仍执行已集成工单的累计回归检查）。成员就是负责工单的预设，按显示名列出并注明负责哪些工单；每个成员行设置该角色在本轮的默认模型与思考强度。点击「▸ N 张」展开工单，可按票搜索并单独设置模型和思考强度；未单独设置的字段继承角色默认，模型覆盖时会按新模型校验思考强度，不支持的旧档位明确降为模型默认。点击「恢复继承」清除该票的覆盖。批准后按票保存，不改全局预设，不增加 worker 数量。勾选几名成员（或勾选表头的全选）后，表头出现 **修改模型** 和 **推理强度** 下拉，选择后只应用到勾选的成员。任务每项一行，显示负责人和等待的上游；点开一行可以改它的负责人。依赖图的每个节点写明工单 ID、负责人（成员颜色）和任务名，还在等上游的工单用橙色边框标出。**并行** 区块显示并可修改“同时运行工单数”（1–32，默认取清单的 `max_workers`）；成员是角色模板，同一成员可以同时带多个 worker，这一项才决定这轮最多同时跑几张。修改后的值随批准写入账本，重启后保持，实际并发还受“最大 Agent 数量”和宿主容量约束。默认值取自清单与预设。点 **确认并启动** 后，插件先核对所选模型在宿主模型目录中、推理强度为该模型支持的选项（目录暂不可用时只接受“宿主默认”），再按上文的冻结规则写入各工单并开始派工，队长对话收到“已批准”通知；点 **放弃本次计划**（需再点一次确认）则取消这轮运行。待确认的运行不能由队长用 `dag_resume` 或 `dag_pause` 启动，队长收到的提示会指向右侧栏的「工单 · <runId>」标签；要改工单内容，回到对话让队长重新提交。确认须在发起它的队长对话已打开时进行。关闭该选项后，只引用 profile 验收项的 `dag_run` 立即派工。清单自带 `checks` 时仍然停在待确认，见上文“验收”。
+**启动前确认（默认开启）。** 配置项 `requireApproval`（配置页“启动前需要我确认”）开启时，`dag_run` 只创建一轮“待确认”的运行，不派出任何工单，对话右侧栏随即显示 **执行前计划审查**：自上而下是并发设置、**成员与模型**（统一树形表，内置各工单与依赖、预计修改文件和负责人改派）、**验收命令** 和依赖图，操作按钮固定在底部。**验收命令** 区块逐条列出这轮要跑的命令、来源（队长编写或插件配置）和使用它的工单，并写明哪些工单没有本票专属验收命令（其候选仍执行已集成工单的累计回归检查）。成员就是负责工单的预设，按显示名列出并在表内直接展开其负责的工单（点击「▾ N 张」可收起或展开该组成员）；每个成员行设置该角色在本轮的默认模型与思考强度，工单子行与表头四列对齐，可直接显示上游依赖、展开预计修改文件、行内改派负责人，或按票搜索并单独设置模型与思考强度。未单独设置的字段继承角色默认，模型覆盖时会按新模型校验思考强度，不支持的旧档位明确降为模型默认；已覆盖的工单会高亮对应控件并显示「恢复继承」以清除覆盖。批准后按票保存，不改全局预设，不增加 worker 数量。勾选几名成员（或勾选表头的全选）后，表头出现 **修改模型** 和 **推理强度** 下拉，选择后只应用到勾选的成员。依赖图的每个节点写明工单 ID、负责人（成员颜色）和任务名，还在等上游的工单用橙色边框标出。**并行** 区块显示并可修改“同时运行工单数”（1–32，默认取清单的 `max_workers`）；成员是角色模板，同一成员可以同时带多个 worker，这一项才决定这轮最多同时跑几张。修改后的值随批准写入账本，重启后保持，实际并发还受“最大 Agent 数量”和宿主容量约束。默认值取自清单与预设。点 **确认并启动** 后，插件先核对所选模型在宿主模型目录中、推理强度为该模型支持的选项（目录暂不可用时只接受“宿主默认”），再按上文的冻结规则写入各工单并开始派工，队长对话收到“已批准”通知；点 **放弃本次计划**（需再点一次确认）则取消这轮运行。待确认的运行不能由队长用 `dag_resume` 或 `dag_pause` 启动，队长收到的提示会指向右侧栏的「工单 · <runId>」标签；要改工单内容，回到对话让队长重新提交。确认须在发起它的队长对话已打开时进行。关闭该选项后，只引用 profile 验收项的 `dag_run` 立即派工。清单自带 `checks` 时仍然停在待确认，见上文“验收”。
 
 **审批接口与账本校验。** 面板通过 owner-only 的 `POST /api/agent-teams.approve` 提交决定。请求必须是 `Content-Type: application/json`（否则 415），带请求头 `x-dsh-agent-teams: 1`，且若带 `Origin` 须与本宿主同源（否则 403），用以挡住跨站表单。批准结果只写进各工单的定义，原始清单保持不变，所以 `dag_run` 的幂等比对和验收策略哈希不受批准影响。协调器在内存中记住每轮运行的状态、计划和已批准的工单定义的摘要，在派工、验收和发布前核对 SQLite 账本；发现被外部改动就暂停该轮并通知队长，未经批准的运行退回待确认。局限：这只能发现本进程运行期间的改动；协调器未运行时对账本的修改无法察觉，重新加载时以磁盘上的账本为准，非待确认的运行视为已批准。能写账本文件的本地进程同样能改 Git 和 worktree，这层校验不是权限边界。
 
