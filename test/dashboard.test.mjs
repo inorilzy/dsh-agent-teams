@@ -17,7 +17,7 @@ import {
   resetProviderCache,
   validateMaxAgeMs,
 } from '../src/dashboard.mjs'
-import { RunStore, normalizeManifest } from '../src/store.mjs'
+import { RunStore, normalizeAppend, normalizeManifest } from '../src/store.mjs'
 
 function addRun(root, name, catalog, at) {
   const repo = join(root, name)
@@ -100,6 +100,34 @@ test('dashboard history survives restart, separates projects, and never attaches
   } finally {
     first.db.close()
     if (existsSync(second.file)) second.db.close()
+  }
+})
+
+test('dashboard totals include appended tickets in live and reopened views', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'dag-append-total-'))
+  const profile = join(root, 'profile')
+  const catalog = new RunCatalog(profile)
+  const { db, file } = addRun(root, 'appended', catalog, 1000)
+  t.after(() => {
+    db.close()
+    rmSync(root, { recursive: true, force: true })
+  })
+  const live = {
+    maxWorkers: 16,
+    runs: new Map([[file, {}]]),
+    peek: () => ({
+      mode: 'active', complete: false, counts: { PENDING: db.tickets().length }, tickets: db.tickets(),
+    }),
+  }
+  assert.equal(catalog.read(live, null).selected.total, 2)
+  db.append(normalizeAppend([{ id: 'C', title: 'Appended', dependsOn: ['B'] }]), { policyHash: 'test' })
+  for (const view of [
+    catalog.read(live, null),
+    new RunCatalog(profile).read({ maxWorkers: 16, runs: new Map() }, null),
+  ]) {
+    assert.equal(view.runs[0].total, 3)
+    assert.equal(view.selected.total, 3)
+    assert.deepEqual(view.selected.tickets.map(ticket => ticket.id), ['A', 'B', 'C'])
   }
 })
 
