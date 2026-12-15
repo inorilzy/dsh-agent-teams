@@ -696,3 +696,135 @@ test('/dag carries the built-in orchestration workflow: no default auto-checks, 
   assert.match(tplText, /do NOT add extra stages outside the template or manifest checks\/verify unless/i)
   await h.close()
 })
+
+test('/dag command declares input.attachments: true', async () => {
+  const commands = []
+  const h = harness({}, { commands })
+  assert.equal(commands[0].input.attachments, true)
+  await h.close()
+})
+
+test('/dag with goal and attachments forwards attachment blocks in order ahead of the text block', async () => {
+  const commands = []
+  const h = harness({}, { commands })
+  const [cmd] = commands
+  const sent = []
+  const agent = { followup: (m) => sent.push(m) }
+  const image = { type: 'image', mediaType: 'image/png', data: 'iVBORw0KGgo=' }
+  const file = { type: 'file', mediaType: 'text/plain', filename: 'spec.txt', data: 'aGVsbG8=' }
+
+  const res = cmd.handler({ rawInput: '  实现导出功能 ', attachments: [image, file], agent })
+  assert.equal(res.kind, 'success')
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].source.kind, 'user')
+  assert.deepEqual(sent[0].content, [image, file, { type: 'text', text: '/dag 实现导出功能' }])
+  await h.close()
+})
+
+test('/dag with attachments and blank input succeeds, while blank input without attachments errors', async () => {
+  const commands = []
+  const h = harness({}, { commands })
+  const [cmd] = commands
+  const sent = []
+  const agent = { followup: (m) => sent.push(m) }
+  const image = { type: 'image', mediaType: 'image/png', data: 'iVBORw0KGgo=' }
+
+  assert.equal(cmd.handler({ rawInput: '   ', attachments: [], agent }).kind, 'error')
+  assert.equal(sent.length, 0)
+
+  const res = cmd.handler({ rawInput: '   ', attachments: [image], agent })
+  assert.equal(res.kind, 'success')
+  assert.equal(sent.length, 1)
+  assert.deepEqual(sent[0].content, [image, { type: 'text', text: '/dag' }])
+  await h.close()
+})
+
+test('invalid /dag template command with attachments returns error without calling followup', async () => {
+  const commands = []
+  const h = harness({}, { commands })
+  const [cmd] = commands
+  const sent = []
+  const agent = { followup: (m) => sent.push(m) }
+  const image = { type: 'image', mediaType: 'image/png', data: 'iVBORw0KGgo=' }
+
+  for (const rawInput of ['template', 'template unknown 目标', 'template fix   ']) {
+    assert.equal(cmd.handler({ rawInput, attachments: [image], agent }).kind, 'error', rawInput)
+  }
+  assert.equal(sent.length, 0)
+  await h.close()
+})
+
+test('/dag handler stays backward compatible when attachments is omitted', async () => {
+  const commands = []
+  const h = harness({}, { commands })
+  const [cmd] = commands
+  const sent = []
+  const agent = { followup: (m) => sent.push(m) }
+
+  assert.equal(cmd.handler({ rawInput: '', agent }).kind, 'error')
+  assert.equal(sent.length, 0)
+  assert.equal(cmd.handler({ rawInput: '修复超时', agent }).kind, 'success')
+  assert.deepEqual(sent[0].content, [{ type: 'text', text: '/dag 修复超时' }])
+  await h.close()
+})
+
+test('agent/pre-step detects /dag with leading attachments and injects worker-relay guidance', async () => {
+  const h = harness()
+  const step = h.events.get('agent/pre-step')
+  const enter = { kind: 'enter', messages: [] }
+  const run = (messages) => step({ agent: h.root, messages, signal: new AbortController().signal }, async () => enter)
+  const image = { type: 'image', mediaType: 'image/png', data: 'iVBORw0KGgo=' }
+  const file = { type: 'file', mediaType: 'text/plain', filename: 'notes.md', data: 'bm90ZXM=' }
+
+  const decision = await run([
+    { id: 'u1', source: { kind: 'user' }, content: [image, file, { type: 'text', text: '/dag 根据设计稿更新设置页' }] },
+  ])
+  const directive = decision.messages.at(-1)
+  assert.equal(directive.source.kind, 'dsh-agent-teams-command')
+  const text = directive.content[0].text
+  assert.match(text, /isolated subagent sessions/i)
+  assert.match(text, /cannot directly view captain chat attachments/i)
+  assert.match(text, /spec_snapshot/)
+  assert.match(text, /readable local paths/i)
+  assert.match(text, /Goal: 根据设计稿更新设置页/)
+
+  const textOnly = (await run([
+    { id: 'u2', source: { kind: 'user' }, content: [{ type: 'text', text: '/dag 根据设计稿更新设置页' }] },
+  ])).messages.at(-1).content[0].text
+  assert.doesNotMatch(textOnly, /cannot directly view captain chat attachments/i)
+  await h.close()
+})
+
+test('agent/pre-step injects worker-relay guidance for /dag template with leading attachments', async () => {
+  const h = harness()
+  const step = h.events.get('agent/pre-step')
+  const enter = { kind: 'enter', messages: [] }
+  const run = (messages) => step({ agent: h.root, messages, signal: new AbortController().signal }, async () => enter)
+  const image = { type: 'image', mediaType: 'image/png', data: 'iVBORw0KGgo=' }
+
+  const text = (await run([
+    { id: 'u1', source: { kind: 'user' }, content: [image, { type: 'text', text: '/dag template fix 登录页样式错位' }] },
+  ])).messages.at(-1).content[0].text
+  assert.match(text, /selected the fix workflow template/)
+  assert.match(text, /isolated subagent sessions/i)
+  assert.match(text, /cannot directly view captain chat attachments/i)
+  assert.match(text, /spec_snapshot/)
+  assert.match(text, /Goal: 登录页样式错位/)
+  await h.close()
+})
+
+test('agent/pre-step handles attachment-only /dag without claiming no goal was given', async () => {
+  const h = harness()
+  const step = h.events.get('agent/pre-step')
+  const enter = { kind: 'enter', messages: [] }
+  const run = (messages) => step({ agent: h.root, messages, signal: new AbortController().signal }, async () => enter)
+  const image = { type: 'image', mediaType: 'image/png', data: 'iVBORw0KGgo=' }
+
+  const text = (await run([
+    { id: 'u1', source: { kind: 'user' }, content: [image, { type: 'text', text: '/dag' }] },
+  ])).messages.at(-1).content[0].text
+  assert.match(text, /isolated subagent sessions/i)
+  assert.match(text, /inspect the attached images\/files/i)
+  assert.doesNotMatch(text, /No goal was given/i)
+  await h.close()
+})
