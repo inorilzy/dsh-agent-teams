@@ -241,16 +241,20 @@ export function captainSection({
 // Only an explicit /dag command in the latest user message injects the captain directive.
 function invocation(messages) {
   const last = [...(messages ?? [])].reverse().find((m) => m?.source?.kind === 'user')
-  const text = last?.content?.find((block) => block.type === 'text')?.text?.trim() ?? ''
+  const text = last?.content?.find((block) => block?.type === 'text')?.text?.trim() ?? ''
   if (commandPattern.test(text)) {
     const goal = text.slice(4).trim()
-    return { trigger: 'the /dag command', goal, workflow: parseTemplateCommand(goal) }
+    const hasAttachments = Array.isArray(last?.content) && last.content.some((block) => block && block.type !== 'text')
+    return { trigger: 'the /dag command', goal, hasAttachments, workflow: parseTemplateCommand(goal) }
   }
   return undefined
 }
 
-function commandDirective({ trigger, goal, workflow }, checks) {
+function commandDirective({ trigger, goal, hasAttachments, workflow }, checks) {
   if (workflow?.error) return 'The workflow template command is invalid. Show this usage and do not start or stage a run: ' + workflow.error
+  const attachmentNote = hasAttachments
+    ? 'Attachments: DAG workers run in isolated subagent sessions and cannot directly view captain chat attachments. Distill essential details from the attached images/files into spec_snapshot and ticket prompts, and include readable local paths when a worker needs direct inspection.'
+    : ''
   if (workflow) return [
     'The user explicitly selected the ' + workflow.template + ' workflow template. Use dag_template to draft the stages, not a new plan from scratch.',
     'Captain workflow: orchestrate only (do not investigate code, edit product files, run verification or repair yourself). Delegate read-only investigation via dag_preset_subagent before submitting if evidence is missing; never use native subagent/subagent_fork to bypass the DAG. If the user only asks to preview or not execute, show a text draft without writing files or calling dag_run.',
@@ -259,6 +263,7 @@ function commandDirective({ trigger, goal, workflow }, checks) {
     workflow.template === 'refactor' ? 'Pass 1–8 concrete, ordered, behavior-preserving batch scopes as batches.' : '',
     'Pick a stable runId before the first dag_run (check dag_status before retrying; do not probe with a new ID). Stage the manifest through dag_run; when it returns staged, report the spec, stages, concurrency, model-selection entry (by member or per ticket in the right sidebar), automated checks ("none" if omitted) and runId, direct the user to the right sidebar 「工单 · <runId>」 for approval, and end the turn. After approval, coordinate via dag_status/dag_mailbox without polling wait_agent, and merge back only when clean and fast-forwardable via git merge --ff-only integration/<runId>.',
     checkList(checks),
+    attachmentNote,
     'Goal: ' + workflow.goal,
   ].filter(Boolean).join('\n')
   return [
@@ -269,8 +274,13 @@ function commandDirective({ trigger, goal, workflow }, checks) {
     '4. Verification Policy (No Default Auto-Checks + Default Final Verifier): Do NOT add manifest "checks" / "check_meta" or populate ticket verify by default (do not auto-attach repo test/lint/build scripts or profile checks unless the user explicitly asks to configure automated merge-gate commands). Instead, for code or behavior changes, include 1 distinct verifier ticket at the end of the DAG by default (depending on the relevant implementation tickets) to verify the exact integrated candidate against the repository’s real test/runtime entry points and commit a minimal evidence record with the checked Git SHA, exact commands, results and any NOT RUN items (report a blocker without committing completion on failure). Omit the default verifier ticket for docs-only tasks or when the user explicitly asks not to add one.',
     '5. Approval, Idempotency & Delivery: Assign a fixed runId before the first dag_run and check dag_status on timeout/retry before resubmitting with the same ID (never probe with a new ID; use dag_add only for pure additions, or ask the user to discard a staged run before replacing tickets). When dag_run returns mode staged, summarize the spec, ticket dependencies, max_workers, user constraints and model-selection entry, automated checks (explicitly state "none" when omitted), the verifier ticket and runId; direct the user to approve in the right sidebar 「工单 · <runId>」 and end the turn (never bypass with dag_resume). Set review_gate: true only if the user asks for final sign-off. After approval, wait for host notifications instead of polling wait_agent, inspect blockers via dag_status/dag_mailbox, route any repairs through DAG tickets, and merge back only when the target branch is clean, fast-forwardable and sign-off is satisfied via git merge --ff-only integration/<runId> (otherwise keep the integration branch).',
     checkList(checks),
-    goal ? 'Goal: ' + goal : 'No goal was given: ask the user what the team should accomplish.',
-  ].join('\n')
+    attachmentNote,
+    goal
+      ? 'Goal: ' + goal
+      : hasAttachments
+        ? 'Goal: inspect the attached images/files to determine what the team should accomplish, and clarify with the user only if critical intent remains unclear.'
+        : 'No goal was given: ask the user what the team should accomplish.',
+  ].filter(Boolean).join('\n')
 }
 const detailLimit = 4096
 const childLabel = 'dsh-agent-teams/'
@@ -1168,14 +1178,18 @@ export function apply(ctx, config = {}, { importer = importTickets, reporter = w
         scope.commands.register({
           name: 'dag',
           description: 'run a goal as an Agent Teams ticket DAG (you become the captain)',
-          input: { hint: '<goal> | template <' + templateNames + '> <goal>' },
+          input: { hint: '<goal> | template <' + templateNames + '> <goal>', attachments: true },
           handler(invocation) {
             const goal = invocation.rawInput.trim()
-            if (!goal) return { kind: 'error', text: 'Usage: /dag <goal>' }
-            const workflow = parseTemplateCommand(goal)
+            const attachments = Array.isArray(invocation.attachments) ? invocation.attachments : []
+            if (!goal && attachments.length === 0) return { kind: 'error', text: 'Usage: /dag <goal>' }
+            const workflow = goal ? parseTemplateCommand(goal) : undefined
             if (workflow?.error) return { kind: 'error', text: workflow.error }
             invocation.agent.followup(
-              createUserMessage({ content: [{ type: 'text', text: '/dag ' + goal }], source: { kind: 'user' } }),
+              createUserMessage({
+                content: [...attachments, { type: 'text', text: goal ? '/dag ' + goal : '/dag' }],
+                source: { kind: 'user' },
+              }),
             )
             return { kind: 'success', text: workflow
               ? 'Agent Teams activated: the captain will draft the ' + workflow.template + ' workflow.'
