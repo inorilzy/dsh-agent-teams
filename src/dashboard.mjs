@@ -1109,6 +1109,20 @@ export function mountDashboard(ctx, catalog, coordinator, captainOf) {
             { headers: noStore })
         }
         const view = catalog.read(coordinator, key, parent, captainOf)
+        const selected = view?.selected
+        // A signed receipt remains historical evidence for its SHA even
+        // after someone moves the branch. Never offer a stale merge action.
+        if (selected?.attached && selected.complete) {
+          const entry = catalog.entries(parent).find(row => row.key === selected.key)
+          if (!entry || !await coordinator.deliveryCurrent(entry.file, selected.verifiedSha)) {
+            const warning = {
+              complete: false, deliveryUnconfirmed: true,
+              diagnostic: '无法确认当前集成分支仍是已验收的提交。请先用 dag_status 核对版本，不要合并。',
+            }
+            Object.assign(selected, warning)
+            for (const row of view.runs) if (row.key === selected.key) Object.assign(row, warning)
+          }
+        }
         return view
           ? Response.json(view, { headers: noStore })
           : new Response('Unknown run', { status: 404, headers: noStore })

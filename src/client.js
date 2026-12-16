@@ -1601,7 +1601,8 @@ window.__ModuleLoader__.load({
     function runMode(run) {
       if (run.available === false) return '记录不可读取'
       if (isSafetyHalted(run)) return isHaltUnsaved(run) ? '已停住 · 状态未保存' : '已停住'
-      if (run.complete) return '已完成'
+      if (run.deliveryUnconfirmed) return '待核对交付版本'
+      if (run.complete) return run.attached === false ? '已完成（历史记录）' : '已完成'
       if (verificationBlocked(run)) return run.finalVerification.state === 'failed' ? '最终验收失败' : '待验证'
       if (run.mode === 'active' && run.runReview?.state === 'pending') return '等待人工签收'
       if (run.mode === 'active' && run.finalVerification?.state === 'running') return '最终验收中'

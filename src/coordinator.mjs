@@ -787,6 +787,20 @@ export class Coordinator {
     return now === undefined ? this._snapshot(run) : { ...this._snapshot(run), timing: runTiming(run.db.events(), now) }
   }
 
+  // A board refresh is read-only: never attach, wake, reconcile, or write
+  // a hold. Check only the selected live delivery, not every history row.
+  async deliveryCurrent(file, sha) {
+    const run = this.runs.get(file)
+    if (!run || this.stopping) return false
+    try {
+      if (await this._trustedTip(run) !== sha) return false
+      if (this.runs.get(file) !== run || this.stopping || run.haltError ||
+          run.db.meta().tipSha !== sha || !run.db.complete()) return false
+      const now = ledgerDigest(run.db)
+      return ['mode', 'plan', 'approval'].every(k => now[k] === run.trust[k])
+    } catch { return false }
+  }
+
   /**
    * The recovery scan: take over every run of this captain in the repository.
    * One run failing (owner lock held elsewhere, corrupt ledger, failed load)

@@ -9,7 +9,7 @@ import { Coordinator } from '../src/coordinator.mjs'
 import { RunStore } from '../src/store.mjs'
 import { prepareFinalPlan } from '../src/final-plan.mjs'
 import { parseVerifierReceipt } from '../src/final-verification.mjs'
-import { readLedger } from '../src/dashboard.mjs'
+import { readLedger, RunCatalog, mountDashboard } from '../src/dashboard.mjs'
 
 const exec = promisify(execFile)
 const env = {
@@ -819,4 +819,38 @@ test('skipping the independent role does not skip unfiltered final commands in a
   const done = await completed(co, q)
   assert.equal(done.finalVerification.state, 'skipped')
   assert.deepEqual(events().filter(e => e.type === 'final_verified').map(e => e.details.checks), [['smoke']])
+})
+
+test('the dashboard rechecks the selected live delivery without waking the run or rewriting history', async t => {
+  const catalog = new RunCatalog()
+  const { q, coordinator } = await fixture(t, {
+    autoCleanup: false,
+    launch: verifierLaunch(job => receipt(job)),
+    rememberRun: (file, meta, at) => catalog.remember(file, meta, at),
+  })
+  const co = coordinator()
+  let endpoint
+  mountDashboard({ connection: { fetch: { register: route => { endpoint = route } } } }, catalog, co)
+  const read = async () => {
+    const response = await endpoint.fetch(new Request('http://localhost' + endpoint.path + '?parent=captain'))
+    assert.equal(response.status, 200)
+    return response.json()
+  }
+  await co.start({ ...q, manifest: plan([work('A')]) })
+  const completedRun = await completed(co, q)
+  await until(() => ![...co.runs.values()][0].db.pendingNotifications().length, 'delivery acknowledged')
+  assert.equal((await read()).selected.complete, true)
+  const [run] = co.runs.values()
+  const count = run.db.events().length
+  await git(q.cwd, 'update-ref', 'refs/heads/integration/final', await git(q.cwd, 'rev-parse', 'main'))
+  const moved = await read()
+  assert.equal(moved.selected.complete, false)
+  assert.equal(moved.runs[0].complete, false)
+  assert.equal(moved.selected.deliveryUnconfirmed, true)
+  assert.match(moved.selected.diagnostic, /dag_status/)
+  assert.equal(moved.selected.finalVerification.receipts[0].candidateSha, completedRun.verifiedSha)
+  assert.equal(run.haltError, '')
+  assert.equal(run.db.events().length, count)
+  await git(q.cwd, 'update-ref', 'refs/heads/integration/final', completedRun.verifiedSha)
+  assert.equal((await read()).selected.complete, true)
 })
