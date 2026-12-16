@@ -1114,7 +1114,7 @@ export function mountDashboard(ctx, catalog, coordinator, captainOf) {
         // after someone moves the branch. Never offer a stale merge action.
         if (selected?.attached && selected.complete) {
           const entry = catalog.entries(parent).find(row => row.key === selected.key)
-          if (!entry || !await coordinator.deliveryCurrent(entry.file, selected.verifiedSha)) {
+          if (!entry || await coordinator.deliveryCurrent?.(entry.file, selected.verifiedSha) !== true) {
             const warning = {
               complete: false, deliveryUnconfirmed: true,
               diagnostic: '无法确认当前集成分支仍是已验收的提交。请先用 dag_status 核对版本，不要合并。',

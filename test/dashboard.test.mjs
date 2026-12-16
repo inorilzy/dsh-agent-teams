@@ -867,6 +867,10 @@ test(
     const view = await owned.json()
     assert.equal(view.runs.length, 1)
     assert.equal(view.selected.runId, 'same')
+    // An older/partial coordinator can expose the history but cannot
+    // authorize a delivery it has no capability to confirm.
+    assert.equal(view.selected.complete, false)
+    assert.equal(view.selected.deliveryUnconfirmed, true)
     assert.equal(reads, 1)
   },
 )
