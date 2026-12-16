@@ -3607,3 +3607,80 @@ test('plan review shows the same retry button when the model catalog is unavaila
   retry.props.onClick()
   assert.equal(host.urls.filter((u) => u === 'api/agent-teams.models').length, before + 1)
 })
+
+function renderCandidate(selected) {
+  return loadHost([{ runs: [selected], selected }, selected.key])
+    .renderSlot('sidebar.right.pane.tab', { sessionId: selected.parentId })
+}
+
+test('approval separates referenced commands, verifier slots and manual sign-off from spare check definitions', () => {
+  const selected = { ...reviewRun(), hostMaxWorkers: 2, maxWorkers: 4, reviewGate: true,
+    checks: { spare: [['unused']] } }
+  selected.presets.push({ id: 'verifier', name: '验收员', maxConcurrent: 1 })
+  selected.tickets = selected.tickets.map((t, i) => i < 2 ? t :
+    { ...t, agent: 'verifier', finalVerifier: true, dependsOn: ['C'] })
+  const line = () => text(find(renderCandidate(selected), n => n.props['data-dag-plan-summary'] !== undefined))
+  assert.match(line(), /实现 2 票 → 最终验收 3 人（最多并发 1）｜自动命令 0 条（未配置）｜需人工签收/)
+  assert.doesNotMatch(text(renderCandidate(selected)), /累计回归检查/)
+  selected.presets.at(-1).maxConcurrent = 0
+  selected.checks.unit = [['node', 'tests/a'], ['node', 'tests/b']]
+  for (const t of selected.tickets.slice(0, 2)) t.verify = ['unit']
+  assert.match(line(), /最多并发 2.*自动命令 2 条/)
+  selected.maxWorkers = 1
+  assert.match(line(), /最多并发 1/)
+  selected.tickets = selected.tickets.slice(0, 2)
+  selected.reviewGate = false
+  selected.finalVerification = { state: 'skipped', reason: '用户指定不验收' }
+  assert.match(line(), /跳过独立验收：用户指定不验收.*无需人工签收/)
+})
+
+test('only a whole-run verifier block gets a warning, linked to its candidate, evidence and next action', () => {
+  const tip = 'f'.repeat(40)
+  const product = { id: 'A', status: 'INTEGRATED', dependsOn: [], attempt: 1 }
+  const verifier = { id: 'V', status: 'NEEDS_ATTENTION', finalVerifier: true, dependsOn: ['A'], attempt: 1 }
+  const selected = { ...reviewRun(), mode: 'active', total: 2, tickets: [product, verifier],
+    counts: { INTEGRATED: 1, NEEDS_ATTENTION: 1 }, verifiedSha: tip,
+    runDiagnosis: { kind: 'blocked', roots: [{ id: 'V', status: 'NEEDS_ATTENTION' }] } }
+  const alert = run => find(renderCandidate(run), n => n.props['data-dag-verification-block'])
+  const result = (state, verdict, evidence) => ({
+    state, tipSha: tip, ids: ['V'], receipts: [{ ticketId: 'V', attempt: 1, candidateSha: tip, verdict,
+      results: [{ criterion: '桌面测试', status: verdict, evidence }] }],
+  })
+  selected.finalVerification = result('not_run', 'NOT_RUN', '缺少 Windows 环境')
+  const block = alert(selected)
+  assert.match(text(block), /待验证.*ffffffffffff.*缺少 Windows 环境.*dag_retry/)
+  assert.ok(find(block, n => n.props['aria-label'] === '定位工单 V'))
+  const pane = renderCandidate(selected)
+  assert.equal(find(pane, n => n.props['data-dag-diagnosis']), undefined)
+  assert.equal(find(pane, n => n.props['data-dag-supersede'] !== undefined), undefined)
+  assert.equal(find(pane, n => n.props['data-dag-step'] === 'publish'), undefined)
+  assert.match(text(find(pane, n => n.props['data-dag-receipt'])), /桌面测试：缺少 Windows 环境/)
+  selected.finalVerification = result('failed', 'FAIL', '窗口未显示')
+  assert.match(text(alert(selected)), /最终验收失败.*窗口未显示.*dag_add/)
+  assert.equal(alert({ ...selected, verifiedSha: 'b'.repeat(40) }), undefined)
+  assert.equal(alert({ ...selected, tickets: [...selected.tickets, { ...product, id: 'repair', status: 'PENDING' }] }), undefined)
+  assert.equal(alert({ ...selected, tickets: [...selected.tickets, { ...verifier, id: 'V2', status: 'RUNNING' }] }), undefined)
+  const passed = { ...selected, tickets: [product, { ...verifier, status: 'INTEGRATED' }],
+    complete: true, runDiagnosis: null, counts: { INTEGRATED: 2 }, integrationRef: 'refs/heads/integration/team',
+    finalVerification: result('passed', 'PASS', '已观察到窗口') }
+  assert.equal(alert(passed), undefined)
+  assert.match(text(renderCandidate(passed)), /已集成 1.*已验收 1/)
+  const stale = renderCandidate({ ...passed, complete: false, verifiedSha: 'b'.repeat(40) })
+  assert.doesNotMatch(text(stale), /已验收 1|验收完成|已观察到窗口|git merge/)
+  assert.equal(find(stale, n => n.type === 'progress').props.value, 1)
+  assert.match(text(renderCandidate(passed)), new RegExp('git merge --ff-only ' + tip))
+  assert.doesNotMatch(text(renderCandidate({ ...passed, halted: true })), /git merge|已完成/)
+})
+
+test('replacement receipts count as resolved without claiming cancellation or extra integrated commits', () => {
+  const selected = { ...reviewRun(), mode: 'active', total: 3, complete: true,
+    counts: { CANCELLED: 0, SUPERSEDED: 2, INTEGRATED: 1 },
+    tickets: ['A','B','C'].map(id => ({ id, status: id === 'C' ? 'INTEGRATED' : 'CANCELLED', dependsOn: [] })),
+    supersessions: { A: { replacementId: 'C', reason: '包含 A' }, B: { replacementId: 'C', reason: '包含 B' } } }
+  const root = renderCandidate(selected)
+  assert.match(text(root), /已集成 1.*已替代 2/)
+  assert.doesNotMatch(text(root), /已取消/)
+  assert.equal(find(root, n => n.type === 'progress').props.value, 3)
+  assert.equal(find(root, n => n.props['data-dag-node'] === 'A').props['data-tone'], 'superseded')
+  assert.match(text(root), /替代工单：C · 包含 A/)
+})

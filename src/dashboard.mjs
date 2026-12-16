@@ -13,6 +13,7 @@ import { mailboxSummaries, readMailbox } from './mailbox.mjs'
 
 import { specSnapshotSummary } from './spec-snapshot.mjs'
 import { reviewCandidate } from './review-gate.mjs'
+import { readFinalChecks, readFinalVerification } from './final-verification.mjs'
 
 const route = '/api/agent-teams.dashboard'
 const noStore = { 'cache-control': 'no-store' }
@@ -66,6 +67,21 @@ function displayDiagnostic(value) {
     .replace(/(\bbearer\s+)[\w.+/=~-]+/gi, '$1[redacted]')
     .replace(/(\b(?:api[_-]?key|access[_-]?token|authorization)\s*[=:]\s*)[^,\s]+/gi, '$1[redacted]')
     .slice(-2200)
+}
+
+// Keep the owner view focused on the current candidate's results. Never
+// forward dispatch identities, ledger keys or arbitrary worker payloads.
+function verificationView(final) {
+  const { state, tipSha, ids, reason, receipts } = final
+  return {
+    state, tipSha, ids, reason: displayDiagnostic(reason),
+    receipts: (receipts ?? []).filter((r) => r.candidateSha === tipSha).map((r) => ({
+      ticketId: r.ticketId, attempt: r.attempt, candidateSha: r.candidateSha, verdict: r.verdict,
+      results: r.results.map(({ criterion, status, evidence }) => ({
+        criterion: displayDiagnostic(criterion), status, evidence: displayDiagnostic(evidence),
+      })),
+    })),
+  }
 }
 
 // Only the coordinator can enroll a ledger. The browser supplies an opaque key,
@@ -310,7 +326,7 @@ export class RunCatalog {
         attached,
         available: data.available ?? true,
         mode: data.mode,
-        complete: data.complete,
+        complete: Boolean(data.complete && !data.halted && !data.diagnostic),
         counts: data.counts,
         // The indexed total reflects dag_run, not tickets later added by dag_add.
         total: Object.values(data.counts ?? {}).reduce((sum, count) => sum + count, 0) || entry.total,
@@ -333,7 +349,12 @@ export class RunCatalog {
           verificationActivity,
           livePhaseRevision: coordinator.livePhaseRevision?.(file) ?? null,
           ...(data.cleanupPending ? { cleanupPending: true } : {}),
+          reviewGate: Boolean(data.reviewGate || data.runReview),
           ...(data.runReview ? { runReview: data.runReview } : {}),
+          ...(data.finalVerification ? { finalVerification: verificationView(data.finalVerification) } : {}),
+          ...(data.supersessions ? { supersessions: Object.fromEntries(Object.entries(data.supersessions)
+            .map(([id, row]) => [id, { replacementId: row.replacementId, reason: displayDiagnostic(row.reason) }])) } : {}),
+          hostMaxWorkers: coordinator.maxWorkers,
           ...(data.runDiagnosis ? { runDiagnosis: data.runDiagnosis } : {}),
           ...(data.specSnapshot ? { specSnapshot: data.specSnapshot } : {}),
           ...(data.budget ? { budget: data.budget } : {}),
@@ -345,6 +366,7 @@ export class RunCatalog {
           presets: Object.entries(coordinator.agents ?? {}).map(([id, p]) => ({
             id,
             name: p?.name ?? '',
+            ...(p?.maxConcurrent > 0 && { maxConcurrent: p.maxConcurrent }),
             description: p?.description ?? '',
             provider: p?.provider ?? '',
             model: p?.model ?? '',
@@ -367,6 +389,7 @@ export class RunCatalog {
           now,
           tickets: data.tickets.map((t) => ({
             id: t.id,
+            ...(t.finalVerifier && { finalVerifier: true }),
             blocker: ticketBlocker(t, data),
             ...(t.contextInputAudit ? { contextInputAudit: t.contextInputAudit } : {}),
             title: t.title,
@@ -412,7 +435,7 @@ export class RunCatalog {
 }
 
 // Read one ledger. `detail` also loads each ticket row; otherwise only the run
-// row and status counts are read. Exported so the history benchmark can measure
+// summary and the evidence needed to decide completion are read. Exported so the history benchmark can measure
 // the pre-cache cost without duplicating the queries.
 export function readLedger(file, entry, detail, globalLimit, agents = {}, now = Date.now()) {
   const db = new DatabaseSync(file, { readOnly: true })
@@ -439,14 +462,14 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
       counts.SUPERSEDED = supersessions.size
       counts.CANCELLED -= supersessions.size
     }
-    // An end-mode run completes only once the final full check passed at its tip, as in Coordinator#_snapshot.
+    // Use the writer's current-candidate rules; a historical verification or a Git receipt alone is insufficient.
     const { integrationMode, manifestJson, policyHash, ...fields } = run
-    const finalPending =
-      END_MODES.has(integrationMode) &&
-      !db
-        .prepare("SELECT 1 FROM events WHERE type='final_verified' AND json_extract(details,'$.tipSha')=? LIMIT 1")
-        .get(run.verifiedSha)
-    const ready = run.mode !== 'cancelled' && total > 0 && (counts.INTEGRATED ?? 0) + supersessions.size === total && !finalPending
+    const finalVerification = readFinalVerification(db)
+    const needsChecks = END_MODES.has(integrationMode) || Boolean(finalVerification)
+    const ready = run.mode !== 'cancelled' && !run.diagnostic && total > 0 &&
+      (counts.INTEGRATED ?? 0) + supersessions.size === total &&
+      (!finalVerification || ['passed', 'skipped'].includes(finalVerification.state)) &&
+      (!needsChecks || readFinalChecks(db, run.verifiedSha))
     const runReview = manifestJson ? reviewCandidate(db, { runId: entry.runId, mode: run.mode,
       tipSha: run.verifiedSha, manifest: JSON.parse(manifestJson), policyHash }, ready) : null
     const result = {
@@ -469,6 +492,7 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
       // returns, so the append list and plan revision cannot drift from the writer.
       const integrity = readIntegrity(db)
       if (supersessions.size) result.supersessions = Object.fromEntries(supersessions)
+      if (finalVerification) result.finalVerification = finalVerification
       result.integration = integrationOf(JSON.parse(integrity.run.manifest))
       const appended = new Map(integrity.appended.map((r) => [r.ticketId, r.createdAt]))
       const workerResults = latestWorkerResults(db)
@@ -485,7 +509,7 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
         .prepare(
           `SELECT id,json_extract(definition,'$.title') AS title,
         json_extract(definition,'$.dependsOn') AS deps,json_extract(definition,'$.verify') AS checkIds,
-        json_extract(definition,'$.files') AS declared,
+        json_extract(definition,'$.files') AS declared, json_extract(definition,'$.finalVerifier') AS verifier,
         status,attempt,baseSha,sourceSha,landedSha,
         path,branch,childId,message,autoRetries,retryAt,${cleanup},json_extract(definition,'$.agent') AS agent,
         json_extract(definition,'$.agentSpec.provider') AS provider,
@@ -493,8 +517,9 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
         json_extract(definition,'$.agentSpec') AS frozenRoute FROM tickets ORDER BY position`,
         )
         .all()
-        .map(({ deps, checkIds, declared, provider, modelId, frozenRoute, ...row }) => ({
+        .map(({ deps, checkIds, declared, provider, modelId, frozenRoute, verifier, ...row }) => ({
           ...row,
+          ...(verifier && { finalVerifier: true }),
           ...workerReportView(reports.get(row.id), row, entry.runId),
           dependsOn: JSON.parse(deps),
           verify: checkIds ? JSON.parse(checkIds) : [],
@@ -969,7 +994,8 @@ function ticketBlocker(ticket, run) {
   if (run.mode === 'paused') return 'run-paused'
   if (ticket.livePhase?.queuedForCheck) return 'check-capacity'
   if (ticket.status === 'PENDING') {
-    if ((ticket.dependsOn ?? []).some(id => run.tickets.find(t => t.id === id)?.status !== 'INTEGRATED'))
+    if ((ticket.dependsOn ?? []).some(id => !(ticket.finalVerifier && run.supersessions && Object.hasOwn(run.supersessions, id)) &&
+      run.tickets.find(t => t.id === id)?.status !== 'INTEGRATED'))
       return 'dependencies'
     if (run.budget?.blocked) return 'budget'
   }
@@ -988,7 +1014,7 @@ const activitySha = (value) => typeof value === 'string' && /^[0-9a-f]{7,64}$/.t
 function readVerificationActivity(db) {
   const rows = db.prepare(`
     SELECT id, type, ticketId, attempt, createdAt, details FROM events
-    WHERE type IN ('check_finished','submitted','final_verify_failed','final_verified')
+    WHERE type IN ('check_finished','submitted','final_verify_failed','final_verified','final_checks_unconfigured')
     ORDER BY rowid DESC LIMIT 40
   `).all().reverse()
   const failed = new Set()
@@ -1018,8 +1044,9 @@ function readVerificationActivity(db) {
       const repairTicket = activityId(evidence.repair)
       if (repairTicket) repairs.add(repairTicket)
       result.push({ ...row, kind: 'final_failed', repairTicket, sha: activitySha(evidence.tipSha) })
-    } else if (type === 'final_verified') {
-      result.push({ ...row, kind: 'final_passed', sha: activitySha(evidence.tipSha) })
+    } else if (type === 'final_verified' || type === 'final_checks_unconfigured') {
+      const checked = type === 'final_verified' && Array.isArray(evidence.checks) && evidence.checks.length > 0
+      result.push({ ...row, kind: checked ? 'final_passed' : 'final_unconfigured', sha: activitySha(evidence.tipSha) })
     }
   }
   return result.reverse()
