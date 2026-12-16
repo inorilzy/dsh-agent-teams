@@ -23,6 +23,12 @@ const saveLabel = '保存配置'
 const exampleButton = '补入示例验收项'
 // A cross-platform assertion the review shows as an exact argv: A.txt only
 // exists in a candidate checkout once the integrated A ticket has landed.
+const verifierId = 'final-verify'
+const fixtureCriteria = {
+  B: 'B.txt contains done',
+  C: 'C.txt contains done',
+  final: 'Verify the integrated result against the frozen goal and acceptance criteria through the relevant real entry points.',
+}
 const fixtureCheck = "process.exitCode = require('fs').existsSync('A.txt') ? 0 : 1"
 
 async function openBundle(page) {
@@ -54,10 +60,10 @@ async function input(page, label, value, section = '') {
 }
 
 // Only the model transport is simulated. The Web host runs real agents, Git and SQLite.
-async function modelFixture(cleanup) {
+async function modelFixture(cleanup, integrationSha) {
   const calls = new Set()
   const toolErrors = []
-  const gates = { A: Promise.withResolvers(), B: Promise.withResolvers(), C: Promise.withResolvers() }
+  const gates = Object.fromEntries(['A', 'B', 'C', verifierId].map(id => [id, Promise.withResolvers()]))
   // A and B are the submitted plan; B waits for A and has no command of its own,
   // so it still runs A's integrated cumulative check. C is appended while staged.
   const manifest = {
@@ -65,14 +71,14 @@ async function modelFixture(cleanup) {
     maxWorkers: 2,
     tickets: [
       { id: 'A', title: 'Dashboard A', prompt: 'LOCAL-WORKER-A', dependsOn: [], verify: ['captain-check'], agent: 'implementer' },
-      { id: 'B', title: 'Dashboard B', prompt: 'LOCAL-WORKER-B', dependsOn: ['A'], verify: [], agent: 'implementer' },
+      { id: 'B', title: 'Dashboard B', prompt: 'LOCAL-WORKER-B', acceptance: [fixtureCriteria.B], dependsOn: ['A'], verify: [], agent: 'implementer' },
     ],
     // A captain-written command that needs the user's review; the space-bearing
     // and empty arguments prove the panel keeps each argv boundary.
     checks: { 'captain-check': [['node', '-e', fixtureCheck, 'two words', '']] },
   }
   const appended = [
-    { id: 'C', title: 'Dashboard C', prompt: 'LOCAL-WORKER-C', dependsOn: ['A'], verify: ['captain-check'], agent: 'implementer' },
+    { id: 'C', title: 'Dashboard C', prompt: 'LOCAL-WORKER-C', acceptance: [fixtureCriteria.C], dependsOn: ['A'], verify: ['captain-check'], agent: 'implementer' },
   ]
   const server = createServer(async (req, res) => {
     try {
@@ -104,6 +110,33 @@ async function modelFixture(cleanup) {
         calls.add('captain')
         return reply(res, 'dag_run', { runId: 'web-board', manifest })
       }
+      if (!text.includes('ROOT-WEB-CAPTAIN') && text.includes('Ticket: ' + verifierId + ' —')) {
+        const shell = fixtureShell(data.tools)
+        assert.ok(shell, 'The verifier should use the real DSH tool surface')
+        const candidateSha = integrationSha()
+        assert.ok(text.includes(candidateSha), 'The verification prompt names the integrated SHA')
+        const id = 'call-read-final-candidate'
+        const result = data.messages.flatMap(m => Array.isArray(m.content) ? m.content : [])
+          .find(part => part.type === 'tool_result' && part.tool_use_id === id)
+        if (!result) {
+          assert.ok(!calls.has(verifierId), 'The final candidate should dispatch once')
+          calls.add(verifierId)
+          await gates[verifierId].promise
+          const command = shell === 'pwsh'
+            ? "'B=' + (Get-Content -Raw B.txt -ErrorAction Stop); 'C=' + (Get-Content -Raw C.txt -ErrorAction Stop)"
+            : "printf 'B=' && cat B.txt && printf '\nC=' && cat C.txt"
+          return reply(res, shell, { command, description: 'Read both integrated artifacts' }, { id })
+        }
+        const output = JSON.stringify(result.content)
+        assert.ok(!result.is_error && output.includes('B=done') && output.includes('C=done'),
+          'A real host tool must observe both expected artifacts in its verifier checkout')
+        const results = [
+          { criterion: fixtureCriteria.final, status: 'PASS', evidence: 'Read both integrated files: B=done and C=done.' },
+          { criterion: fixtureCriteria.B, status: 'PASS', evidence: 'The read of B.txt returned done.' },
+          { criterion: fixtureCriteria.C, status: 'PASS', evidence: 'The read of C.txt returned done.' },
+        ]
+        return reply(res, undefined, undefined, { text: JSON.stringify({ candidateSha, verdict: 'PASS', results }) })
+      }
       const id = text.match(/LOCAL-WORKER-([ABC])/)?.[1]
       if (
         !text.includes('ROOT-WEB-CAPTAIN') &&
@@ -119,6 +152,7 @@ async function modelFixture(cleanup) {
       }
       reply(res)
     } catch (error) {
+      toolErrors.push(String(error))
       res.writeHead(500)
       res.end(String(error))
     }
@@ -157,7 +191,7 @@ async function remote(page, method, request) {
 }
 
 test(
-  'real DSH Web: review the captain plan, approve the exact commands, append, integrate and reload',
+  'real DSH Web: approve exact commands, append, integrate, verify the delivered candidate and reload',
   {
     skip: !(binPath && chrome && driver) && 'Set DSH_TEST_BIN, DSH_TEST_CHROME and DSH_TEST_PUPPETEER',
     timeout: 300000,
@@ -166,7 +200,6 @@ test(
     const puppeteer = (await import(pathToFileURL(resolve(driver)).href)).default
     const root = mkdtempSync(join(tmpdir(), 'dsh-panel-web-'))
     const cleanup = fixtureCleanup(t, root)
-    const fixture = await modelFixture(cleanup)
     const repo = join(root, 'repo')
     mkdirSync(repo)
     const git = (...args) =>
@@ -175,6 +208,7 @@ test(
     git('config', 'user.name', 'Dashboard Fixture')
     git('config', 'user.email', 'fixture@example.invalid')
     git('commit', '-q', '--allow-empty', '-m', 'base')
+    const fixture = await modelFixture(cleanup, () => git('rev-parse', 'integration/web-board'))
     const env = {
       ...process.env,
       DSH_HOME: root,
@@ -372,6 +406,10 @@ test(
     assert.ok(/^[0-9a-f]{64}$/.test(revision1), 'the review carries an opaque plan revision')
     assert.deepEqual(firstTickets.get('B').dependsOn, ['A'], 'B waits for A')
     assert.deepEqual(firstTickets.get('B').verify, [], 'B has no command of its own')
+    assert.equal(firstTickets.get(verifierId)?.finalVerifier, true, 'dag_run supplies the independent verifier')
+    assert.deepEqual(firstTickets.get(verifierId).dependsOn, ['B'])
+    assert.deepEqual(firstTickets.get(verifierId).verify, [], 'adding a verifier does not invent an automatic command')
+    await third.waitForSelector('[data-dag-task="' + verifierId + '"]', { visible: true })
     await third.waitForSelector('[data-dag-task="A"]', { visible: true })
     await third.waitForSelector('[data-dag-task="B"]', { visible: true })
 
@@ -428,7 +466,13 @@ test(
     assert.match(stale.body, /plan changed|Refresh the plan/i)
     // The review refreshed to the current plan; C is visible and A is still staged.
     await third.waitForSelector('[data-dag-task="C"]', { visible: true })
-    assert.equal((await planReaching((run) => run.mode === 'staged')).selected.tickets.length, 3)
+    assert.equal(secondPlan.selected.tickets.length, 4)
+    const final = secondPlan.selected.tickets.find(t => t.id === verifierId)
+    assert.ok(final?.finalVerifier && final.dependsOn.includes('B') && final.dependsOn.includes('C'),
+      'submitting C before approval makes the verifier wait for C too')
+    await third.waitForFunction(() => document.querySelector('[data-dag-plan-summary]')?.textContent
+      .includes('实现 3 票 → 最终验收 1 人'))
+    assert.deepEqual([...fixture.calls], ['captain', 'append'], 'no work before explicit plan approval')
 
     // Confirm the refreshed plan from the real review button and watch dispatch.
     const approveButton = '[data-dag-actions] button.dtd-primary'
@@ -444,7 +488,7 @@ test(
         await third.waitForFunction(
           (id, text, value) =>
             document.querySelector('[data-dag-ticket="' + id + '"]')?.innerText.includes(text) &&
-            document.querySelector('progress[aria-label="已集成工单"]')?.value === value,
+            document.querySelector('progress.dtd-sr')?.value === value,
           { timeout: 30000 },
           id,
           text,
@@ -470,7 +514,7 @@ test(
     }
     const openTickets = async () => {
       const fold = await third.waitForFunction(() => Array.from(document.querySelectorAll('.dtd-fold > button'))
-        .find(el => el.textContent.includes('3 张工单')))
+        .find(el => el.textContent.includes('4 张工单')))
       const target = fold.asElement()
       if (await target.evaluate(el => el.getAttribute('aria-expanded') === 'false')) await target.click()
       await third.waitForSelector('[data-dag-ticket="C"]', { visible: true })
@@ -486,15 +530,39 @@ test(
     await waitForProgress('C', '执行中', 1)
     fixture.gates.B.resolve()
     fixture.gates.C.resolve()
-    const completed = await planReaching(run => run.counts.INTEGRATED === 3)
-    assert.equal(completed.selected.total, completed.selected.tickets.length)
-    await third.waitForFunction(() => document.querySelector('progress[aria-label="已集成工单"]')?.getAttribute('value') === '3')
-    const progress = await third.$eval('progress[aria-label="已集成工单"]', el => ({max: el.max, value: el.value, rawValue: el.getAttribute('value')}))
-    assert.deepEqual(progress, { max: 3, value: 3, rawValue: '3' })
-    await waitForProgress('B', '已集成', 3)
-    await waitForProgress('C', '已集成', 3)
-    assert.equal(git('show', 'integration/web-board:B.txt'), 'done')
-    assert.equal(git('show', 'integration/web-board:C.txt'), 'done')
+    const verifying = await planReaching(run => run.counts.INTEGRATED === 3 && run.finalVerification?.state === 'running')
+    const candidateSha = git('rev-parse', 'integration/web-board')
+    assert.equal(verifying.selected.verifiedSha, candidateSha)
+    assert.equal(verifying.selected.finalVerification.tipSha, candidateSha)
+    assert.equal(verifying.selected.complete, false, 'product integration alone is not completion')
+    await waitForProgress(verifierId, '执行中', 3)
+    assert.equal(await third.$('[data-dag-branch]'), null, 'merge action stays hidden before verification')
+    fixture.gates[verifierId].resolve()
+
+    const matchingReceipt = (run) => run.complete && run.finalVerification?.state === 'passed' &&
+      run.verifiedSha === candidateSha && run.finalVerification.tipSha === candidateSha
+    const assertReceipt = (run) => {
+      assert.equal(run.mode, 'active')
+      assert.equal(run.counts.INTEGRATED, 4)
+      assert.equal(run.total, run.tickets.length)
+      assert.equal(run.finalVerification.receipts.length, 1)
+      const [receipt] = run.finalVerification.receipts
+      assert.equal(receipt.ticketId, verifierId)
+      assert.equal(receipt.candidateSha, candidateSha)
+      assert.equal(receipt.verdict, 'PASS')
+      assert.equal(receipt.attempt, 1)
+      assert.deepEqual(receipt.results.map(r => r.criterion).sort(), Object.values(fixtureCriteria).sort())
+      assert.ok(receipt.results.every(r => r.status === 'PASS' && r.evidence.includes('done')))
+    }
+    assertReceipt((await planReaching(matchingReceipt)).selected)
+    await waitForProgress(verifierId, '验收完成', 4)
+    const progress = await third.$eval('progress[aria-label="已处理工单"]', el => ({max: el.max, value: el.value}))
+    assert.deepEqual(progress, { max: 4, value: 4 })
+    assert.equal(git('show', candidateSha + ':B.txt'), 'done')
+    assert.equal(git('show', candidateSha + ':C.txt'), 'done')
+    assert.deepEqual(git('ls-tree', '--name-only', candidateSha).split(/\r?\n/), ['A.txt', 'B.txt', 'C.txt'],
+      'verification does not commit an extra product artifact')
+    assert.equal(git('rev-parse', 'integration/web-board'), candidateSha, 'verification leaves the delivered commit intact')
 
     // The sidebar is live; the durable conversation card reads once per mount.
     // Reloading must refresh that card and reopen the same completed run.
@@ -506,19 +574,31 @@ test(
       document.querySelector('[data-dag-run-card="web-board"] [data-dag-run-state]')?.getAttribute('data-dag-run-state') === '已完成')
     const card = await third.$eval('[data-dag-run-card="web-board"]', el => el.innerText)
     assert.match(card, /已完成/)
-    assert.match(card, /3 张工单/)
+    assert.match(card, /4 张工单/)
     assert.match(card, /实现者 · 3 张/)
     await third.locator('[data-dag-run-card="web-board"] button[title*="web-board"]').click()
     await third.waitForFunction(() => Array.from(document.querySelectorAll('[role="tab"]'))
       .some(el => el.textContent.trim() === '工单 · web-board'))
     await openTickets()
-    await waitForProgress('B', '已集成', 3)
-    t.diagnostic('The 工单 · web-board right-sidebar tab reloaded the same completed run.')
+    await waitForProgress('B', '已集成', 4)
+    await waitForProgress(verifierId, '验收完成', 4)
+    assertReceipt((await planReaching(matchingReceipt)).selected)
+    assert.equal(await third.$eval('[data-dag-branch] code', el => el.textContent),
+      'git merge --ff-only ' + candidateSha)
+    await third.locator('[data-dag-node="' + verifierId + '"]').click()
+    const receiptSelector = '[data-dag-receipt="' + verifierId + '"]'
+    await third.waitForSelector(receiptSelector, { visible: true })
+    assert.equal(await third.$eval(receiptSelector + ' code', el => el.title), candidateSha)
+    await third.locator(receiptSelector + ' summary').click()
+    assert.match(await third.$eval(receiptSelector, el => el.innerText), /PASS · B\.txt contains done/)
+    assert.match(await third.$eval(receiptSelector, el => el.innerText), /PASS · C\.txt contains done/)
+    assert.equal(await third.$('[data-dag-verification-block]'), null)
+    t.diagnostic('The reopened 工单 · web-board tab shows its durable receipt and SHA-specific merge command.')
     t.diagnostic(
       'Review showed the exact captain argv and the empty/space arguments; the appended plan refused the stale revision with 409 and needed a fresh confirm.',
     )
     t.diagnostic(
-      'A ran with B and C waiting, B and C ran after A integrated, and 3/3 integrated; the final Git tree contains B and C.',
+      'A integrated before B and C; their combined candidate waited at 3/4 until the real verifier read both artifacts and returned PASS.',
     )
     t.diagnostic(
       'Chromium round-trip verified for DSH ' +

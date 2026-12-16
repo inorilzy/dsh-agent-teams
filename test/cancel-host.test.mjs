@@ -206,7 +206,7 @@ test('dag_cancel stops the host worker and fences its tools although reconciliat
   assert.equal(worker.disposed > 0, true)
   assert.deepEqual(
     stopped.tickets.map((x) => x.status),
-    ['PUBLISHING', 'CANCELLED', 'CANCELLED'],
+    ['PUBLISHING', 'CANCELLED', 'CANCELLED', 'CANCELLED'],
   )
   assert.equal(stopped.pendingPublications.length, 1)
   assert.equal((await preExecute()).kind, 'deny')

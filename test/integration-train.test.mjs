@@ -407,3 +407,43 @@ test('trainSize is frozen only for train and must be 2..16', () => {
   for (const size of [1, 17, 2.5, '4'])
     assert.throws(() => normalizeManifest(plan(tickets, { integration: { mode: 'train', trainSize: size } }), checks), /train_size must be an integer between 2 and 16/)
 })
+
+test('a passing train check must be recertified on the actual prefix before publication', { timeout: limit(180000) }, async (t) => {
+  const { root, cwd } = await repo(t)
+  const gate = join(root, 'gate')
+  await writeFile(gate, '')
+  const release = { P: deferred(), A: deferred(), B: deferred() }
+  const seen = []
+  const co = new Coordinator({
+    checks: {
+      gate: blocking(gate),
+      // A passes only in the presence of B. B's own check fails on A+B,
+      // and bisection on B's check alone says nothing about A.
+      needsB: [[process.execPath, '-e', "if(!require('fs').existsSync('src/B.txt')){ console.error('B required'); process.exit(1) }"]],
+      badB: [[process.execPath, '-e', 'process.exit(1)']],
+    },
+    integrationMode: 'train',
+    maxConflictRetries: 0,
+    launch: worker({ seen, hold: { P: release.P.promise, A: release.A.promise, B: release.B.promise } }),
+  })
+  t.after(() => co.close())
+  const q = { cwd, parentId: 'captain', runId: 'prefix' }
+  await co.start({ ...q, manifest: plan([
+    { id: 'Z', title: 'Z', verify: ['gate'] },
+    { id: 'P', title: 'Safe prefix', verify: ['gate'] },
+    { id: 'A', title: 'A', verify: ['needsB'] },
+    { id: 'B', title: 'B', verify: ['badB'] },
+    { id: 'D', title: 'D', depends_on: ['A'] },
+  ]) })
+  await queueBehind(co, q, gate, release, ['P', 'A', 'B'])
+  const db = ledger(co, 'prefix')
+  const verdict = await until(() => ofType(db.events(), 'train_failed')[0], 'prefix verdict')
+  assert.deepEqual(verdict.details.published, ['P'])
+  assert.equal(verdict.details.culprit, 'A')
+  assert.deepEqual(verdict.details.failed, ['needsB'])
+  assert.equal(db.get('A').status, 'NEEDS_ATTENTION')
+  assert.match(db.get('A').message, /B required/)
+  assert.equal(db.get('D').status, 'PENDING')
+  assert.equal(seen.some((job) => job.ticketId === 'D'), false)
+  assert.deepEqual(await landedOrder(cwd, db, 'prefix'), ['Z', 'P'])
+})

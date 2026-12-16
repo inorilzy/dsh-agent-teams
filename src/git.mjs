@@ -107,10 +107,17 @@ function gitProgram(env) {
   return found
 }
 
-async function git(repo, ...args) {
+function git(repo, ...args) {
+  return runGit(repo, args)
+}
+
+async function runGit(repo, args, beforeStart) {
   if (typeof repo === 'object' && repo?.commonDir) await checkIdentity(repo)
   const env = envForCheckout()
-  const { stdout } = await exec(await gitProgram(env), args, {
+  const program = await gitProgram(env)
+  // No await between the coordinator's last admission check and starting Git.
+  beforeStart?.()
+  const { stdout } = await exec(program, args, {
     cwd: rootOf(repo),
     env,
     encoding: 'utf8',
@@ -419,11 +426,13 @@ async function checkoutInfo(repo, path) {
   return wt
 }
 
-async function workState(wt) {
+async function workState(wt, { trackedOnly = false } = {}) {
   const [head, branch, changes, admin] = await Promise.all([
     git(wt, 'rev-parse', '--verify', 'HEAD^{commit}'),
     optionalGit(wt, 'symbolic-ref', '--quiet', 'HEAD'),
-    git(wt, 'status', '--porcelain=v1', '--untracked-files=all', '-z'),
+    trackedOnly
+      ? git(wt, 'status', '--porcelain=v1', '--untracked-files=no', '--ignore-submodules=untracked', '-z')
+      : git(wt, 'status', '--porcelain=v1', '--untracked-files=all', '-z'),
     git(wt, 'rev-parse', '--absolute-git-dir'),
   ])
   const markers = [
@@ -563,6 +572,28 @@ export async function assertMergeParents(repo, candidateSha, oldTip, sourceSha) 
     parents.length === 2 && parents[0] === oid(oldTip) && parents[1] === oid(sourceSha),
     'Candidate is not the expected two-parent merge',
   )
+}
+
+// A modified test copy is not a failing test on the submitted revision. Stop
+// immediately, without attributing the result to a ticket or opening a repair.
+export class CheckIntegrityError extends Error {}
+
+export async function assertCheckedTree(repo, path, expectedSha, kind = 'probe') {
+  try {
+    verify(kind === 'probe' || kind === 'candidate', 'Expected a probe or candidate')
+    const wt = await checkoutInfo(repo, path)
+    await candidateOwner(wt, false, kind)
+    // Untracked test output is a cleanup concern. Staged output, even a new
+    // file, changes the index and must invalidate this result.
+    const state = await workState(wt, { trackedOnly: true })
+    verify(
+      state.branch === null && state.head === oid(expectedSha) && state.clean && !state.inProgress,
+      'HEAD, index or tracked files changed, or an operation is pending',
+    )
+    return state.head
+  } catch (cause) {
+    throw new CheckIntegrityError('Cannot verify ' + kind + ' at ' + expectedSha + ': ' + cause.message, { cause })
+  }
 }
 
 /** Re-check the isolated checkout after tests and before recording a green candidate. */
@@ -730,10 +761,10 @@ export async function buildTrain(repo, path, oldTip, sources) {
  */
 export async function switchCandidate(repo, path, fromSha, toSha) {
   const wt = checkoutPath(path)
-  await assertCandidate(repo, wt, fromSha)
+  await assertCheckedTree(repo, wt, fromSha, 'candidate')
   const to = await resolveRef(repo, oid(toSha))
   if (to !== fromSha) await git(wt, 'switch', '--detach', '--no-overwrite-ignore', to)
-  return assertCandidate(repo, wt, to)
+  return assertCheckedTree(repo, wt, to, 'candidate')
 }
 
 /**
@@ -805,7 +836,7 @@ export async function addProbe(repo, path, sha) {
 /** Remove only a clean probe this plugin created, at the expected commit. Never forces; keeps local files like releaseCandidate. */
 export async function releaseProbe(repo, path, sha) {
   const wt = checkoutPath(path)
-  await assertProbe(repo, wt, oid(sha))
+  await assertCheckedTree(repo, wt, sha)
   const reason = await localFilesReason(wt)
   verify(!reason, 'Probe retained: ' + reason)
   await git(repo, 'worktree', 'remove', '--', wt)
@@ -818,14 +849,14 @@ export async function firstParentCommits(repo, baseSha, tipSha) {
 }
 
 /** Compare-and-swap the unoccupied integration ref. All external writers must obey the same ownership convention. */
-export async function publishCandidate(repo, ref, oldTip, candidateSha) {
+export async function publishCandidate(repo, ref, oldTip, candidateSha, beforePublish) {
   await checkedRef(repo, ref, targetPattern)
   const old = oid(oldTip)
   const candidate = oid(candidateSha)
   const parents = await parentsOf(repo, candidate)
   verify(parents.length === 2 && parents[0] === old, 'Cannot publish a candidate built on a different tip')
   await requireUnoccupied(repo, ref)
-  await git(repo, 'update-ref', '-m', 'dsh-agent-teams: publish', ref, candidate, old)
+  await runGit(repo, ['update-ref', '-m', 'dsh-agent-teams: publish', ref, candidate, old], beforePublish)
   // From this instant the target keeps the candidate reachable. Ref housekeeping
   // must not turn a successful CAS into a failed publication for the caller.
   try {
@@ -1168,7 +1199,7 @@ export async function cleanupWorktree(repo, { path, branch, target, baseRef, roo
  * still reachable from some ref, and no local files (localFilesReason). The
  * answer is { status: 'removed' } or { status: 'skipped', reason }.
  */
-async function sweepCheckout(repo, wt, kind, registered) {
+async function sweepCheckout(repo, wt, kind, registered, expectedSha) {
   const st = await exists(wt)
   if (!st) return { status: 'removed' }
   if (st.isSymbolicLink() || !st.isDirectory()) return { status: 'skipped', reason: 'not a real directory' }
@@ -1183,6 +1214,7 @@ async function sweepCheckout(repo, wt, kind, registered) {
     await candidateOwner(wt, false, kind)
     const state = await workState(wt)
     if (state.branch !== null) return { status: 'skipped', reason: 'checkout is on a branch: ' + wt }
+    if (expectedSha && state.head !== expectedSha) return { status: 'skipped', reason: 'verifier HEAD moved: ' + wt }
     if (state.inProgress) return { status: 'skipped', reason: 'unfinished Git operation: ' + wt }
     if (!state.clean) return { status: 'skipped', reason: 'worktree has uncommitted local files: ' + wt }
     const refs = await git(repo, 'for-each-ref', '--count=1', '--format=%(refname)', '--contains', state.head, 'refs/')
@@ -1197,22 +1229,27 @@ async function sweepCheckout(repo, wt, kind, registered) {
 }
 
 /**
- * Remove probe and candidate checkouts left under a run's probes/ and
- * candidates/ directories (an interrupted process, or a release that was
- * refused while ignored files were there). Checkouts that are not plugin-owned,
+ * Remove leftover probes, candidates, and confirmed-retired verifiers. A detached
+ * verifier additionally requires a lease-bound exit record (its frozen SHA).
+ * These directories may be left after an interrupted process or a release that was
+ * refused while ignored files were there. Checkouts that are not plugin-owned,
  * hold local files or credentials, or could lose a commit stay. The caller must
  * make sure no probe or candidate of that run is in use. Never forces.
  * @returns [{ kind, path, status: 'removed' | 'skipped', reason? }]
  */
-export async function sweepCheckouts(repo, runRoot) {
+export async function sweepCheckouts(repo, runRoot, { retiredVerifiers = new Map() } = {}) {
   verify(typeof runRoot === 'string' && isAbsolute(runRoot), 'The run worktree root must be absolute')
   const results = []
   const rootKey = await pathKey(runRoot)
   const registered = new Set((await worktreeList(repo)).map((w) => w.key))
-  for (const [dir, kind] of [['probes', 'probe'], ['candidates', 'candidate']]) {
+  for (const [dir, kind] of [['probes', 'probe'], ['candidates', 'candidate'], ['verifiers', 'verifier']]) {
     const parent = join(runRoot, dir)
     let names
     try {
+      if (kind === 'verifier' && (await exists(parent))?.isSymbolicLink()) {
+        results.push({ kind, path: parent, status: 'skipped', reason: 'not a real verifier directory' })
+        continue
+      }
       names = await readdir(parent)
     } catch (err) {
       if (err.code === 'ENOENT' || err.code === 'ENOTDIR') continue
@@ -1222,7 +1259,11 @@ export async function sweepCheckouts(repo, runRoot) {
       const wt = join(parent, name)
       if (!inside(rootKey, await pathKey(wt)))
         results.push({ kind, path: wt, status: 'skipped', reason: 'outside the run worktree root' })
-      else results.push({ kind, path: wt, ...(await sweepCheckout(repo, wt, kind, registered)) })
+      else if (kind === 'verifier') {
+        const sha = retiredVerifiers.get(wt)
+        if (!sha) results.push({ kind, path: wt, status: 'skipped', reason: 'verifier exit is not confirmed' })
+        else results.push({ kind, path: wt, ...(await sweepCheckout(repo, wt, 'probe', registered, sha)) })
+      } else results.push({ kind, path: wt, ...(await sweepCheckout(repo, wt, kind, registered)) })
     }
   }
   if (results.some((r) => r.status === 'removed')) await git(repo, 'worktree', 'prune')

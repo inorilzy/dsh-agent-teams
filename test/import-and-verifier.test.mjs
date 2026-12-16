@@ -165,6 +165,10 @@ test('dag_run resolves both import_from and local manifest file paths via host t
   assert.equal(started.length, 1)
   assert.equal(started[0].manifest.spec_id, 'app')
   assert.equal(started[0].manifest.tickets[0].id, 'T01')
+  assert.equal(started[0].manifest.tickets.length, 2)
+  assert.equal(started[0].manifest.tickets[1].finalVerifier, true)
+  assert.equal(started[0].manifest.tickets[1].agent, 'verifier')
+  assert.deepEqual(started[0].manifest.tickets[1].dependsOn, ['T01'])
   assert.match(started[0].manifest.tickets[0].prompt, /Full build prompt\./)
   assert.equal(started[0].manifest.tickets[0].agent, 'implementer')
   assert.deepEqual(started[0].manifest.tickets[0].files, ['src/app.js'])
@@ -324,5 +328,5 @@ test('coordinator injects main-repo acceptance artifact dir into verifier prompt
   )
 
   assert.match(completion, /Integration branch: integration\/verify-run/)
-  assert.match(completion, /git merge integration\/verify-run/)
+  assert.ok(completion.includes('git merge --ff-only ' + await git(cwd, 'rev-parse', 'integration/verify-run')))
 })
