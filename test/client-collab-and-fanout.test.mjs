@@ -402,3 +402,148 @@ test('manifest fan-out siblings show their parallel position and model label', (
   assert.equal(text(find(plan, (n) => n.props['data-dag-fanout'] === 'RV' && /2\/2/.test(text(n)))), '并行 2/2 · acme/fast-1')
   assert.match(text(plan), /2 个并行模型实例/)
 })
+
+const fanoutCatalog = {
+  providers: [
+    { id: 'google', name: 'Google', models: [{ id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro', efforts: [{ id: 'high', name: 'High' }] }] },
+    { id: 'anthropic', name: 'Anthropic', models: [{ id: 'claude-opus-4-6', name: 'Claude Opus 4.6', efforts: [{ id: 'high', name: 'High' }] }] },
+    { id: 'openai', name: 'OpenAI', models: [{ id: 'gpt-5', name: 'GPT-5', efforts: [] }] },
+  ],
+  failures: [],
+}
+
+function fanoutAuditRun(auditorPreset = { provider: '', model: '', reasoningEffort: '' }) {
+  return {
+    key: 'f'.repeat(64), runId: 'fanout-audit', parentId: 'session-captain', mode: 'staged', attached: true,
+    revision: 'r'.repeat(64), total: 2, counts: { PENDING: 2 },
+    captain: { provider: 'google', model: 'gemini-2.5-pro' },
+    presets: [
+      { id: 'auditor', name: '审计', ...auditorPreset, maxConcurrent: 0 },
+    ],
+    tickets: [
+      {
+        id: 'AUD-1', title: '安全审计（Gemini）', kind: 'audit', status: 'PENDING', dependsOn: [], attempt: 0,
+        agent: 'auditor', fanoutFrom: 'AUD', instanceLabel: 'google/gemini-2.5-pro',
+        route: { provider: 'google', model: 'gemini-2.5-pro', reasoningEffort: '' },
+      },
+      {
+        id: 'AUD-2', title: '安全审计（Claude）', kind: 'audit', status: 'PENDING', dependsOn: [], attempt: 0,
+        agent: 'auditor', fanoutFrom: 'AUD', instanceLabel: 'anthropic/claude-opus-4-6',
+        route: { provider: 'anthropic', model: 'claude-opus-4-6', reasoningEffort: 'high' },
+      },
+    ],
+  }
+}
+
+function renderReviewRun(run, { routes = null, ticketRoutes = new Map(), clones = [] } = {}) {
+  const host = loadHost([
+    { runs: [run], selected: run }, run.key, '', null,
+    null, routes, fanoutCatalog, false, '', false,
+    new Set(), null, null, null, run.revision, run.tickets.map((t) => t.id),
+    new Set(), ticketRoutes, '', clones,
+  ])
+  const pane = host.renderSlot('sidebar.right.pane.tab', { sessionId: 'session-captain' })
+  return { host, pane, review: find(pane, (n) => n.props['data-dag-review'] !== undefined) }
+}
+
+test('manifest multi-model fan-out preserves distinct t.route in PlanReview pickers and approve choices', () => {
+  const run = fanoutAuditRun()
+  const { host, pane } = renderReviewRun(run)
+
+  const row1 = find(pane, (n) => n.props['data-dag-ticket-route'] === 'AUD-1')
+  const row2 = find(pane, (n) => n.props['data-dag-ticket-route'] === 'AUD-2')
+  assert.equal(
+    find(row1, (n) => n.props['aria-label'] === 'AUD-1 的模型').props['data-dag-model-value'],
+    JSON.stringify(['google', 'gemini-2.5-pro']),
+  )
+  assert.equal(
+    find(row2, (n) => n.props['aria-label'] === 'AUD-2 的模型').props['data-dag-model-value'],
+    JSON.stringify(['anthropic', 'claude-opus-4-6']),
+  )
+  assert.equal(find(row2, (n) => n.props['aria-label'] === 'AUD-2 的思考强度').props.value, 'high')
+  assert.equal(find(row2, (n) => n.props.className === 'dtd-ticket-route').props['data-overridden'], true)
+  assert.ok(find(row2, (n) => n.props['aria-label'] === 'AUD-2 恢复继承'))
+
+  // Cloning AUD-2 seeds the clone from AUD-2's own route, not AUD-1's.
+  host.sets.length = 0
+  find(row2, (n) => n.props['data-dag-add-clone'] === 'AUD-2').props.onClick()
+  const nextClones = JSON.parse(JSON.stringify(host.sets.findLast((v) => typeof v === 'function')([])))
+  assert.deepEqual(nextClones, [
+    { id: 'AUD-2-m2', cloneOf: 'AUD-2', provider: 'anthropic', model: 'claude-opus-4-6', reasoningEffort: 'high' },
+  ])
+
+  // Approving sends each sibling's own distinct route and memberDefaults for the template.
+  find(pane, (n) => n.type === 'button' && text(n) === '确认并启动').props.onClick()
+  assert.equal(host.posts.length, 1)
+  const [url, body] = host.posts[0]
+  assert.equal(url, 'api/agent-teams.approve')
+  assert.deepEqual(body.choices, [
+    { id: 'AUD-1', agent: 'auditor', provider: 'google', model: 'gemini-2.5-pro', reasoningEffort: '' },
+    { id: 'AUD-2', agent: 'auditor', provider: 'anthropic', model: 'claude-opus-4-6', reasoningEffort: 'high' },
+  ])
+  assert.deepEqual(body.memberDefaults, [
+    { agent: 'auditor', provider: '', model: '', reasoningEffort: '' },
+  ])
+})
+
+test('clicking 恢复继承 on a manifest fan-out sibling clears its override back to the template route', () => {
+  const run = fanoutAuditRun({ provider: 'google', model: 'gemini-2.5-pro', reasoningEffort: '' })
+  const initial = renderReviewRun(run)
+
+  // AUD-1 matches the auditor template default; AUD-2 carries a manifest override.
+  const row1Before = find(initial.pane, (n) => n.props['data-dag-ticket-route'] === 'AUD-1')
+  const row2Before = find(initial.pane, (n) => n.props['data-dag-ticket-route'] === 'AUD-2')
+  assert.equal(find(row1Before, (n) => n.props.className === 'dtd-ticket-route').props['data-overridden'], false)
+  assert.equal(find(row2Before, (n) => n.props.className === 'dtd-ticket-route').props['data-overridden'], true)
+
+  // Changing the template route updates inheriting AUD-1 without clobbering AUD-2.
+  const editedTemplate = renderReviewRun(run, {
+    routes: { auditor: { provider: 'openai', model: 'gpt-5', reasoningEffort: '' } },
+  })
+  assert.equal(
+    find(editedTemplate.pane, (n) => n.props['aria-label'] === 'AUD-1 的模型').props['data-dag-model-value'],
+    JSON.stringify(['openai', 'gpt-5']),
+  )
+  assert.equal(
+    find(editedTemplate.pane, (n) => n.props['aria-label'] === 'AUD-2 的模型').props['data-dag-model-value'],
+    JSON.stringify(['anthropic', 'claude-opus-4-6']),
+  )
+
+  // Clicking 恢复继承 on AUD-2 writes an explicit inherit marker into ticketRoutes.
+  initial.host.sets.length = 0
+  find(row2Before, (n) => n.props['aria-label'] === 'AUD-2 恢复继承').props.onClick()
+  const clearedMap = initial.host.sets.find((v) => typeof v === 'function')(new Map())
+  const afterClear = renderReviewRun(run, { ticketRoutes: clearedMap })
+  const row2After = find(afterClear.pane, (n) => n.props['data-dag-ticket-route'] === 'AUD-2')
+  assert.equal(find(row2After, (n) => n.props.className === 'dtd-ticket-route').props['data-overridden'], false)
+  assert.equal(find(row2After, (n) => n.props['aria-label'] === 'AUD-2 恢复继承'), undefined)
+  assert.equal(
+    find(row2After, (n) => n.props['aria-label'] === 'AUD-2 的模型').props['data-dag-model-value'],
+    JSON.stringify(['google', 'gemini-2.5-pro']),
+  )
+  find(afterClear.pane, (n) => n.type === 'button' && text(n) === '确认并启动').props.onClick()
+  assert.deepEqual(afterClear.host.posts[0][1].choices, [
+    { id: 'AUD-1', agent: 'auditor', provider: 'google', model: 'gemini-2.5-pro', reasoningEffort: '' },
+    { id: 'AUD-2', agent: 'auditor', provider: 'google', model: 'gemini-2.5-pro', reasoningEffort: '' },
+  ])
+})
+
+test('fan-out pills carry full tooltip text and constrain width with ellipsis clipping', () => {
+  const run = fanoutAuditRun()
+  const { pane } = renderReviewRun(run)
+  const pill1 = find(pane, (n) => n.props['data-dag-fanout'] === 'AUD' && /1\/2/.test(text(n)))
+  const pill2 = find(pane, (n) => n.props['data-dag-fanout'] === 'AUD' && /2\/2/.test(text(n)))
+  assert.equal(text(pill1), '并行 1/2 · google/gemini-2.5-pro')
+  assert.equal(text(pill2), '并行 2/2 · anthropic/claude-opus-4-6')
+  assert.match(pill1.props.title, /并行 1\/2 · google\/gemini-2\.5-pro/)
+  assert.match(pill2.props.title, /并行 2\/2 · anthropic\/claude-opus-4-6/)
+
+  const source = readFileSync(resolve(import.meta.dirname, '..', 'src', 'client.js'), 'utf8')
+  const depPillRule = source.match(/\.dtd-dep-pill\s*\{([^}]+)\}/)
+  assert.ok(depPillRule, '.dtd-dep-pill CSS rule exists')
+  assert.match(depPillRule[1], /max-width:\s*100%/)
+  assert.match(depPillRule[1], /overflow:\s*hidden/)
+  assert.match(depPillRule[1], /text-overflow:\s*ellipsis/)
+  assert.match(depPillRule[1], /min-width:\s*0/)
+  assert.doesNotMatch(depPillRule[1], /display:\s*inline-flex/, 'text-overflow: ellipsis requires a block container')
+})
