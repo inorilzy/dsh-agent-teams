@@ -12,12 +12,19 @@ import { RunStore, normalizeManifest } from '../src/store.mjs'
 
 const checks = { test: [['node', '--version']] }
 
-function createLedger(root, name, { parentId = 'captain', tickets = [{ id: 'A', title: 'A title' }] } = {}) {
+function createLedger(
+  root,
+  name,
+  { parentId = 'captain', tickets = [{ id: 'A', title: 'A title' }], maxWorkers, mode = 'active', approve } = {},
+) {
   const repo = join(root, name)
   mkdirSync(repo, { recursive: true })
   const file = join(repo, 'state.sqlite')
   const db = new RunStore(file)
-  const manifest = normalizeManifest({ spec_id: 'perf', tickets }, checks)
+  const manifest = normalizeManifest(
+    { spec_id: 'perf', ...(maxWorkers !== undefined ? { max_workers: maxWorkers } : {}), tickets },
+    checks,
+  )
   const meta = {
     runId: 'run-' + name,
     parentId,
@@ -26,8 +33,10 @@ function createLedger(root, name, { parentId = 'captain', tickets = [{ id: 'A', 
     baseSha: 'start',
     manifest,
     policyHash: 'test',
+    mode,
   }
   db.init(meta)
+  if (approve) db.approve(db.plan(), approve === true ? {} : approve)
   return { db, file, meta }
 }
 
@@ -227,4 +236,111 @@ test('1/10/30/100 runs: read cost stays flat and latency is recorded', (t) => {
   }
   t.diagnostic('history read comparison (ms, same environment):\n' + JSON.stringify(rows, null, 2))
   assert.equal(rows.length, 4)
+})
+
+test('cached history summaries track changed global maxWorkers without reopening ledgers', (t) => {
+  const root = tempRoot(t, 'dag-t10-worker-cap-cache')
+  const profile = join(root, 'profile')
+  const catalog = new RunCatalog(profile)
+  const made = [
+    addRun(catalog, root, 'omitted', { at: 1 }),
+    addRun(catalog, root, 'explicit6', { at: 2, maxWorkers: 6 }),
+    addRun(catalog, root, 'legacy16', { at: 3, maxWorkers: 16 }),
+    addRun(catalog, root, 'override2', { at: 4, maxWorkers: 16, mode: 'staged', approve: { maxWorkers: 2 } }),
+    addRun(catalog, root, 'selected', { at: 5 }),
+  ]
+  try {
+    const selectedKey = catalog.entries().find((row) => row.runId === 'run-selected').key
+    // Warm both in-memory and persisted catalog.sqlite summaries at global 16.
+    const initial = catalog.read(cold({ maxWorkers: 16 }), selectedKey)
+    const byId = (view) => Object.fromEntries(view.runs.map((row) => [row.runId, row.maxWorkers]))
+    assert.deepEqual(byId(initial), {
+      'run-omitted': 16,
+      'run-explicit6': 6,
+      'run-legacy16': 16,
+      'run-override2': 2,
+      'run-selected': 16,
+    })
+
+    // Persisted summary stores raw per-run limit (null for omitted, never frozen 16 or 0).
+    const persisted = Object.fromEntries(
+      catalog.entries().map((row) => [row.runId, JSON.parse(row.summary).maxWorkers]),
+    )
+    assert.deepEqual(persisted, {
+      'run-omitted': null,
+      'run-explicit6': 6,
+      'run-legacy16': 16,
+      'run-override2': 2,
+      'run-selected': null,
+    })
+
+    // Memory cache hit and fresh-instance persisted index hit both follow global changes with 0 history reopens.
+    for (const [globalLimit, expected] of [
+      [24, { 'run-omitted': 24, 'run-explicit6': 6, 'run-legacy16': 16, 'run-override2': 2, 'run-selected': 24 }],
+      [4, { 'run-omitted': 4, 'run-explicit6': 4, 'run-legacy16': 4, 'run-override2': 2, 'run-selected': 4 }],
+      [1, { 'run-omitted': 1, 'run-explicit6': 1, 'run-legacy16': 1, 'run-override2': 1, 'run-selected': 1 }],
+    ]) {
+      catalog.ledgerOpens = 0
+      assert.deepEqual(byId(catalog.read(cold({ maxWorkers: globalLimit }), selectedKey)), expected)
+      assert.equal(catalog.ledgerOpens, 1, 'memory cache serves all settled history rows')
+
+      const restored = new RunCatalog(profile)
+      assert.deepEqual(byId(restored.read(cold({ maxWorkers: globalLimit }), selectedKey)), expected)
+      assert.equal(restored.ledgerOpens, 1, 'persisted index cache serves all settled history rows')
+    }
+  } finally {
+    made.forEach((run) => run.db.close())
+  }
+})
+
+test('pre-upgrade unversioned cached summaries refresh once to clear frozen caps and honor approval overrides', (t) => {
+  const root = tempRoot(t, 'dag-t10-stale-cache')
+  const profile = join(root, 'profile')
+  const catalog = new RunCatalog(profile)
+  const made = [
+    addRun(catalog, root, 'omitted', { at: 1 }),
+    addRun(catalog, root, 'override2', { at: 2, maxWorkers: 16, mode: 'staged', approve: { maxWorkers: 2 } }),
+    addRun(catalog, root, 'selected', { at: 3 }),
+  ]
+  try {
+    const selectedKey = catalog.entries().find((row) => row.runId === 'run-selected').key
+    catalog.read(cold({ maxWorkers: 16 }), selectedKey)
+
+    // Rewrite catalog.sqlite rows into the pre-upgrade unversioned signature format with stale maxWorkers (0 and 16).
+    const indexDb = new DatabaseSync(catalog.index)
+    try {
+      for (const [runId, staleMax] of [['run-omitted', 0], ['run-override2', 16]]) {
+        const row = indexDb.prepare('SELECT key,summary,summarySig FROM runs WHERE runId=?').get(runId)
+        const staleSummary = { ...JSON.parse(row.summary), maxWorkers: staleMax }
+        const legacySig = row.summarySig.replace(/^v\d+\|/, '')
+        indexDb.prepare('UPDATE runs SET summary=?,summarySig=? WHERE key=?').run(
+          JSON.stringify(staleSummary),
+          legacySig,
+          row.key,
+        )
+      }
+    } finally {
+      indexDb.close()
+    }
+
+    const byId = (view) => Object.fromEntries(view.runs.map((row) => [row.runId, row.maxWorkers]))
+    const refreshed = new RunCatalog(profile)
+    assert.deepEqual(byId(refreshed.read(cold({ maxWorkers: 24 }), selectedKey)), {
+      'run-omitted': 24,
+      'run-override2': 2,
+      'run-selected': 24,
+    })
+    assert.equal(refreshed.ledgerOpens, 3, 'unversioned legacy summaries are invalidated once')
+
+    // After that one refresh, a fresh catalog serves both rows from the updated cache with 0 history reopens.
+    const cached = new RunCatalog(profile)
+    assert.deepEqual(byId(cached.read(cold({ maxWorkers: 6 }), selectedKey)), {
+      'run-omitted': 6,
+      'run-override2': 2,
+      'run-selected': 6,
+    })
+    assert.equal(cached.ledgerOpens, 1)
+  } finally {
+    made.forEach((run) => run.db.close())
+  }
 })

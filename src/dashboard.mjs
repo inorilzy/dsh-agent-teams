@@ -4,7 +4,7 @@ import { basename, dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { routeKey } from './agents.mjs'
 import { fileOverlaps } from './selection.mjs'
-import { approvedRouteOf, END_MODES, integrationOf, latestModelRoutes, latestUndeclared, latestWorkerReports, latestWorkerResults, planRevision, readIntegrity, readSupersessions } from './store.mjs'
+import { approvedRouteOf, effectiveWorkerLimit, END_MODES, integrationOf, latestModelRoutes, latestUndeclared, latestWorkerReports, latestWorkerResults, planRevision, readIntegrity, readSupersessions, readWorkerLimit } from './store.mjs'
 import { runTiming } from './timing.mjs'
 import { workerReportView } from './handoffs.mjs'
 import { publicWorkerLifecycle, readWorkerLifecycles } from './lifecycle.mjs'
@@ -17,6 +17,8 @@ import { reviewCandidate } from './review-gate.mjs'
 const route = '/api/agent-teams.dashboard'
 const noStore = { 'cache-control': 'no-store' }
 const unreadableDiagnostic = '无法读取这轮任务的 SQLite 记录。请确认原仓库及运行记录仍然可用。'
+// Version prefix invalidates older cached summaries that froze omitted caps or skipped approval overrides.
+const summaryVersion = 'v2'
 
 // A ledger writes recent pages to its -wal file, so both files decide whether a
 // cached summary is current. A settled run never changes and stays cached; only
@@ -25,7 +27,7 @@ const unreadableDiagnostic = '无法读取这轮任务的 SQLite 记录。请确
 function ledgerSignature(file) {
   try {
     const main = statSync(file)
-    let signature = main.mtimeMs + ':' + main.size
+    let signature = summaryVersion + '|' + main.mtimeMs + ':' + main.size
     try {
       const wal = statSync(file + '-wal')
       signature += '|' + wal.mtimeMs + ':' + wal.size
@@ -38,8 +40,9 @@ function ledgerSignature(file) {
   }
 }
 
-// The summary fields a history row needs, without its ticket detail. rawMaxWorkers
-// keeps the ledger's own cap so the caller can re-apply a changed host limit.
+// The summary fields a history row needs, without its ticket detail. maxWorkers
+// stores the ledger's optional explicit per-run cap (null when omitted) so the
+// caller can re-apply a changed global limit without reopening the ledger.
 function summaryOf(data) {
   return {
     available: data.available ?? true,
@@ -48,14 +51,15 @@ function summaryOf(data) {
     counts: data.counts,
     verifiedSha: data.verifiedSha ?? null,
     integrationRef: data.integrationRef ?? null,
-    maxWorkers: data.rawMaxWorkers ?? data.maxWorkers ?? null,
+    maxWorkers: Object.hasOwn(data, 'rawMaxWorkers') ? (data.rawMaxWorkers ?? null) : (data.maxWorkers ?? null),
     diagnostic: displayDiagnostic(data.diagnostic),
   }
 }
 
-function capWorkers(value, limit) {
-  if (value == null) return null
-  return Number.isInteger(limit) && limit >= 1 ? Math.min(limit, value) : value
+function effectiveMaxWorkers(data, globalLimit) {
+  if (data.available === false) return null
+  const raw = Object.hasOwn(data, 'rawMaxWorkers') ? data.rawMaxWorkers : data.maxWorkers
+  return effectiveWorkerLimit(raw, globalLimit)
 }
 
 function displayDiagnostic(value) {
@@ -316,7 +320,7 @@ export class RunCatalog {
         total: Object.values(data.counts ?? {}).reduce((sum, count) => sum + count, 0) || entry.total,
         verifiedSha: data.verifiedSha ?? null,
         integrationRef: data.integrationRef ?? null,
-        maxWorkers: capWorkers(data.rawMaxWorkers ?? data.maxWorkers, coordinator.maxWorkers),
+        maxWorkers: effectiveMaxWorkers(data, coordinator.maxWorkers),
         diagnostic: displayDiagnostic(data.diagnostic),
         // In-memory only: true when this process has a halt reason. If mode is
         // still active, the hold was not written to the ledger. Unattached or
@@ -449,12 +453,13 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
     const ready = run.mode !== 'cancelled' && total > 0 && (counts.INTEGRATED ?? 0) + supersessions.size === total && !finalPending
     const runReview = manifestJson ? reviewCandidate(db, { runId: entry.runId, mode: run.mode,
       tipSha: run.verifiedSha, manifest: JSON.parse(manifestJson), policyHash }, ready) : null
+    const rawMaxWorkers = readWorkerLimit(db, run.maxWorkers)
     const result = {
       ...fields,
       ...(runReview ? { runReview } : {}),
-      maxWorkers: Math.min(globalLimit, run.maxWorkers),
+      maxWorkers: effectiveWorkerLimit(rawMaxWorkers, globalLimit),
       // Kept raw so a later host-limit change re-applies without reopening the ledger.
-      rawMaxWorkers: run.maxWorkers ?? null,
+      rawMaxWorkers,
       total,
       counts,
       complete: ready && (!runReview || runReview.state === 'approved'),

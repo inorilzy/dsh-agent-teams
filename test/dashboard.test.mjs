@@ -14,6 +14,7 @@ import {
   mountDashboard,
   mountModels,
   providerTimeoutMs,
+  readLedger,
   resetProviderCache,
   validateMaxAgeMs,
 } from '../src/dashboard.mjs'
@@ -895,6 +896,123 @@ test('selected dashboard exposes only bounded structured evidence from its own l
   assert.deepEqual(feed.slice(0, 5).map(e => e.checkId ?? e.repairTicket ?? e.sha), ['abort','api','b'.repeat(40),'B','api'])
   assert.ok(!view.runs.some(r => 'verificationActivity' in r))
   assert.doesNotMatch(JSON.stringify(feed), /sensitive|lease|isolated|earlier-0/)
+})
+
+test('dashboard live snapshots, cold detail, and history rows report consistent effective maxWorkers across global cap changes', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'dag-worker-cap-board-'))
+  const profile = join(root, 'profile')
+  const catalog = new RunCatalog(profile)
+  const opened = []
+  t.after(() => {
+    for (const db of opened) {
+      try {
+        db.close()
+      } catch {}
+    }
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  const makeRun = (name, at, { maxWorkers, mode = 'active', approve } = {}) => {
+    const repo = join(root, name)
+    mkdirSync(repo, { recursive: true })
+    const file = join(repo, 'state.sqlite')
+    const db = new RunStore(file)
+    opened.push(db)
+    const manifest = normalizeManifest({
+      spec_id: 'cap-' + name,
+      ...(maxWorkers !== undefined ? { max_workers: maxWorkers } : {}),
+      tickets: [{ id: 'A', title: 'A title' }],
+    })
+    const meta = {
+      runId: 'run-' + name,
+      parentId: 'captain-cap',
+      repo: { root: repo, commonDir: join(repo, '.git') },
+      ref: 'refs/heads/integration/' + name,
+      baseSha: 'start',
+      manifest,
+      policyHash: 'test',
+      mode,
+    }
+    db.init(meta)
+    if (approve) db.approve(db.plan(), approve === true ? {} : approve)
+    catalog.remember(file, meta, at)
+    const entry = catalog.entries('captain-cap').find((row) => row.runId === meta.runId)
+    return { db, file, meta, entry }
+  }
+
+  const omittedStaged = makeRun('omitted-staged', 1, { mode: 'staged' })
+  const omittedApproved = makeRun('omitted-approved', 2, { mode: 'staged', approve: true })
+  const explicit6 = makeRun('explicit-6', 3, { maxWorkers: 6 })
+  const legacy16 = makeRun('legacy-16', 4, { maxWorkers: 16 })
+  const override2 = makeRun('override-2', 5, { maxWorkers: 16, mode: 'staged', approve: { maxWorkers: 2 } })
+  const unavailable = makeRun('unavailable', 6)
+  unavailable.db.close()
+  rmSync(unavailable.file, { force: true })
+
+  // Direct readLedger checks: omitted follows globalLimit (or null when omitted), never 0 or NaN.
+  const directOmitted = readLedger(omittedStaged.file, omittedStaged.entry, false, 24)
+  assert.equal(directOmitted.rawMaxWorkers, null)
+  assert.equal(directOmitted.maxWorkers, 24)
+  const directNoGlobal = readLedger(omittedApproved.file, omittedApproved.entry, true, undefined)
+  assert.equal(directNoGlobal.rawMaxWorkers, null)
+  assert.equal(directNoGlobal.maxWorkers, null)
+  const directOverride = readLedger(override2.file, override2.entry, false, 24)
+  assert.equal(directOverride.rawMaxWorkers, 2)
+  assert.equal(directOverride.maxWorkers, 2)
+  assert.equal(readLedger(override2.file, override2.entry, false, 1).maxWorkers, 1)
+  assert.equal(readLedger(legacy16.file, legacy16.entry, false, 24).maxWorkers, 16)
+
+  const liveSpecs = [
+    [omittedStaged, null],
+    [omittedApproved, null],
+    [explicit6, 6],
+    [legacy16, 16],
+    [override2, 2],
+  ]
+
+  for (const globalLimit of [16, 24, 6, 1]) {
+    const expected = {
+      [omittedStaged.entry.key]: globalLimit,
+      [omittedApproved.entry.key]: globalLimit,
+      [explicit6.entry.key]: Math.min(6, globalLimit),
+      [legacy16.entry.key]: Math.min(16, globalLimit),
+      [override2.entry.key]: Math.min(2, globalLimit),
+      [unavailable.entry.key]: null,
+    }
+
+    const liveCoordinator = {
+      maxWorkers: globalLimit,
+      runs: new Map(
+        liveSpecs.map(([run, raw]) => [
+          run.file,
+          {
+            mode: run.db.meta().mode,
+            complete: false,
+            counts: { PENDING: 1 },
+            maxWorkers: raw === null ? globalLimit : Math.min(raw, globalLimit),
+            rawMaxWorkers: raw,
+            tickets: [{ id: 'A', title: 'A title', status: 'PENDING', dependsOn: [], verify: [], attempt: 0 }],
+          },
+        ]),
+      ),
+      peek(file) {
+        return this.runs.get(file)
+      },
+    }
+    const coldCoordinator = { maxWorkers: globalLimit, runs: new Map(), peek: () => assert.fail('Unexpected attach') }
+
+    // Attached live view: both list rows and selected detail match expected effective limits.
+    const liveView = catalog.read(liveCoordinator, omittedApproved.entry.key, 'captain-cap')
+    assert.equal(liveView.selected.maxWorkers, expected[omittedApproved.entry.key])
+    for (const row of liveView.runs) assert.equal(row.maxWorkers, expected[row.key], `live list ${row.runId} @ ${globalLimit}`)
+
+    // Cold detail and unselected history rows match live snapshots at every global setting.
+    for (const [run] of liveSpecs) {
+      const coldView = catalog.read(coldCoordinator, run.entry.key, 'captain-cap')
+      assert.equal(coldView.selected.maxWorkers, expected[run.entry.key], `cold detail ${run.meta.runId} @ ${globalLimit}`)
+      for (const row of coldView.runs) assert.equal(row.maxWorkers, expected[row.key], `cold list ${row.runId} @ ${globalLimit}`)
+    }
+  }
 })
 
 // A catalog host that counts reads. models(provider) decides what each provider
