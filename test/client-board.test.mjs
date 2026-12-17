@@ -1257,22 +1257,20 @@ function stagedRun(tickets) {
   }
 }
 
-test('plan review shows the run concurrency and lets the user change it before approval', () => {
+test('plan review has no run concurrency control even when the run reports maxWorkers', () => {
   const selected = { ...reviewRun(), maxWorkers: 4 }
   const host = loadHost([{ runs: [selected], selected }, selected.key])
   const pane = host.renderSlot('sidebar.right.pane.tab', { sessionId: 'session-captain' })
   const review = find(pane, (n) => n.props['data-dag-review'] !== undefined)
-  assert.match(text(review), /最多同时 4 个/)
-  const field = find(review, (n) => n.props['aria-label'] === '同时运行工单数')
-  assert.equal(field.props.value, '4')
-  assert.equal(field.props.max, 32)
-  assert.match(text(find(review, (n) => n.props['aria-label'] === '并行')), /成员是角色模板/)
-  host.sets.length = 0
-  field.props.onChange({ target: { value: '8' } })
-  assert.ok(host.sets.includes('8'))
-  // Unchanged, the approval carries no concurrency of its own.
+  assert.doesNotMatch(text(review), /最多同时|同时运行工单数|成员是角色模板/)
+  assert.equal(find(review, (n) => n.props['aria-label'] === '同时运行工单数'), undefined)
+  assert.equal(find(review, (n) => n.props['aria-label'] === '并行'), undefined)
+  assert.equal(find(review, (n) => n.type === 'input' && n.props.type === 'number'), undefined)
+  assert.match(text(review), /3 名成员 · 5 项任务 · \d+ 条依赖/)
   find(review, (n) => n.type === 'button' && text(n) === '确认并启动').props.onClick()
-  assert.equal(Object.hasOwn(host.posts[0][1], 'maxWorkers'), false)
+  assert.equal(host.posts.length, 1)
+  assert.equal(Object.hasOwn(host.posts[0][1], 'maxWorkers'), false, 'approval never overrides concurrency')
+  assert.equal(host.posts[0][1].revision, selected.revision)
 })
 
 test('plan review turns a stale-revision 409 into a refreshed plan and asks for a fresh confirmation', async () => {
@@ -1303,9 +1301,9 @@ test('plan review turns a stale-revision 409 into a refreshed plan and asks for 
 })
 
 test('plan review keeps the edits that still apply when a ticket is appended', () => {
-  // The user has already changed concurrency and a member route before an
-  // appended ticket arrives; after the refresh the plan shows the new ticket
-  // and the earlier edits still apply.
+  // The user has already changed a ticket owner before an appended ticket
+  // arrives; after the refresh the plan shows the new ticket and the earlier
+  // edit still applies.
   const selected = { ...reviewRun(), maxWorkers: 4 }
   selected.tickets = [
     ...selected.tickets,
@@ -1320,7 +1318,7 @@ test('plan review keeps the edits that still apply when a ticket is appended', (
     '',
     null,
     // PlanReview: owners, routes, catalog, busy, error, confirmDiscard,
-    // checked, expanded, bulk, hovered, workers
+    // checked, expanded, bulk, hovered
     { D: 'implementer' },
     null,
     null,
@@ -1331,7 +1329,6 @@ test('plan review keeps the edits that still apply when a ticket is appended', (
     null,
     null,
     null,
-    '8',
   ]
   const host = loadHost(seeds, { respond: async () => ({ ok: true, status: 200, json: async () => ({ runs: [selected], selected }) }) })
   const pane = host.renderSlot('sidebar.right.pane.tab', { sessionId: 'session-captain' })
@@ -1342,13 +1339,12 @@ test('plan review keeps the edits that still apply when a ticket is appended', (
   assert.equal(find(review, (n) => n.props['aria-label'] === 'E 的负责人').props.value, 'docs')
   // The edit the user made (D -> implementer) survived the refresh and moved D under implementer.
   assert.equal(find(review, (n) => n.props['aria-label'] === 'D 的负责人').props.value, 'implementer')
-  assert.equal(find(review, (n) => n.props['aria-label'] === '同时运行工单数').props.value, '8')
 })
 
 // A plan review opened at `pinned` but now showing a polled plan with an extra
 // ticket. Seeds are the hook order: Dashboard (data, selectedKey, error,
 // lastRead) then PlanReview (owners, routes, catalog, busy, error,
-// confirmDiscard, checked, expanded, bulk, hovered, workers, pinnedRevision,
+// confirmDiscard, checked, expanded, bulk, hovered, pinnedRevision,
 // pinnedIds).
 function changedPlanSeeds(selected, { owners = null, pinned, pinnedIds }) {
   const view = { runs: [selected], selected }
@@ -1364,7 +1360,6 @@ function changedPlanSeeds(selected, { owners = null, pinned, pinnedIds }) {
     '',
     false,
     new Set(),
-    null,
     null,
     null,
     null,
@@ -1494,7 +1489,6 @@ const reviewSeeds = (selected, busy = false) => [
   '',
   false,
   new Set(),
-  null,
   null,
   null,
   null,
@@ -2094,7 +2088,7 @@ test('checked members get a header bulk model picker; a member row changes only 
   // catalog, busy, error, confirmDiscard, checked members, expanded task.
   const seeds = [{ runs: [selected], selected }, selected.key, '', null, null, null, catalog, false, '', false]
   const host = loadHost([
-    ...seeds, new Set(['implementer', 'docs']), 'T', null, null, null, selected.revision,
+    ...seeds, new Set(['implementer', 'docs']), 'T', null, null, selected.revision,
     selected.tickets.map((t) => t.id),
     new Set(['implementer', 'docs']), new Map(), '', // collapsedMembers, ticketRoutes, effortNotice
     true, ' acme FAST-1 ', false, '', false, '', false, '', true, 'Ｄｅｅｐ 2',
@@ -2161,7 +2155,7 @@ test('unified plan table shows file drawer toggle and per-field override highlig
   ])
   const seeds = [{ runs: [selected], selected }, selected.key, '', null, null, null, catalog, false, '', false]
   const host = loadHost([
-    ...seeds, new Set(), 'A', null, null, null, selected.revision,
+    ...seeds, new Set(), 'A', null, null, selected.revision,
     selected.tickets.map((t) => t.id),
     new Set(['docs']), overrides, '',
   ])
@@ -2498,6 +2492,11 @@ test('the bundle config page is the Agent preset page and no top-level plugins.t
   const page = host.renderSlot('plugins.bundle.config', {})
   const input = (label) => find(page, (n) => n.props['aria-label'] === label)
   assert.equal(input('最大 Agent 数量').props.value, '6')
+  // The global limit stays editable here; plan review no longer has its own.
+  host.sets.length = 0
+  input('最大 Agent 数量').props.onChange({ target: { value: '20' } })
+  const edit = host.sets.find((v) => typeof v === 'function')(null)
+  assert.equal(edit.draft.maxWorkers, '20')
   // Saved presets show as a compact list; fields appear only while editing.
   assert.equal(input('docs 的模型'), undefined)
   const row = find(page, (n) => n.props['data-dag-preset'] === 'docs')

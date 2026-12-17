@@ -374,6 +374,18 @@ test(
     assert.deepEqual(firstTickets.get('B').verify, [], 'B has no command of its own')
     await third.waitForSelector('[data-dag-task="A"]', { visible: true })
     await third.waitForSelector('[data-dag-task="B"]', { visible: true })
+    // The plan sets maxWorkers, yet the review keeps no run concurrency of its own.
+    assert.equal(first.selected.maxWorkers, 2)
+    assert.deepEqual(
+      await third.$eval('[aria-label="执行前计划审查"]', (el) => ({
+        field: !!el.querySelector('[aria-label="同时运行工单数"], [aria-label="并行"], input[type="number"]'),
+        copy: /最多同时|同时运行工单数|成员是角色模板/.test(el.textContent),
+      })),
+      { field: false, copy: false },
+      'the review has no concurrency field, card or summary',
+    )
+    if (process.env.DSH_TEST_REVIEW_SCREENSHOT)
+      await (await third.$('[aria-label="执行前计划审查"]')).screenshot({ path: resolve(process.env.DSH_TEST_REVIEW_SCREENSHOT) })
 
     // The panel shows every manual command as an exact argv, including the
     // space-bearing and the empty argument.
