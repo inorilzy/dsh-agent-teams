@@ -873,7 +873,7 @@ test('config page lists agent presets with model and effort pickers from the hos
     },
     catalog,
   )
-  const section = find(root, (n) => n.props['aria-label'] === '预设 Agent')
+  const section = find(root, (n) => n.props['aria-label'] === 'Agent 模板列表')
   const select = (label) => find(section, (n) => n.type === 'select' && n.props['aria-label'] === label)
   const model = select('docs 的模型')
   assert.equal(model.props.value, JSON.stringify(['acme', 'deep-2']))
@@ -897,7 +897,7 @@ test('a saved model missing from the catalog stays selectable and is flagged', (
 test('without saved presets the config page starts from the built-in presets', async () => {
   const { builtinAgents } = await import('../src/agents.mjs')
   const root = editorFor({}, { providers: [], failures: [] })
-  const section = find(root, (n) => n.props['aria-label'] === '预设 Agent')
+  const section = find(root, (n) => n.props['aria-label'] === 'Agent 模板列表')
   const values = (label) =>
     findAll(section, (n) => n.props['aria-label'] === label).map((n) => n.props.value)
   assert.deepEqual(values('Agent ID'), Object.keys(builtinAgents))
@@ -1156,7 +1156,7 @@ test('plan review: named members with their tasks and model, compact task list, 
   assert.match(text(review), /3 名成员 · 5 项任务 · 4 条依赖/)
   for (const step of ['审查计划', '确认模型', '开始执行']) assert.doesNotMatch(text(review), new RegExp(step))
   // The captain is the first row of the member list, without a checkbox or model picker.
-  const block = find(review, (n) => n.props['aria-label'] === '成员与模型')
+  const block = find(review, (n) => n.props['aria-label'] === 'Agent 模板与执行实例')
   assert.equal(findAll(review, (n) => n.props['data-dag-captain'] !== undefined).length, 1)
   const captainRow = find(block, (n) => n.props['data-dag-captain'] !== undefined)
   assert.ok(captainRow, 'the captain row sits in the member list')
@@ -1173,7 +1173,7 @@ test('plan review: named members with their tasks and model, compact task list, 
   assert.equal(ownedCell.props.title, 'A、C、B', 'collapsed rows retain the actual ticket IDs')
   assert.equal(ownedCell.props['aria-expanded'], true)
   assert.doesNotMatch(text(find(members[0], (n) => n.props.className === 'dtd-member-name')), /负责/)
-  assert.match(text(find(block, (n) => n.props.className === 'dtd-member-head')), /成员.*任务与依赖.*模型.*思考强度/)
+  assert.match(text(find(block, (n) => n.props.className === 'dtd-member-head')), /Agent 模板.*Worker 实例（工单）.*模型.*思考强度/)
   assert.doesNotMatch(text(members[0]), /implementer/, 'members show their name, not the preset ID')
   const field = (label) => find(review, (n) => n.props['aria-label'] === label)
   assert.equal(field('实现者 的模型').props['data-dag-model-value'], JSON.stringify(['acme', 'deep-2']))
@@ -2090,7 +2090,7 @@ test('checked members get a header bulk model picker; a member row changes only 
   const host = loadHost([
     ...seeds, new Set(['implementer', 'docs']), 'T', null, null, selected.revision,
     selected.tickets.map((t) => t.id),
-    new Set(['implementer', 'docs']), new Map(), '', // collapsedMembers, ticketRoutes, effortNotice
+    new Set(['implementer', 'docs']), new Map(), '', [], // collapsedMembers, ticketRoutes, effortNotice, clones
     true, ' acme FAST-1 ', false, '', false, '', false, '', true, 'Ｄｅｅｐ 2',
   ])
   const pane = host.renderSlot('sidebar.right.pane.tab', { sessionId: 'session-captain' })
@@ -2491,10 +2491,10 @@ test('the bundle config page is the Agent preset page and no top-level plugins.t
   assert.deepEqual([...host.namespaces], ['dsh-agent-teams'])
   const page = host.renderSlot('plugins.bundle.config', {})
   const input = (label) => find(page, (n) => n.props['aria-label'] === label)
-  assert.equal(input('最大 Agent 数量').props.value, '6')
+  assert.equal(input('每个会话最大并发 Worker 数量').props.value, '6')
   // The global limit stays editable here; plan review no longer has its own.
   host.sets.length = 0
-  input('最大 Agent 数量').props.onChange({ target: { value: '20' } })
+  input('每个会话最大并发 Worker 数量').props.onChange({ target: { value: '20' } })
   const edit = host.sets.find((v) => typeof v === 'function')(null)
   assert.equal(edit.draft.maxWorkers, '20')
   // Saved presets show as a compact list; fields appear only while editing.
@@ -2502,7 +2502,7 @@ test('the bundle config page is the Agent preset page and no top-level plugins.t
   const row = find(page, (n) => n.props['data-dag-preset'] === 'docs')
   assert.match(text(row), /docs/)
   assert.match(text(row), /宿主默认模型/)
-  assert.match(text(row), /同时运行 ≤ 2/)
+  assert.match(text(row), /每会话 ≤ 2 个 Worker/)
   assert.ok(find(row, (n) => n.type === 'button' && text(n) === '编辑'))
   assert.equal(input('验收超时（毫秒）'), undefined)
   assert.equal(find(page, (n) => n.type === 'h3' && text(n) === '验收命令'), undefined)
@@ -2524,9 +2524,9 @@ test('collapsed preset rows summarise model, effort and limit; an expanded row s
   assert.deepEqual(rows.map((r) => r.props['data-dag-preset']), ['docs', 'tests'])
   assert.match(text(rows[0]), /文档/)
   assert.match(text(rows[0]), /Deep 2 · High/)
-  assert.match(text(rows[0]), /不单独限制/)
+  assert.match(text(rows[0]), /仅受会话上限/)
   assert.match(text(rows[1]), /Fast 1/)
-  assert.match(text(rows[1]), /同时运行 ≤ 3/)
+  assert.match(text(rows[1]), /每会话 ≤ 3 个 Worker/)
   assert.equal(find(collapsed, (n) => n.props['aria-label'] === 'docs 的模型'), undefined)
 
   const one = editorFor(value, catalog, new Set([1]))
@@ -2538,9 +2538,9 @@ test('collapsed preset rows summarise model, effort and limit; an expanded row s
 
 test('the full settings form also edits each preset limit', () => {
   const root = editorFor({ agents: { docs: { instructions: 'x', maxConcurrent: 3 } } }, catalog)
-  const field = find(root, (n) => n.props['aria-label'] === 'docs 的同时运行上限')
+  const field = find(root, (n) => n.props['aria-label'] === 'docs 的每个会话该模板最大并发 Worker 数量')
   assert.equal(field.props.value, '3')
-  assert.ok(find(root, (n) => n.props['aria-label'] === '最大并发工单数'))
+  assert.ok(find(root, (n) => n.props['aria-label'] === '每个会话最大并发 Worker 数量'))
 })
 
 // Dashboard hook order: data, selectedKey, error, lastRead.
@@ -3027,7 +3027,7 @@ test('a pending ticket leaves backoff when the page clock is minutes slow', () =
     receivedAt: startedAt,
     clockNow: startedAt,
   }).paint()
-  assert.match(text(retryRow(root)), /可派工/)
+  assert.match(text(retryRow(root)), /待派工/)
   assert.doesNotMatch(text(retryRow(root)), /等待退避重试/)
   assert.doesNotMatch(text(retryRow(root)), /下次可重试/)
 })
@@ -3047,7 +3047,7 @@ test('backoff ends once the local time since the snapshot passes retryAt', () =>
   assert.match(text(retryRow(board.paint())), /等待退避重试/)
   board.clock.now += 16_000
   const later = board.paint()
-  assert.match(text(retryRow(later)), /可派工/)
+  assert.match(text(retryRow(later)), /待派工/)
   assert.doesNotMatch(text(retryRow(later)), /等待退避重试/)
 })
 
@@ -3467,8 +3467,10 @@ test('collaboration shows just the graph until a node is selected, then only one
   const card=find(next,n=>n.props['aria-label']==='成员收发记录')
   assert.match(text(card),/B 向队长.*答复 B/)
   assert.doesNotMatch(text(card),/A 向队长/)
+  // A narrow pane keeps the graph; no member dropdown replaces it.
   const narrow=boardFor(tickets,{...opts,width:280})
-  assert.ok(find(narrow,n=>n.type==='select'&&n.props['aria-label']==='选择成员'))
+  assert.ok(find(narrow,n=>n.props['data-dag-collab-map']===3&&n.props['data-layout']==='grid'))
+  assert.equal(findAll(narrow,n=>n.type==='select'&&n.props['aria-label']==='选择成员').length,0)
   assert.equal(findAll(narrow,n=>n.props['data-dag-agent-history']).length,0)
 })
 
