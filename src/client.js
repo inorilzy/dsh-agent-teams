@@ -310,8 +310,8 @@ window.__ModuleLoader__.load({
 .dtd-override-dot {width:.4rem;height:.4rem;border-radius:50%;background:var(--dtd-work);flex:none}
 .dtd-panel .dtd-ticket-clear {padding:0 .12rem;border:0;background:transparent;color:var(--dtd-work);font-size:.75rem;line-height:1.2}
 .dtd-panel .dtd-ticket-clear:hover {text-decoration:underline;background:transparent}
-.dtd-ticket-meta {display:flex;align-items:center;gap:.24rem .3rem;flex-wrap:wrap;min-width:0}
-.dtd-dep-pill {display:inline-flex;align-items:center;padding:.08rem .36rem;border-radius:.32rem;background:color-mix(in srgb,currentColor 9%,transparent);border:1px solid color-mix(in srgb,var(--dtd-line) 85%,transparent);font-size:.73rem;font-variant-numeric:tabular-nums;white-space:nowrap;opacity:.88}
+.dtd-ticket-meta {display:flex;align-items:center;gap:.24rem .3rem;flex-wrap:wrap;min-width:0;max-width:100%}
+.dtd-dep-pill {display:inline-block;max-width:100%;min-width:0;box-sizing:border-box;padding:.08rem .36rem;border-radius:.32rem;background:color-mix(in srgb,currentColor 9%,transparent);border:1px solid color-mix(in srgb,var(--dtd-line) 85%,transparent);font-size:.73rem;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;opacity:.88}
 .dtd-panel .dtd-files-toggle {display:inline-flex;align-items:center;gap:.2rem;padding:.08rem .36rem;border-radius:.32rem;font-family:ui-monospace,monospace;font-size:.72rem;font-variant-numeric:tabular-nums;background:color-mix(in srgb,currentColor 4%,transparent);border-color:color-mix(in srgb,var(--dtd-line) 80%,transparent);white-space:nowrap}
 .dtd-panel .dtd-files-toggle:hover,.dtd-panel .dtd-files-toggle[aria-expanded=true] {border-color:color-mix(in srgb,currentColor 38%,transparent)}
 .dtd-panel .dtd-reassign {width:auto;field-sizing:content;max-width:6.2rem;min-width:0;padding:.08rem .22rem;font-size:.75rem;background:var(--dsw-alias-bg-layer-1,Canvas);border-color:transparent;opacity:.86}
@@ -2888,18 +2888,33 @@ window.__ModuleLoader__.load({
       const allIds = [
         ...new Set([...presets.map((p) => p.id), ...Object.values(plannedOwners), ...Object.values(currentOwners)]),
       ]
+      const sameRoute = (a, b) => a.provider === b.provider && a.model === b.model && a.reasoningEffort === b.reasoningEffort
+      const hasRoute = (r) => Boolean(r && (r.provider || r.model || r.reasoningEffort))
       const plannedRoutes = Object.fromEntries(
         allIds.map((id) => {
-          const first = run.tickets.find((t) => (t.agent ?? '') === id && t.route)
-          return [id, routeFields(first ? first.route : presetOf(id))]
+          const fallback = routeFields(presetOf(id))
+          const ownedPlanned = run.tickets.filter((t) => (t.agent ?? '') === id)
+          if (!ownedPlanned.length) return [id, fallback]
+          const routesOf = ownedPlanned.map((t) => (t.route ? routeFields(t.route) : fallback))
+          const first = routesOf[0]
+          const uniform = routesOf.every((r) => sameRoute(r, first))
+          return [id, uniform ? first : fallback]
         }),
       )
       const currentRoutes = routes ?? plannedRoutes
       const routeOf = (id) => currentRoutes[id] ?? routeFields(presetOf(id))
       const owned = (id) => run.tickets.filter((t) => currentOwners[t.id] === id)
+      const manifestRoute = (t) => {
+        const owner = plannedOwners[t.id]
+        if (currentOwners[t.id] !== owner || !t.route) return null
+        const planned = routeFields(t.route)
+        if (!hasRoute(planned) || sameRoute(planned, plannedRoutes[owner] ?? routeFields(presetOf(owner)))) return null
+        return planned
+      }
       const ticketEdit = (t) => {
         const edit = ticketRoutes.get(t.id)
-        return edit?.owner === currentOwners[t.id] ? edit.fields : null
+        if (edit?.owner === currentOwners[t.id]) return edit.fields
+        return manifestRoute(t)
       }
       const ticketRoute = (t) => {
         const fields = ticketEdit(t)
@@ -2912,6 +2927,12 @@ window.__ModuleLoader__.load({
       const dropTicketRoute = (id) => setTicketRoutes((old) => {
         const next = new Map(old)
         next.delete(id)
+        return next
+      })
+      const resetTicketRoute = (t) => setTicketRoutes((old) => {
+        const next = new Map(old)
+        if (manifestRoute(t)) next.set(t.id, { owner: currentOwners[t.id], fields: null })
+        else next.delete(t.id)
         return next
       })
       const changeTicketRoute = (t, fn) => {
@@ -3244,7 +3265,7 @@ window.__ModuleLoader__.load({
                         appendedTag(t),
                         fields && h('span', { className: 'dtd-override-badge' },
                           h('span', { className: 'dtd-override-dot', 'aria-hidden': true }),
-                          button('恢复继承', () => { dropTicketRoute(t.id); setEffortNotice('') }, {
+                          button('恢复继承', () => { resetTicketRoute(t); setEffortNotice('') }, {
                             className: 'dtd-ticket-clear', 'aria-label': t.id + ' 恢复继承', disabled: busy,
                           }),
                         ),
@@ -3252,11 +3273,15 @@ window.__ModuleLoader__.load({
                     ),
                     h('div', { className: 'dtd-ticket-meta' },
                       readOnlyKind(t) && h('span', { className: 'dtd-dep-pill', 'data-dag-kind': t.kind }, readOnlyKind(t)),
-                      t.fanoutFrom && h('span', {
-                        className: 'dtd-dep-pill', 'data-dag-fanout': t.fanoutFrom,
-                        title: '同一任务的并行实例：' + fanouts.get(t.fanoutFrom).join('、'),
-                      }, '并行 ' + (fanouts.get(t.fanoutFrom).indexOf(t.id) + 1) + '/' + fanouts.get(t.fanoutFrom).length +
-                        (t.instanceLabel ? ' · ' + t.instanceLabel : '')),
+                      t.fanoutFrom && (() => {
+                        const siblings = fanouts.get(t.fanoutFrom)
+                        const label = '并行 ' + (siblings.indexOf(t.id) + 1) + '/' + siblings.length +
+                          (t.instanceLabel ? ' · ' + t.instanceLabel : '')
+                        return h('span', {
+                          className: 'dtd-dep-pill', 'data-dag-fanout': t.fanoutFrom,
+                          title: label + '（同一任务的并行实例：' + siblings.join('、') + '）',
+                        }, label)
+                      })(),
                       t.dependsOn.length > 0 && h('span', {
                         className: 'dtd-dep-pill', 'data-dag-deps': t.id,
                         title: '依赖 ' + t.dependsOn.join('、'),
@@ -3320,8 +3345,10 @@ window.__ModuleLoader__.load({
                         }),
                       ),
                     ),
-                    h('div', { className: 'dtd-ticket-meta' },
-                      h('span', { className: 'dtd-dep-pill' }, '并行 ' + (i + 2) + '/' + (clonesOf(t.id).length + 1))),
+                    h('div', { className: 'dtd-ticket-meta' }, (() => {
+                      const cloneLabel = '并行 ' + (i + 2) + '/' + (clonesOf(t.id).length + 1)
+                      return h('span', { className: 'dtd-dep-pill', title: cloneLabel }, cloneLabel)
+                    })()),
                     h(ModelPicker, {
                       agent: c, label: c.id, catalog: models, bare: true, searchable: true, disabled: busy,
                       effortLabel: '思考强度', preserveEffort: true, modify: (fn) => changeClone(c.id, fn),
