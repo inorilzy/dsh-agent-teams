@@ -405,18 +405,19 @@ test('non-16 global cap (> 16 and < 16), explicit 16 distinction, live updateSet
   }
 })
 
-test('multiple runs share global capacity without exceeding it, diagnose worker-capacity, and backfill across runs', { timeout: limit(120000) }, async (t) => {
+test('same-session runs share maxWorkers and backfill while different parentId sessions stay independent', { timeout: limit(120000) }, async (t) => {
   const { cwd } = await repo(t)
   const holds = new Map()
   const started = new Map()
-  let active = 0
-  let peak = 0
+  const activeByParent = new Map()
+  const peakByParent = new Map()
   const co = new Coordinator({
     maxWorkers: 4,
     autoCleanup: false,
     launch: async (job) => {
-      active++
-      peak = Math.max(peak, active)
+      const next = (activeByParent.get(job.parentId) ?? 0) + 1
+      activeByParent.set(job.parentId, next)
+      peakByParent.set(job.parentId, Math.max(peakByParent.get(job.parentId) ?? 0, next))
       if (!started.has(job.runId)) started.set(job.runId, [])
       started.get(job.runId).push(job.ticketId)
       const h = gate()
@@ -429,7 +430,7 @@ test('multiple runs share global capacity without exceeding it, diagnose worker-
             await commit(job)
             return { ok: true }
           } finally {
-            active--
+            activeByParent.set(job.parentId, (activeByParent.get(job.parentId) ?? 1) - 1)
           }
         })(),
       }
@@ -438,27 +439,38 @@ test('multiple runs share global capacity without exceeding it, diagnose worker-
   try {
     const q1 = { cwd, parentId: 'captain', runId: 'share-1' }
     const q2 = { cwd, parentId: 'captain', runId: 'share-2' }
+    const qOther = { cwd, parentId: 'captain-other', runId: 'isolated-other' }
     await co.start({ ...q1, manifest: { spec_id: 'share-1', tickets: tickets(4, 'R1T') } })
-    await until(() => (started.get('share-1')?.length ?? 0) === 4, 'run 1 fills global 4')
+    await until(() => (started.get('share-1')?.length ?? 0) === 4, 'run 1 fills captain session cap 4')
 
-    // Run 2 starts while global pool is full -> 0 dispatched and diagnosis reports worker-capacity
+    // Run 2 in the SAME parentId starts while session pool is full -> 0 dispatched and worker-capacity diagnosis
     await co.start({ ...q2, manifest: { spec_id: 'share-2', tickets: tickets(3, 'R2T') } })
     await sleep(120)
     assert.equal(started.get('share-2')?.length ?? 0, 0)
-    assert.equal((await co.status(q2)).runDiagnosis?.kind, 'worker-capacity')
+    const s2Blocked = await co.status(q2)
+    assert.equal(s2Blocked.runDiagnosis?.kind, 'worker-capacity')
+    assert.equal(s2Blocked.runDiagnosis?.scope, 'session')
+    assert.deepEqual(s2Blocked.tickets[0].waitReason, { kind: 'session-capacity', active: 4, limit: 4 })
 
-    // Releasing 2 slots in run 1 immediately backfills 2 tickets in run 2, total never exceeds 4
+    // Run in a DIFFERENT parentId starts independently and reaches its own full maxWorkers=4
+    await co.start({ ...qOther, manifest: { spec_id: 'isolated-other', tickets: tickets(4, 'OT') } })
+    await until(() => (started.get('isolated-other')?.length ?? 0) === 4, 'other parentId reaches full cap 4 independently')
+    assert.equal(started.get('share-2')?.length ?? 0, 0, 'captain run 2 stays blocked by captain session cap')
+
+    // Releasing 2 slots in captain run 1 backfills 2 tickets in captain run 2, captain peak never exceeds 4
     for (const id of started.get('share-1').slice(0, 2)) holds.get('share-1:' + id).release()
-    await until(() => (started.get('share-2')?.length ?? 0) === 2, 'run 2 backfills 2 freed global slots')
-    assert.equal(peak, 4, 'combined concurrency across runs never exceeds global 4')
+    await until(() => (started.get('share-2')?.length ?? 0) === 2, 'run 2 backfills 2 freed session slots')
+    assert.equal(peakByParent.get('captain'), 4, 'combined concurrency in captain never exceeds 4')
+    assert.equal(peakByParent.get('captain-other'), 4, 'other parentId independently reached 4')
 
     for (const h of holds.values()) h.release()
     await until(async () => {
       for (const h of holds.values()) h.release()
-      const [s1, s2] = await Promise.all([co.status(q1), co.status(q2)])
-      return s1.complete && s2.complete
-    }, 'both runs complete')
-    assert.equal(peak, 4)
+      const [s1, s2, s3] = await Promise.all([co.status(q1), co.status(q2), co.status(qOther)])
+      return s1.complete && s2.complete && s3.complete
+    }, 'all three runs complete')
+    assert.equal(peakByParent.get('captain'), 4)
+    assert.equal(peakByParent.get('captain-other'), 4)
   } finally {
     for (const h of holds.values()) h.release()
     await co.close()
