@@ -84,7 +84,8 @@ test('plan aliases, defaults and declared artifact dependencies', () => {
     ],
     { external_inputs: ['database'] },
   )
-  assert.equal(m.maxWorkers, 16)
+  assert.equal(Object.hasOwn(m, 'maxWorkers'), false)
+  assert.equal(manifest([ticket('A')], { max_workers: 16 }).maxWorkers, 16)
   assert.equal(m.baseRef, 'refs/heads/main')
   assert.deepEqual(m.tickets[1].dependsOn, ['A'])
   assert.deepEqual(normalizeManifest(m, checks), m)
@@ -133,11 +134,24 @@ test('a ticket agent preset is frozen into the manifest; tickets without one are
     JSON.stringify(normalizeManifest(plan([ticket('A')]), checks, agents)),
     JSON.stringify(manifest([ticket('A')])),
   )
-  // Bytes produced by the 0.2.0 normalizer for the same plan.
+  // Omitting max_workers omits maxWorkers from the stored manifest JSON.
   assert.equal(
     JSON.stringify(
       normalizeManifest(
         plan([ticket('A'), { ...ticket('B', ['A']), kind: 'code', produces: ['api'], acceptance: ['ok'] }]),
+        checks,
+        agents,
+      ),
+    ),
+    '{"specId":"test","baseRef":"refs/heads/main","tickets":[' +
+      '{"id":"A","title":"Implement A","prompt":"Implement A","dependsOn":[],"verify":["unit"],"acceptance":[]},' +
+      '{"id":"B","title":"Implement B","prompt":"Implement B","dependsOn":["A"],"verify":["unit"],"acceptance":["ok"],"kind":"code","produces":["api"]}]}',
+  )
+  // An explicit max_workers: 16 is still persisted distinctly from omitted.
+  assert.equal(
+    JSON.stringify(
+      normalizeManifest(
+        { ...plan([ticket('A'), { ...ticket('B', ['A']), kind: 'code', produces: ['api'], acceptance: ['ok'] }]), max_workers: 16 },
         checks,
         agents,
       ),
@@ -415,7 +429,7 @@ test('the user concurrency chosen at approval replaces the manifest max_workers 
       manifest: spec,
       mode: 'staged',
     })
-    assert.equal(db.workerLimit(), spec.maxWorkers)
+    assert.equal(db.workerLimit(), null)
     assert.throws(() => db.approve(spec.tickets, { maxWorkers: 0 }), /1 to 32/)
     assert.throws(() => db.approve(spec.tickets, { maxWorkers: 33 }), /1 to 32/)
     assert.equal(db.approve(spec.tickets, { maxWorkers: 1 }), true)
