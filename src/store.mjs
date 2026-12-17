@@ -491,6 +491,37 @@ export function trainSizeOf(manifest) {
   return Number.isSafeInteger(value) && value >= 1 ? value : defaultTrainSize
 }
 
+const isWorkerLimit = (value) => Number.isInteger(value) && value >= 1 && value <= 32
+
+/**
+ * Effective worker cap for one run. An omitted per-run limit (`null`/`undefined`)
+ * follows the live global limit; an explicit `1..32` per-run limit only narrows it
+ * and never exceeds the global limit. Returns `null` if neither is a valid `1..32` integer.
+ */
+export function effectiveWorkerLimit(runLimit, globalLimit) {
+  const run = isWorkerLimit(runLimit) ? runLimit : null
+  const global = isWorkerLimit(globalLimit) ? globalLimit : null
+  if (run !== null && global !== null) return Math.min(global, run)
+  return run ?? global
+}
+
+/**
+ * Read a ledger's optional explicit per-run worker cap: the latest approval
+ * override when recorded, else the manifest's explicit `maxWorkers`, or `null`
+ * when omitted (meaning the run follows the live global cap).
+ */
+export function readWorkerLimit(db, manifestMaxWorkers) {
+  const row = db
+    .prepare("SELECT details FROM events WHERE type='run_approved' ORDER BY rowid DESC LIMIT 1")
+    .get()
+  const chosen = row ? JSON.parse(row.details).maxWorkers : undefined
+  if (isWorkerLimit(chosen)) return chosen
+  const planned = manifestMaxWorkers !== undefined
+    ? manifestMaxWorkers
+    : JSON.parse(db.prepare('SELECT manifest FROM run WHERE singleton=1').get()?.manifest ?? '{}').maxWorkers
+  return isWorkerLimit(planned) ? planned : null
+}
+
 function integrationMode(value, field) {
   if (!INTEGRATION_MODES.includes(value))
     throw new TypeError(field + ' must be one of ' + INTEGRATION_MODES.join(', '))
@@ -582,9 +613,13 @@ export function normalizeManifest(input, checkRegistry = {}, agentRegistry = {},
   }
   const specId = safeId(rawSpecId, 'specId')
   const baseRef = gitRef(input.baseRef ?? input.base_ref ?? 'main')
-  const maxWorkers = input.maxWorkers ?? input.max_workers ?? 16
-  if (!Number.isInteger(maxWorkers) || maxWorkers < 1 || maxWorkers > 32)
-    throw new RangeError('maxWorkers must be an integer between 1 and 32')
+  const rawMaxWorkers = input.maxWorkers !== undefined ? input.maxWorkers : input.max_workers
+  let maxWorkers
+  if (rawMaxWorkers !== undefined) {
+    if (!isWorkerLimit(rawMaxWorkers))
+      throw new RangeError('maxWorkers must be an integer between 1 and 32')
+    maxWorkers = rawMaxWorkers
+  }
   if (!Array.isArray(input.tickets) || !input.tickets.length)
     throw new TypeError('tickets must be a non-empty array')
   const externalInputs = strings(input.externalInputs ?? input.external_inputs, 'externalInputs')
@@ -598,12 +633,12 @@ export function normalizeManifest(input, checkRegistry = {}, agentRegistry = {},
   const integration = normalizeIntegration(input.integration, defaults)
   const used = new Set(tickets.flatMap((t) => t.verify))
   const checkMeta = normalizeCheckMeta(input.check_meta ?? input.checkMeta, defaults.checkMeta, used)
-  // Both fields are written only when they change something, so a default
-  // manifest keeps the exact JSON (and run identity) of earlier versions.
+  // Optional fields (including maxWorkers) are written only when explicitly set,
+  // so omitted max_workers stays distinct from an explicit 16 in persistence and replay.
   return {
     specId,
     baseRef,
-    maxWorkers,
+    ...(maxWorkers !== undefined ? { maxWorkers } : {}),
     tickets,
     ...(specSnapshot ? { specSnapshot } : {}),
     ...(usagePrices ? { usagePrices } : {}),
@@ -902,7 +937,7 @@ export class RunStore {
    * @returns true when the run was staged and is now active.
    */
   approve(tickets, { maxWorkers, memberDefaults } = {}) {
-    if (maxWorkers !== undefined && (!Number.isInteger(maxWorkers) || maxWorkers < 1 || maxWorkers > 32))
+    if (maxWorkers !== undefined && !isWorkerLimit(maxWorkers))
       throw new TypeError('maxWorkers must be an integer from 1 to 32')
     return this.#transaction(() => {
       const run = this.meta()
@@ -932,13 +967,9 @@ export class RunStore {
     })
   }
 
-  /** How many tickets may run at once: the user's choice at approval, else the manifest's. */
+  /** Explicit per-run worker cap (approval override, else manifest maxWorkers), or null when omitted. */
   workerLimit() {
-    const row = this.#db
-      .prepare("SELECT details FROM events WHERE type='run_approved' ORDER BY rowid DESC LIMIT 1")
-      .get()
-    const chosen = row ? JSON.parse(row.details).maxWorkers : undefined
-    return Number.isInteger(chosen) && chosen >= 1 && chosen <= 32 ? chosen : this.meta().manifest.maxWorkers
+    return readWorkerLimit(this.#db, this.meta()?.manifest?.maxWorkers)
   }
 
   /** The manifest check IDs the user saw and approved; empty before approval and for older approvals. */
@@ -1098,9 +1129,11 @@ export class RunStore {
     return this.#db.prepare("SELECT createdAt FROM events WHERE type='run_started' ORDER BY rowid LIMIT 1").get().createdAt
   }
 
-  claim(id, { baseSha, childId, path, branch, dispatchVersion }) {
+  claim(id, { baseSha, childId, path, branch, dispatchVersion, maxWorkers }) {
     for (const [field, value] of Object.entries({ baseSha, childId, path, branch })) text(value, field)
     if (dispatchVersion !== undefined && dispatchVersion !== 1) throw new TypeError('unsupported dispatch version')
+    if (maxWorkers !== undefined && !isWorkerLimit(maxWorkers))
+      throw new RangeError('maxWorkers must be an integer between 1 and 32')
     return this.#transaction(() => {
       const run = this.meta()
       if (!run || run.mode !== 'active') return null
@@ -1115,8 +1148,9 @@ export class RunStore {
       const retired = this.#db.prepare('SELECT 1 FROM retired_resources WHERE kind=? AND value=?')
       if (resourceKeys({ path, branch, childId }).some(([kind, value]) => retired.get(kind, value)))
         return null
+      const limit = effectiveWorkerLimit(this.workerLimit(), maxWorkers)
       const active = this.#db.prepare("SELECT COUNT(*) AS n FROM tickets WHERE status='RUNNING'").get().n
-      if (active >= this.workerLimit()) return null
+      if (limit !== null && active >= limit) return null
       const budget = this.budgetStatus(run.manifest.budget)
       if (budget?.blocked) return null
       const lease = randomUUID()

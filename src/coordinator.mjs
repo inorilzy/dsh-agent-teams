@@ -11,6 +11,7 @@ import { fileOverlaps, selectChecks, undeclaredFiles } from './selection.mjs'
 import {
   agentSpec,
   approvedRouteOf,
+  effectiveWorkerLimit,
   END_MODES,
   integrationOf,
   ledgerSnapshot,
@@ -411,6 +412,12 @@ export class Coordinator {
     return cap > 0 && (this.activeByAgent.get(agent) ?? 0) >= cap
   }
 
+  // Effective concurrency cap for one run against the live global maxWorkers.
+  // A null run.limit means the run follows global capacity with no extra per-run cap.
+  _effectiveLimit(run) {
+    return effectiveWorkerLimit(run.limit, this.maxWorkers)
+  }
+
   updateSettings({
     checks,
     agents = this.agents,
@@ -474,6 +481,8 @@ export class Coordinator {
       !this.stopping && typeof parentId === 'string' && parentId.length,
       'A live captain is required',
     )
+    if (maxWorkers !== undefined)
+      requireValue(Number.isInteger(maxWorkers) && maxWorkers >= 1 && maxWorkers <= 32, 'maxWorkers must be 1..32')
     const manifest = normalizeManifest(input, checks, this.agents, {
       integrationMode: this.integrationMode,
       selectChecksByFiles: this.selectChecksByFiles,
@@ -495,7 +504,8 @@ export class Coordinator {
       meta.policyHash === policyHash(manifest, registryOf(checks, manifest)),
       'Verification registry changed for this run',
     )
-    run.limit = Math.min(maxWorkers ?? manifest.maxWorkers, manifest.maxWorkers)
+    // Preserve any recorded approval override or explicit manifest cap; never freeze live global maxWorkers here.
+    run.limit = effectiveWorkerLimit(run.db.workerLimit(), maxWorkers)
     this._wake(run)
     return this._snapshot(run)
   }
@@ -607,7 +617,7 @@ export class Coordinator {
         work: new Map(),
         integration: null,
         cleaningTicket: null,
-        // Worker-side checks in flight, by ticket ID; at most run.limit of them.
+        // Worker-side checks in flight, by ticket ID; at most this._effectiveLimit(run) of them.
         verifying: new Map(),
         notifier: null,
         mailDeliveries: new Map(),
@@ -1038,7 +1048,7 @@ export class Coordinator {
       mode: m.mode, rows, review: run.db.reviewStatus(), alive, now, checkCooldownAt,
       verification: verificationJobs.length ? verificationJobs.every((j) => j.phase?.queuedForCheck) ? 'queued' : 'running' : null,
       capacityUntil: run.capacityUntil,
-      workerCapacity: this.activeCount < this.maxWorkers && run.work.size < run.limit,
+      workerCapacity: this.activeCount < this.maxWorkers && run.work.size < this._effectiveLimit(run),
       presetFull: (agent) => this._presetFull(agent),
       budgetBlocked: m.manifest.budget ? run.db.budgetStatus(m.manifest.budget)?.blocked : false,
       ...run.db.diagnosticEvidence(),
@@ -1108,7 +1118,9 @@ export class Coordinator {
       // The opaque version of the plan the review is showing. Sending it back
       // with approval lets the serial region refuse an approval of an older plan.
       revision: run.db.revision(this.agents),
-      maxWorkers: Math.min(this.maxWorkers, run.limit),
+      // Effective concurrency cap against live global maxWorkers; rawMaxWorkers is the optional explicit per-run cap (null when omitted).
+      maxWorkers: this._effectiveLimit(run),
+      rawMaxWorkers: run.limit,
       counts,
       cleanupPending: m.mode !== 'cancelled' && (run.cleaningTicket !== null ||
         (this.autoCleanup && !this.stopping && complete && tickets.some((t) => !t.cleanup))),
@@ -1918,7 +1930,7 @@ export class Coordinator {
         this._workerFailed(run, fresh, run.db.workerVerify(t.id, t.sourceSha))
     }
     for (const t of unverified) {
-      if (this.stopping || run.verifying.size >= run.limit) break
+      if (this.stopping || run.verifying.size >= this._effectiveLimit(run)) break
       const fresh = run.db.get(t.id)
       if (fresh.status !== 'SUBMITTED' || fresh.lease !== t.lease || fresh.sourceSha !== t.sourceSha) continue
       const job = { id: t.id, phase: { stage: 'worker' }, ctrl: new AbortController() }
@@ -2015,7 +2027,7 @@ export class Coordinator {
         .catch((err) => this._holdQuietly(run, err))
     }
     for (const old of ready) {
-      if (this.stopping || this.activeCount >= this.maxWorkers || run.work.size >= run.limit) break
+      if (this.stopping || this.activeCount >= this.maxWorkers || run.work.size >= this._effectiveLimit(run)) break
       // A full preset holds back only its own tickets; later ready tickets may still start.
       if (this._presetFull(old.agent)) continue
       const wait = Math.max(old.retryAt ?? 0, run.capacityUntil)
@@ -2034,7 +2046,8 @@ export class Coordinator {
       const isolatedSuffix = old.attempt > 0 && !old.path ? '-r' + (old.attempt + 1) : ''
       const key = keyOf(old.id) + isolatedSuffix,
         childId = randomUUID()
-      if (this.stopping || this.activeCount >= this.maxWorkers || run.work.size >= run.limit) break
+      const effectiveLimit = this._effectiveLimit(run)
+      if (this.stopping || this.activeCount >= this.maxWorkers || run.work.size >= effectiveLimit) break
       if (this._presetFull(old.agent)) continue
       const row = run.db.claim(old.id, {
         dispatchVersion: 1,
@@ -2042,6 +2055,7 @@ export class Coordinator {
         childId,
         path: old.path ?? join(run.root, 'tickets', key),
         branch: old.branch ?? 'ticket/' + m.runId + '/' + key,
+        maxWorkers: effectiveLimit,
       })
       if (!row) continue
       let interrupt
