@@ -33,7 +33,7 @@ test('Chrome: search and select models in the staged sidebar', {
     const presets = [{ id: 'impl', name: '实现者', ...impl },
       { id: 'qa', name: '测试员', provider: 'legacy', model: 'saved-route', reasoningEffort: '' }]
     const run = { key: 'a'.repeat(64), revision: 'b'.repeat(64), runId: 'model-search',
-      parentId: 'captain', mode: 'staged', attached: true, counts: { PENDING: 2 }, total: 2,
+      parentId: 'captain', mode: 'staged', attached: true, counts: { PENDING: 2 }, total: 2, maxWorkers: 4,
       checks: {}, presets, tickets: presets.map(({ id, name, ...route }, i) => ({
         id: 'AB'[i], title: name, status: 'PENDING', dependsOn: [], attempt: 0, agent: id, route,
       })) }
@@ -163,9 +163,14 @@ test('Chrome: search and select models in the staged sidebar', {
     await (await page.$(scope)).screenshot({ path: process.env.DSH_TEST_TICKET_MODEL_SCREENSHOT })
   }
   assert.equal(await page.evaluate(() => window.fixturePosts.length), 0, 'no draft selection starts or sends the plan')
+  assert.deepEqual(await page.$eval('[aria-label="执行前计划审查"]', (el) => ({
+    field: !!el.querySelector('[aria-label="同时运行工单数"], [aria-label="并行"], input[type="number"]'),
+    copy: /最多同时|同时运行工单数|成员是角色模板/.test(el.textContent),
+  })), { field: false, copy: false }, 'the review has no concurrency field, card or summary')
   await page.evaluate(() => [...document.querySelectorAll('button')].find((el) => el.textContent === '确认并启动').click())
   const posts = await page.evaluate(() => window.fixturePosts)
   assert.equal(posts.length, 1)
+  assert.equal(Object.hasOwn(posts[0], 'maxWorkers'), false, 'approval never overrides concurrency')
   const get = (id) => posts[0].choices.find((c) => c.id === id)
   assert.deepEqual(get('A'), { id: 'A', agent: 'impl', provider: 'routing-group', model: 'gemini-v3', reasoningEffort: '' })
   assert.deepEqual(get('A2'), { id: 'A2', agent: 'impl', provider: 'acme', model: 'old-1', reasoningEffort: 'high' })

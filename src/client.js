@@ -2773,8 +2773,6 @@ window.__ModuleLoader__.load({
       const [bulk, setBulk] = useState(null)
       // The map node under the pointer or keyboard focus.
       const [hovered, setHovered] = useState(null)
-      // The user's concurrency for this run, as typed; null keeps the plan's.
-      const [workers, setWorkers] = useState(null)
       // The plan version the user started reviewing, and the ticket IDs it held.
       // Approval must echo this pinned revision, not whatever the 2-second poll
       // has since replaced it with; a poll that brings a new revision only
@@ -2973,14 +2971,7 @@ window.__ModuleLoader__.load({
           setBusy(false)
         }
       }
-      const plannedWorkers = String(run.maxWorkers ?? 1)
-      const currentWorkers = workers ?? plannedWorkers
       const approve = () => {
-        const n = Number(currentWorkers)
-        if (!/^\d+$/.test(currentWorkers) || n < 1 || n > 32) {
-          setError('同时运行工单数须为 1 到 32 之间的整数。')
-          return
-        }
         const overrideOwners = new Set(run.tickets.filter(ticketEdit).map((t) => currentOwners[t.id]))
         send({
           action: 'approve',
@@ -2990,7 +2981,6 @@ window.__ModuleLoader__.load({
           revision: pinnedRevision,
           choices: run.tickets.map((t) => ({ id: t.id, agent: currentOwners[t.id], ...ticketRoute(t).route })),
           ...(overrideOwners.size && { memberDefaults: [...overrideOwners].map((agent) => ({ agent, ...routeOf(agent) })) }),
-          ...(currentWorkers !== plannedWorkers && { maxWorkers: n }),
         })
       }
       // A changed plan disables approval until the user reconfirms; discard
@@ -3013,7 +3003,7 @@ window.__ModuleLoader__.load({
           h(
             'p',
             { className: 'dtd-hint' },
-            memberIds.length + ' 名成员 · ' + run.tickets.length + ' 项任务 · ' + edges + ' 条依赖 · 最多同时 ' + currentWorkers + ' 个',
+            memberIds.length + ' 名成员 · ' + run.tickets.length + ' 项任务 · ' + edges + ' 条依赖',
           ),
           h('p', { className: 'dtd-hint', 'data-dag-integration': '' }, integrationText(run.integration)),
         ),
@@ -3035,30 +3025,6 @@ window.__ModuleLoader__.load({
               button('确认最新计划', reconfirm, { className: 'dtd-primary', disabled: busy }),
             ),
           ),
-        h(
-          'section',
-          { className: 'dtd-block', 'aria-label': '并行' },
-          h(
-            'label',
-            null,
-            h('span', null, '同时运行工单数'),
-            h('input', {
-              'aria-label': '同时运行工单数',
-              type: 'number',
-              min: 1,
-              max: 32,
-              step: 1,
-              value: currentWorkers,
-              disabled: busy,
-              onChange: (e) => setWorkers(e.target.value),
-            }),
-            h(
-              'small',
-              null,
-              '每张工单各由一个 worker 在独立 worktree 中完成；成员是角色模板，同一成员可同时带多个 worker。这里限制这轮最多同时跑几张，实际还受插件“最大并发工单数”和宿主子智能体上限限制。改同一批文件的工单同时跑得越多，试合并冲突越多。',
-            ),
-          ),
-        ),
         run.attached === false &&
           h('p', { className: 'dtd-alert', role: 'status' }, '这轮计划的队长对话当前未打开。请先打开发起它的对话，再在这里确认。'),
         ...catalogNotice(catalog, reloadCatalog, '仍可保留预设里的模型。'),
