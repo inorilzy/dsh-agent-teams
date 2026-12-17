@@ -41,6 +41,17 @@ test('dag_import omits spec.body when tickets exist and mergeImportedManifest in
   assert.equal(imported.dependencyMode, 'declared')
   assert.equal(imported.spec.body, undefined)
   assert.equal(imported.spec.id, 'demo')
+  assert.equal(Object.hasOwn(imported.manifest, 'max_workers'), false)
+  assert.equal(Object.hasOwn(imported.manifest, 'maxWorkers'), false)
+
+  const withoutCap = mergeImportedManifest(imported, {
+    import_from: '.scratch/demo',
+    tickets: [{ id: 'T01', agent: 'architect', files: ['src/core.js'] }],
+  })
+  assert.equal(Object.hasOwn(withoutCap, 'max_workers'), false)
+  assert.equal(Object.hasOwn(withoutCap, 'maxWorkers'), false)
+  assert.equal(withoutCap.spec_id, 'demo')
+  assert.deepEqual(withoutCap.tickets[1].depends_on, ['T01'])
 
   const merged = mergeImportedManifest(imported, {
     import_from: '.scratch/demo',
@@ -82,6 +93,7 @@ test('dag_import omits spec.body when tickets exist and mergeImportedManifest in
 
   const normalized = normalizeManifest(merged, {}, builtinAgents)
   assert.equal(normalized.specId, 'demo')
+  assert.equal(normalized.maxWorkers, 4)
   assert.deepEqual(normalized.tickets[1].dependsOn, ['T01'])
 })
 
@@ -164,11 +176,20 @@ test('dag_run resolves both import_from and local manifest file paths via host t
   const out = await runTool.execute({ manifest: '.scratch/app/manifest.json' }, { agent: rootAgent, signal: new AbortController().signal })
   assert.equal(started.length, 1)
   assert.equal(started[0].manifest.spec_id, 'app')
+  assert.equal(Object.hasOwn(started[0].manifest, 'max_workers'), false)
+  assert.equal(Object.hasOwn(started[0].manifest, 'maxWorkers'), false)
   assert.equal(started[0].manifest.tickets[0].id, 'T01')
   assert.match(started[0].manifest.tickets[0].prompt, /Full build prompt\./)
   assert.equal(started[0].manifest.tickets[0].agent, 'implementer')
   assert.deepEqual(started[0].manifest.tickets[0].files, ['src/app.js'])
   assert.equal(Object.hasOwn(out, 'warnings'), false)
+
+  await runTool.execute(
+    { manifest: { import_from: '.scratch/app', max_workers: 3, tickets: [{ id: 'T01', agent: 'implementer' }] } },
+    { agent: rootAgent, signal: new AbortController().signal },
+  )
+  assert.equal(started.length, 2)
+  assert.equal(started[1].manifest.max_workers, 3)
 })
 
 test('dag_run with import_from surfaces truncation warnings from an oversized spec', async (t) => {

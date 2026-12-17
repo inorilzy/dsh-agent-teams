@@ -536,11 +536,22 @@ test('A+F is the default: end mode with file selection, and the captain is told 
   await each.close()
 })
 
-test('the captain section states the check timeout, the worker cap, preset choice and how conflicts are handled', async () => {
+test('the captain section states the check timeout, global worker cap default, preset choice and how conflicts are handled', async () => {
+  const defaults = harness({ maxWorkers: undefined })
+  assert.equal(defaults.api.maxWorkers, 16)
+  await defaults.close()
+
   const h = harness({ checkTimeoutMs: 600000, maxWorkers: 16 })
   const text = h.sections.find((s) => s.name === 'tool:dsh-agent-teams').text()
   assert.match(text, /600 seconds before it times out/)
-  assert.match(text, /Set max_workers explicitly \(this profile allows at most 16\) and tell the user/)
+  assert.match(text, /Omit max_workers by default so runs share the profile’s global worker cap \(currently 16\)/)
+  assert.match(text, /ready tickets up to available slots dispatch at once and any extras wait until a slot frees up/)
+  assert.match(text, /Set max_workers and state that limit only when the user explicitly asks for a per-run cap/)
+  assert.match(text, /do not guess or fill a per-run number from member count, ticket count, file conflicts, or the current global setting, and do not ask the user to pick a per-run concurrency number/)
+  assert.match(text, /Handle ordering and shared-file contention with genuine depends_on and the files\/fileOverlaps rules below/)
+  assert.doesNotMatch(text, /Set max_workers explicitly/)
+  assert.match(text, /Prefer passing \{"import_from": "<spec>", "tickets": \[\{"id": "\.\.\.", "agent": "\.\.\.", "files": \[\.\.\.\]\}\]\} to dag_run/)
+  assert.match(text, /omit "max_workers" unless the user explicitly requested a per-run cap/)
   assert.match(text, /preset that matches how much judgement it needs/)
   assert.match(text, /architect for the root ticket/)
   assert.match(text, /scribe for docs, comments, config and the mechanical ticket that registers upstream modules/)
@@ -613,10 +624,15 @@ test('a template is opt-in, previews without starting, and hands its draft to or
     await assert.rejects(async () => h.invoke('dag_template', args, h.child), /top-level captain/)
     const before = h.calls.filter(([action]) => action === 'start').length
     const manifest = await h.invoke('dag_template', args)
+    assert.equal(Object.hasOwn(manifest, 'max_workers'), false)
+    assert.equal(Object.hasOwn(manifest, 'maxWorkers'), false)
     assert.deepEqual(manifest.tickets.map(t => t.id), ['reproduce', 'fix', 'regression'])
     assert.equal(h.calls.filter(([action]) => action === 'start').length, before)
     await h.invoke('dag_run', { manifest })
     assert.deepEqual(h.calls.find(([action]) => action === 'start')[1].manifest, manifest)
+    const custom = { ...manifest, max_workers: 2 }
+    await h.invoke('dag_run', { manifest: custom })
+    assert.deepEqual(h.calls.filter(([action]) => action === 'start').at(-1)[1].manifest, custom)
   } finally {
     await h.close()
   }
@@ -686,6 +702,12 @@ test('/dag carries the built-in orchestration workflow: no default auto-checks, 
   assert.match(dagText, /built-in captain orchestration workflow/i)
   assert.match(dagText, /spec_snapshot/)
   assert.match(dagText, /per member or per individual ticket/i)
+  assert.match(dagText, /omit max_workers by default so the run shares the global worker cap/i)
+  assert.match(dagText, /set max_workers only when the user explicitly asks for a per-run cap/i)
+  assert.match(dagText, /never guess a number from member count, ticket count, file conflicts, or the global setting/i)
+  assert.match(dagText, /any user-requested max_workers cap/i)
+  assert.doesNotMatch(dagText, /set explicit max_workers/i)
+  assert.doesNotMatch(dagText, /ticket dependencies, max_workers,/i)
   assert.match(dagText, /Do NOT add manifest "checks" \/ "check_meta" or populate ticket verify by default/i)
   assert.match(dagText, /include 1 distinct verifier ticket at the end of the DAG by default/i)
   assert.match(dagText, /git merge --ff-only integration\/<runId>/)
@@ -693,6 +715,9 @@ test('/dag carries the built-in orchestration workflow: no default auto-checks, 
 
   const tplText = (await run([user('/dag template feature 给设置页加导出功能')])).messages.at(-1).content[0].text
   assert.match(tplText, /dag_template/)
+  assert.match(tplText, /omit max_workers unless the user explicitly asks for a per-run cap/i)
+  assert.match(tplText, /any user-requested max_workers cap/i)
+  assert.doesNotMatch(tplText, /stages, concurrency,/i)
   assert.match(tplText, /do NOT add extra stages outside the template or manifest checks\/verify unless/i)
   await h.close()
 })
