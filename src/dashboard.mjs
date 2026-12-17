@@ -3,7 +3,8 @@ import { existsSync, mkdirSync, statSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { routeKey } from './agents.mjs'
-import { fileOverlaps } from './selection.mjs'
+import { classifyTicketWait } from './run-diagnostics.mjs'
+import { fileOverlaps, isReadOnlyTicket } from './selection.mjs'
 import { approvedRouteOf, effectiveWorkerLimit, END_MODES, integrationOf, latestModelRoutes, latestUndeclared, latestWorkerReports, latestWorkerResults, planRevision, readIntegrity, readSupersessions, readWorkerLimit } from './store.mjs'
 import { runTiming } from './timing.mjs'
 import { workerReportView } from './handoffs.mjs'
@@ -60,6 +61,30 @@ function effectiveMaxWorkers(data, globalLimit) {
   if (data.available === false) return null
   const raw = Object.hasOwn(data, 'rawMaxWorkers') ? data.rawMaxWorkers : data.maxWorkers
   return effectiveWorkerLimit(raw, globalLimit)
+}
+
+function presetsView(agents) {
+  return Object.entries(agents ?? {}).map(([id, p]) => ({
+    id,
+    name: p?.name ?? '',
+    description: p?.description ?? '',
+    provider: p?.provider ?? '',
+    model: p?.model ?? '',
+    reasoningEffort: p?.reasoningEffort ?? '',
+    maxConcurrent: Number.isInteger(p?.maxConcurrent) && p.maxConcurrent > 0 ? p.maxConcurrent : 0,
+    ...(Array.isArray(p?.fallbackModels) && p.fallbackModels.length && { fallbackModels: p.fallbackModels }),
+  }))
+}
+
+function isSafeId(value) {
+  return (
+    typeof value === 'string' &&
+    /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}$/.test(value) &&
+    !value.includes('..') &&
+    !value.endsWith('.') &&
+    !value.toLowerCase().endsWith('.lock') &&
+    !/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:[.]|$)/i.test(value)
+  )
 }
 
 function displayDiagnostic(value) {
@@ -342,19 +367,23 @@ export class RunCatalog {
           ...(data.specSnapshot ? { specSnapshot: data.specSnapshot } : {}),
           ...(data.budget ? { budget: data.budget } : {}),
           ...(data.checkPool ? { checkPool: data.checkPool } : {}),
+          ...(data.concurrency ? { concurrency: data.concurrency } : {}),
           ...(data.usage ? { usage: data.usage } : {}),
           captain: route?.model ? { provider: route.provider ?? '', model: route.model } : null,
           // The plan review offers the current presets; approval resolves them on the host.
           // Every other mode only reads them to name each ticket's frozen agent.
-          presets: Object.entries(coordinator.agents ?? {}).map(([id, p]) => ({
-            id,
-            name: p?.name ?? '',
-            description: p?.description ?? '',
-            provider: p?.provider ?? '',
-            model: p?.model ?? '',
-            reasoningEffort: p?.reasoningEffort ?? '',
-            ...(Array.isArray(p?.fallbackModels) && p.fallbackModels.length && { fallbackModels: p.fallbackModels }),
-          })),
+          presets: Array.isArray(data.presets)
+            ? data.presets.map((p) => ({
+                id: p.id,
+                name: p?.name ?? '',
+                description: p?.description ?? '',
+                provider: p?.provider ?? '',
+                model: p?.model ?? '',
+                reasoningEffort: p?.reasoningEffort ?? '',
+                maxConcurrent: Number.isInteger(p?.maxConcurrent) && p.maxConcurrent > 0 ? p.maxConcurrent : 0,
+                ...(Array.isArray(p?.fallbackModels) && p.fallbackModels.length && { fallbackModels: p.fallbackModels }),
+              }))
+            : presetsView(coordinator.agents),
           // Every approved or reviewable command; the plan review shows them for approval.
           checks: data.checks ?? {},
           planChecks: data.planChecks ?? [],
@@ -372,8 +401,11 @@ export class RunCatalog {
           tickets: data.tickets.map((t) => ({
             id: t.id,
             blocker: ticketBlocker(t, data),
+            waitReason: t.waitReason ?? null,
             ...(t.contextInputAudit ? { contextInputAudit: t.contextInputAudit } : {}),
             title: t.title,
+            kind: t.kind ?? null,
+            readOnly: t.readOnly ?? isReadOnlyTicket(t),
             status: t.status,
             agent: t.agent ?? null,
             model: t.model ?? null,
@@ -381,6 +413,8 @@ export class RunCatalog {
             approvedRoute: t.approvedRoute ?? t.route ?? null,
             effectiveRoute: t.effectiveRoute ?? null,
             routeHistory: t.routeHistory ?? [],
+            fanoutFrom: t.fanoutFrom ?? null,
+            instanceLabel: t.instanceLabel ?? null,
             dependsOn: t.dependsOn,
             verify: t.verify ?? [],
             files: t.files ?? [],
@@ -489,6 +523,9 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
       result.tickets = db
         .prepare(
           `SELECT id,json_extract(definition,'$.title') AS title,
+        json_extract(definition,'$.kind') AS kind,
+        json_extract(definition,'$.fanoutFrom') AS fanoutFrom,
+        json_extract(definition,'$.instanceLabel') AS instanceLabel,
         json_extract(definition,'$.dependsOn') AS deps,json_extract(definition,'$.verify') AS checkIds,
         json_extract(definition,'$.files') AS declared,
         status,attempt,baseSha,sourceSha,landedSha,
@@ -500,6 +537,10 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
         .all()
         .map(({ deps, checkIds, declared, provider, modelId, frozenRoute, ...row }) => ({
           ...row,
+          kind: row.kind ?? null,
+          readOnly: isReadOnlyTicket(row),
+          fanoutFrom: row.fanoutFrom ?? null,
+          instanceLabel: row.instanceLabel ?? null,
           ...workerReportView(reports.get(row.id), row, entry.runId),
           dependsOn: JSON.parse(deps),
           verify: checkIds ? JSON.parse(checkIds) : [],
@@ -519,6 +560,13 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
           appended: appended.has(row.id),
           appendedAt: appended.get(row.id) ?? null,
         }))
+      // Cold/unattached reads compute only static wait reasons (staged, paused,
+      // unmet dependencies, retry cooldown) and omit live concurrency occupancy.
+      const byId = new Map(result.tickets.map((t) => [t.id, t]))
+      for (const t of result.tickets) {
+        t.waitReason = classifyTicketWait(t, { mode: run.mode, byId, now })
+      }
+      result.presets = presetsView(agents)
       // The same rule as Coordinator#_snapshot, from the same ticket fields.
       // A warning that fails to compute shows as none instead of hiding the run.
       try {
@@ -713,8 +761,11 @@ class ChoiceError extends Error {
 
 // Each choice names known text fields; a chosen model must be listed in the
 // model catalog, and its reasoning effort among that model's efforts.
-async function checkChoices(choices, getLlm) {
+async function checkChoices(choices, getLlm, { isTickets = false } = {}) {
   let models
+  const seenIds = new Set()
+  const cloneIds = new Set()
+  const cloneSources = []
   for (const c of choices) {
     if (c === null || typeof c !== 'object' || Array.isArray(c)) throw new ChoiceError('Each choice must be an object')
     for (const field of ['id', 'agent', 'provider', 'model', 'reasoningEffort']) {
@@ -722,10 +773,34 @@ async function checkChoices(choices, getLlm) {
       if (typeof value !== 'string') throw new ChoiceError(field + ' must be text')
       if (value.length > fieldLimit) throw new ChoiceError(field + ' is longer than ' + fieldLimit + ' characters')
     }
+    if (isTickets) {
+      if (!isSafeId(c.id)) throw new ChoiceError('id is not a safe ticket ID: ' + String(c.id ?? ''))
+      const lowerId = c.id.toLowerCase()
+      if (seenIds.has(lowerId)) throw new ChoiceError('Duplicate ticket ID in approval: ' + c.id)
+      seenIds.add(lowerId)
+      if (c.cloneOf !== undefined) {
+        if (typeof c.cloneOf !== 'string') throw new ChoiceError('cloneOf must be text')
+        if (c.cloneOf.length > fieldLimit) throw new ChoiceError('cloneOf is longer than ' + fieldLimit + ' characters')
+        if (!isSafeId(c.cloneOf)) throw new ChoiceError('cloneOf is not a safe ticket ID: ' + c.cloneOf)
+        if (c.cloneOf.toLowerCase() === lowerId) throw new ChoiceError(c.id + ': cloneOf cannot reference itself')
+        cloneIds.add(lowerId)
+        cloneSources.push({ id: c.id, cloneOf: c.cloneOf })
+      }
+      if (c.instanceLabel !== undefined) {
+        if (typeof c.instanceLabel !== 'string' || !c.instanceLabel.trim())
+          throw new ChoiceError('instanceLabel must be non-empty text')
+        if (c.instanceLabel.length > fieldLimit)
+          throw new ChoiceError('instanceLabel is longer than ' + fieldLimit + ' characters')
+      }
+    }
     const provider = (c.provider ?? '').trim(),
       model = (c.model ?? '').trim(),
       effort = (c.reasoningEffort ?? '').trim()
-    if (!model) continue
+    if (!model) {
+      if (provider || effort)
+        throw new ChoiceError((c.id || c.agent || 'choice') + ' sets a provider or reasoning effort without a model')
+      continue
+    }
     models ??= await modelCatalog(getLlm?.(), { maxAgeMs: validateMaxAgeMs })
     const listed = models.providers.filter((p) => !provider || p.id === provider)
     const found = listed.flatMap((p) => p.models).find((m) => m.id === model)
@@ -738,6 +813,11 @@ async function checkChoices(choices, getLlm) {
     }
     if (effort && !found.efforts.some((e) => e.id === effort))
       throw new ChoiceError('Model ' + model + ' does not support reasoning effort ' + effort)
+  }
+  for (const { id, cloneOf } of cloneSources) {
+    if (cloneIds.has(cloneOf.toLowerCase())) {
+      throw new ChoiceError(id + ': cloneOf cannot reference another clone: ' + cloneOf)
+    }
   }
 }
 
@@ -932,7 +1012,8 @@ export function mountApproval(ctx, catalog, coordinator, getLlm = () => undefine
       }
       if (action === 'approve') {
         try {
-          await checkChoices(memberDefaults ? [...choices, ...memberDefaults] : choices, getLlm)
+          await checkChoices(choices, getLlm, { isTickets: true })
+          if (memberDefaults) await checkChoices(memberDefaults, getLlm)
         } catch (error) {
           if (error instanceof ChoiceError) return refuse(error.status, error.message)
           // Not a refusal of the user's choices: the model catalog or host broke.
