@@ -2,8 +2,8 @@ import { sqliteTransaction } from './sqlite-transaction.mjs'
 import { createHash, randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { normalizeFallbackModels } from './agents.mjs'
-import { compileGlob } from './selection.mjs'
+import { formatRoute, normalizeFallbackModels } from './agents.mjs'
+import { compileGlob, isReadOnlyTicket, READ_ONLY_KINDS } from './selection.mjs'
 import { decodeWorkerReport, normalizeWorkerReport } from './handoffs.mjs'
 import { readWorkerLifecycles } from './lifecycle.mjs'
 import { dispatchForTicket, dispatchPhases, latestDispatches } from './dispatch.mjs'
@@ -13,6 +13,12 @@ import { artifactId, artifactRunLimit } from './artifacts.mjs'
 import { normalizeContextInputs } from './context-inputs.mjs'
 import { estimate, normalizePrices, normalizeUsage, usageSummary } from './usage-ledger.mjs'
 import { normalizeReviewGate, reviewCandidate } from './review-gate.mjs'
+
+export { isReadOnlyTicket, READ_ONLY_KINDS }
+export const READ_ONLY_REPORT_ARTIFACT = 'report.md'
+export const READ_ONLY_REPORT_LIMIT = 64 * 1024
+const CODE_KINDS = Object.freeze(new Set(['code', 'coding', 'implementation', 'work']))
+const MAX_FANOUT_MODELS = 32
 
 // Only an explicit owner receipt resolves a cancelled leaf for completion.
 export function readSupersessions(db) {
@@ -263,44 +269,264 @@ function trackerSource(value, field) {
   throw new TypeError(field + '.kind must be github or local')
 }
 
+function normalizeRoute(raw, field) {
+  record(raw, field)
+  const route = {}
+  const reasoning = raw.reasoningEffort ?? raw.reasoning_effort
+  for (const [key, value] of [
+    ['provider', raw.provider],
+    ['model', raw.model],
+    ['reasoningEffort', reasoning],
+  ]) {
+    if (value !== undefined && value !== null) {
+      if (typeof value !== 'string') throw new TypeError(field + '.' + key + ' must be a string')
+      if (value.trim()) route[key] = value.trim()
+    }
+  }
+  if (!route.model) throw new TypeError(field + ' must set a model')
+  return route
+}
+
+function mergeRouteSpec(baseSpec, route) {
+  const spec = {}
+  if (baseSpec?.instructions) spec.instructions = baseSpec.instructions
+  if (route.provider) spec.provider = route.provider
+  spec.model = route.model
+  if (route.reasoningEffort) spec.reasoningEffort = route.reasoningEffort
+  if (baseSpec?.fallbackModels?.length) spec.fallbackModels = baseSpec.fallbackModels
+  return spec
+}
+
+function expandDepList(deps, expansionMap) {
+  if (!expansionMap.size || !deps.length) return deps
+  const out = []
+  const seen = new Set()
+  for (const dep of deps) {
+    const targets = expansionMap.get(dep) ?? [dep]
+    for (const target of targets) {
+      if (!seen.has(target)) {
+        seen.add(target)
+        out.push(target)
+      }
+    }
+  }
+  return out
+}
+
+function expandRawContextInputs(raw, expansionMap) {
+  if (raw === undefined || !expansionMap.size) return raw
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || !Array.isArray(raw.inputs)) return raw
+  const expanded = []
+  const seen = new Set()
+  for (const entry of raw.inputs) {
+    if (entry && typeof entry === 'object' && typeof entry.ticketId === 'string' && expansionMap.has(entry.ticketId)) {
+      for (const targetId of expansionMap.get(entry.ticketId)) {
+        const key = JSON.stringify([targetId, entry.kind, entry.kind === 'artifact' ? entry.name : null])
+        if (!seen.has(key)) {
+          seen.add(key)
+          expanded.push({ ...entry, ticketId: targetId })
+        }
+      }
+    } else {
+      const key =
+        entry && typeof entry === 'object'
+          ? JSON.stringify([entry.ticketId, entry.kind, entry.kind === 'artifact' ? entry.name : null])
+          : null
+      if (key === null || !seen.has(key)) {
+        if (key !== null) seen.add(key)
+        expanded.push(entry)
+      }
+    }
+  }
+  return { ...raw, inputs: expanded }
+}
+
+function buildReadOnlyReportArtifact(detail) {
+  if (typeof detail !== 'string') return null
+  const clean = detail.replace(/\u0000/g, '').trim()
+  if (!clean) return null
+  let bytes = Buffer.from(clean, 'utf8')
+  if (bytes.length > READ_ONLY_REPORT_LIMIT) {
+    let end = READ_ONLY_REPORT_LIMIT
+    while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--
+    bytes = bytes.subarray(0, end)
+  }
+  const sha256 = createHash('sha256').update(bytes).digest('hex')
+  return {
+    name: READ_ONLY_REPORT_ARTIFACT,
+    relativePath: READ_ONLY_REPORT_ARTIFACT,
+    mediaType: 'text/markdown',
+    sha256,
+    size: bytes.length,
+    bytes,
+  }
+}
+
+function ticketProduces(ticket) {
+  const list = ticket.produces ?? []
+  return isReadOnlyTicket(ticket) && !list.includes(READ_ONLY_REPORT_ARTIFACT)
+    ? [...list, READ_ONLY_REPORT_ARTIFACT]
+    : list
+}
+
 // Each ticket's own fields; IDs must differ case-insensitively within the list.
+// Supports optional per-ticket `route` overrides and declarative `models` fan-out.
 function normalizeTickets(list, checkRegistry, agentRegistry) {
   if (!Array.isArray(list) || !list.length) throw new TypeError('tickets must be a non-empty array')
-  const filesystemNames = new Set()
-  return list.map((raw) => {
+  const rawNames = new Set()
+  const finalNames = new Set()
+  const fanoutMap = new Map()
+  const drafts = []
+
+  const registerFinalId = (id) => {
+    const key = id.toLowerCase()
+    if (finalNames.has(key)) throw new TypeError('duplicate ticket ID (case-insensitive): ' + id)
+    finalNames.add(key)
+  }
+
+  for (const raw of list) {
     record(raw, 'ticket')
-    const id = safeId(raw.id, 'ticket ID')
-    if (filesystemNames.has(id.toLowerCase()))
-      throw new TypeError('duplicate ticket ID (case-insensitive): ' + id)
-    filesystemNames.add(id.toLowerCase())
-    if (raw.kind !== undefined && !['code', 'coding', 'implementation', 'work'].includes(raw.kind)) {
+    const origId = safeId(raw.id, 'ticket ID')
+    const rawKey = origId.toLowerCase()
+    if (rawNames.has(rawKey)) throw new TypeError('duplicate ticket ID (case-insensitive): ' + origId)
+    rawNames.add(rawKey)
+    if (raw.kind !== undefined && !CODE_KINDS.has(raw.kind) && !READ_ONLY_KINDS.has(raw.kind)) {
       throw new TypeError(
-        id + ': unsupported ticket kind ' + raw.kind + ' (only Git coding tickets are supported)',
+        origId +
+          ': unsupported ticket kind ' +
+          raw.kind +
+          ' (supported kinds: code, coding, implementation, work, readonly, read-only, review, audit, explore)',
       )
     }
-    const title = text(raw.title, id + '.title')
-    const prompt = text(raw.prompt ?? raw.description ?? title, id + '.prompt')
-    const dependsOn = strings(raw.dependsOn ?? raw.depends_on, id + '.dependsOn', safeId)
+    const title = text(raw.title, origId + '.title')
+    const prompt = text(raw.prompt ?? raw.description ?? title, origId + '.prompt')
+    const dependsOn = strings(raw.dependsOn ?? raw.depends_on, origId + '.dependsOn', safeId)
     // Optional: an empty list means no check of the ticket's own; checks of tickets
     // already integrated still run on its candidate.
-    const verify = strings(raw.verify, id + '.verify', safeId)
+    const verify = strings(raw.verify, origId + '.verify', safeId)
     verify.forEach((name) => commandExists(checkRegistry, name))
-    const acceptance = strings(raw.acceptance, id + '.acceptance')
-    const ticket = { id, title, prompt, dependsOn, verify, acceptance }
-    if (raw.kind !== undefined) ticket.kind = raw.kind
-    // Kept only when non-empty, so a manifest without files keeps its exact JSON and run identity.
-    const files = strings(raw.files, id + '.files', fileGlob)
-    if (files.length) ticket.files = files
-    if (raw.produces !== undefined) ticket.produces = strings(raw.produces, id + '.produces')
-    if (raw.consumes !== undefined) ticket.consumes = strings(raw.consumes, id + '.consumes')
-    const contextInputs = normalizeContextInputs(raw.contextInputs ?? raw.context_inputs, ticket)
-    if (contextInputs) ticket.contextInputs = contextInputs
-    if (raw.agent !== undefined) {
-      ticket.agent = safeId(raw.agent, id + '.agent')
-      ticket.agentSpec = agentSpec(agentRegistry, ticket.agent)
+    if (isReadOnlyTicket(raw) && verify.length > 0) {
+      throw new TypeError(origId + ': read-only ticket (' + raw.kind + ') cannot declare verify checks')
     }
-    if (raw.source !== undefined) ticket.source = trackerSource(raw.source, id + '.source')
-    return ticket
+    const acceptance = strings(raw.acceptance, origId + '.acceptance')
+    const files = strings(raw.files, origId + '.files', fileGlob)
+    const produces = raw.produces !== undefined ? strings(raw.produces, origId + '.produces') : undefined
+    const consumes = raw.consumes !== undefined ? strings(raw.consumes, origId + '.consumes') : undefined
+    const source = raw.source !== undefined ? trackerSource(raw.source, origId + '.source') : undefined
+    const rawContextInputs = raw.contextInputs ?? raw.context_inputs
+
+    if (raw.models !== undefined) {
+      if (raw.route !== undefined) throw new TypeError(origId + ': cannot specify both route and models')
+      if (!Array.isArray(raw.models) || raw.models.length === 0)
+        throw new TypeError(origId + '.models must be a non-empty array')
+      if (raw.models.length > MAX_FANOUT_MODELS)
+        throw new RangeError(origId + '.models supports at most ' + MAX_FANOUT_MODELS + ' entries')
+      const parentAgent = raw.agent !== undefined ? safeId(raw.agent, origId + '.agent') : undefined
+      const siblingIds = []
+      for (const [index, entry] of raw.models.entries()) {
+        const entryField = origId + '.models[' + index + ']'
+        record(entry, entryField)
+        const siblingId =
+          entry.id !== undefined
+            ? safeId(entry.id, entryField + '.id')
+            : safeId(origId + '-' + (index + 1), entryField + '.id')
+        registerFinalId(siblingId)
+        const entryAgent = entry.agent !== undefined ? safeId(entry.agent, siblingId + '.agent') : parentAgent
+        const baseSpec = entryAgent !== undefined ? agentSpec(agentRegistry, entryAgent) : null
+        const hasRouteField =
+          entry.provider !== undefined ||
+          entry.model !== undefined ||
+          entry.reasoningEffort !== undefined ||
+          entry.reasoning_effort !== undefined
+        const route = hasRouteField || entryAgent === undefined ? normalizeRoute(entry, entryField) : undefined
+        const spec = route ? mergeRouteSpec(baseSpec, route) : baseSpec ? { ...baseSpec } : undefined
+        const instanceLabel =
+          entry.label !== undefined
+            ? text(entry.label, entryField + '.label').trim()
+            : route
+              ? formatRoute(route)
+              : baseSpec?.model
+                ? formatRoute(baseSpec)
+                : (entryAgent ?? '#' + (index + 1))
+        siblingIds.push(siblingId)
+        drafts.push({
+          base: {
+            id: siblingId,
+            title,
+            prompt,
+            dependsOn: [...dependsOn],
+            verify: [...verify],
+            acceptance: [...acceptance],
+            ...(raw.kind !== undefined && { kind: raw.kind }),
+            ...(files.length && { files: [...files] }),
+            ...(produces !== undefined && { produces: [...produces] }),
+            ...(consumes !== undefined && { consumes: [...consumes] }),
+          },
+          tail: {
+            ...(entryAgent !== undefined && { agent: entryAgent }),
+            ...(route !== undefined && { route }),
+            ...(spec !== undefined && { agentSpec: spec }),
+            fanoutFrom: origId,
+            instanceLabel,
+            ...(source !== undefined && { source: { ...source } }),
+          },
+          rawContextInputs,
+        })
+      }
+      fanoutMap.set(origId, siblingIds)
+      continue
+    }
+
+    registerFinalId(origId)
+    let agent
+    let baseSpec = null
+    if (raw.agent !== undefined) {
+      agent = safeId(raw.agent, origId + '.agent')
+      baseSpec = agentSpec(agentRegistry, agent)
+    }
+    let route
+    let spec
+    if (raw.route !== undefined) {
+      route = normalizeRoute(raw.route, origId + '.route')
+      spec = mergeRouteSpec(baseSpec, route)
+    } else if (baseSpec !== null) {
+      spec = baseSpec
+    }
+    const fanoutFrom = raw.fanoutFrom !== undefined ? safeId(raw.fanoutFrom, origId + '.fanoutFrom') : undefined
+    const instanceLabel =
+      raw.instanceLabel !== undefined ? text(raw.instanceLabel, origId + '.instanceLabel').trim() : undefined
+
+    drafts.push({
+      base: {
+        id: origId,
+        title,
+        prompt,
+        dependsOn,
+        verify,
+        acceptance,
+        ...(raw.kind !== undefined && { kind: raw.kind }),
+        // Kept only when non-empty, so a manifest without files keeps its exact JSON and run identity.
+        ...(files.length && { files }),
+        ...(produces !== undefined && { produces }),
+        ...(consumes !== undefined && { consumes }),
+      },
+      tail: {
+        ...(agent !== undefined && { agent }),
+        ...(route !== undefined && { route }),
+        ...(spec !== undefined && { agentSpec: spec }),
+        ...(fanoutFrom !== undefined && { fanoutFrom }),
+        ...(instanceLabel !== undefined && { instanceLabel }),
+        ...(source !== undefined && { source }),
+      },
+      rawContextInputs,
+    })
+  }
+
+  return drafts.map(({ base, tail, rawContextInputs }) => {
+    const ticket = { ...base, dependsOn: expandDepList(base.dependsOn, fanoutMap) }
+    const contextInputs = normalizeContextInputs(expandRawContextInputs(rawContextInputs, fanoutMap), ticket)
+    if (contextInputs) ticket.contextInputs = contextInputs
+    return { ...ticket, ...tail }
   })
 }
 
@@ -316,7 +542,8 @@ function checkGraph(tickets, externalInputs) {
       downstream.get(dep).push(ticket.id)
     }
     for (const input of ticket.contextInputs?.inputs ?? []) {
-      if (input.kind === 'artifact' && !byId.get(input.ticketId)?.produces?.includes(input.name))
+      const producer = byId.get(input.ticketId)
+      if (input.kind === 'artifact' && (!producer || !ticketProduces(producer).includes(input.name)))
         throw new TypeError(ticket.id + ': artifact is not declared by the selected dependency: ' + input.name)
     }
   }
@@ -332,7 +559,7 @@ function checkGraph(tickets, externalInputs) {
       if (!available.has(artifact))
         throw new TypeError(id + ': no declared dependency or external input produces ' + artifact)
     }
-    for (const artifact of ticket.produces ?? []) available.add(artifact)
+    for (const artifact of ticketProduces(ticket)) available.add(artifact)
     availableAt.set(id, available)
     for (const next of downstream.get(id)) {
       const count = remaining.get(next) - 1
@@ -939,22 +1166,114 @@ export class RunStore {
   approve(tickets, { maxWorkers, memberDefaults } = {}) {
     if (maxWorkers !== undefined && !isWorkerLimit(maxWorkers))
       throw new TypeError('maxWorkers must be an integer from 1 to 32')
+    if (!Array.isArray(tickets))
+      throw new TypeError('approval must list the run ticket set in order')
     return this.#transaction(() => {
       const run = this.meta()
       const plan = run ? this.plan() : []
       const ids = plan.map((t) => t.id)
-      if (tickets.length !== ids.length || tickets.some((t, i) => t?.id !== ids[i]))
+      const baseEntries = tickets.filter((t) => t?.cloneOf === undefined)
+      const cloneEntries = tickets.filter((t) => t?.cloneOf !== undefined)
+      if (baseEntries.length !== ids.length || baseEntries.some((t, i) => t?.id !== ids[i]))
         throw new TypeError('approval must list the run ticket set in order')
+      const planById = new Map(plan.map((t) => [t.id, t]))
+      const seenLower = new Set(ids.map((id) => id.toLowerCase()))
+      const clonesBySource = new Map()
+      for (const entry of cloneEntries) {
+        record(entry, 'clone ticket')
+        const cloneId = safeId(entry.id, 'clone ticket ID')
+        const lower = cloneId.toLowerCase()
+        if (seenLower.has(lower)) throw new TypeError('duplicate ticket ID (case-insensitive): ' + cloneId)
+        seenLower.add(lower)
+        if (typeof entry.cloneOf !== 'string' || !planById.has(entry.cloneOf)) {
+          throw new TypeError(cloneId + ': cloneOf must reference an existing staged ticket ID: ' + entry.cloneOf)
+        }
+        const group = clonesBySource.get(entry.cloneOf) ?? []
+        group.push({ ...entry, id: cloneId })
+        clonesBySource.set(entry.cloneOf, group)
+      }
       if (run.mode !== 'staged') return false
-      const approved = plan.map((old, i) => {
-        const { agent, agentSpec, ...rest } = old
-        const next = { ...rest }
-        if (tickets[i].agent !== undefined) next.agent = safeId(tickets[i].agent, old.id + '.agent')
-        if (tickets[i].agentSpec !== undefined) next.agentSpec = record(tickets[i].agentSpec, old.id + '.agentSpec')
+
+      const expansionMap = new Map()
+      for (const [sourceId, clones] of clonesBySource) {
+        expansionMap.set(sourceId, [sourceId, ...clones.map((c) => c.id)])
+      }
+
+      const expandTicketRefs = (ticket) => {
+        if (!expansionMap.size) return ticket
+        const dependsOn = expandDepList(ticket.dependsOn, expansionMap)
+        const next = { ...ticket, dependsOn }
+        if (ticket.contextInputs) {
+          next.contextInputs = normalizeContextInputs(expandRawContextInputs(ticket.contextInputs, expansionMap), next)
+        }
         return next
+      }
+
+      const approvedExisting = plan.map((old, i) => {
+        const entry = baseEntries[i]
+        const { agent, agentSpec: _spec, route: _route, ...rest } = old
+        const next = { ...rest }
+        if (entry.agent !== undefined) next.agent = safeId(entry.agent, old.id + '.agent')
+        if (entry.agentSpec !== undefined) next.agentSpec = record(entry.agentSpec, old.id + '.agentSpec')
+        if (entry.fanoutFrom !== undefined) next.fanoutFrom = safeId(entry.fanoutFrom, old.id + '.fanoutFrom')
+        else if (clonesBySource.has(old.id)) next.fanoutFrom = old.fanoutFrom ?? old.id
+        if (entry.instanceLabel !== undefined)
+          next.instanceLabel = text(entry.instanceLabel, old.id + '.instanceLabel').trim()
+        else if (clonesBySource.has(old.id)) {
+          const derived = formatRoute(next.agentSpec)
+          next.instanceLabel = old.instanceLabel ?? (derived !== 'inherit' ? derived : old.id)
+        }
+        return expandTicketRefs(next)
       })
-      const update = this.#db.prepare('UPDATE tickets SET definition=? WHERE id=?')
-      for (const t of approved) update.run(JSON.stringify(t), t.id)
+
+      const expansions = []
+      if (!cloneEntries.length) {
+        const update = this.#db.prepare('UPDATE tickets SET definition=? WHERE id=?')
+        for (const t of approvedExisting) update.run(JSON.stringify(t), t.id)
+      } else {
+        const ordered = []
+        for (const existing of approvedExisting) {
+          ordered.push(existing)
+          const clones = clonesBySource.get(existing.id) ?? []
+          const src = planById.get(existing.id)
+          for (const c of clones) {
+            const { agent: _a, agentSpec: _s, route: _r, ...rest } = src
+            const next = { ...rest, id: c.id }
+            if (c.agent !== undefined) next.agent = safeId(c.agent, c.id + '.agent')
+            if (c.agentSpec !== undefined) next.agentSpec = record(c.agentSpec, c.id + '.agentSpec')
+            next.fanoutFrom =
+              c.fanoutFrom !== undefined ? safeId(c.fanoutFrom, c.id + '.fanoutFrom') : (src.fanoutFrom ?? src.id)
+            const derived = formatRoute(next.agentSpec)
+            next.instanceLabel =
+              c.instanceLabel !== undefined
+                ? text(c.instanceLabel, c.id + '.instanceLabel').trim()
+                : derived !== 'inherit'
+                  ? derived
+                  : c.id
+            const expanded = expandTicketRefs(next)
+            ordered.push(expanded)
+            expansions.push({
+              id: expanded.id,
+              cloneOf: c.cloneOf,
+              fanoutFrom: expanded.fanoutFrom,
+              instanceLabel: expanded.instanceLabel,
+            })
+          }
+        }
+        checkGraph(ordered, run.manifest.externalInputs ?? [])
+        this.#db.prepare('UPDATE tickets SET position=-(position+1)').run()
+        const update = this.#db.prepare('UPDATE tickets SET definition=?, position=? WHERE id=?')
+        const insert = this.#db.prepare(
+          "INSERT INTO tickets(id, definition, position, status) VALUES (?, ?, ?, 'PENDING')",
+        )
+        const edge = this.#db.prepare('INSERT OR IGNORE INTO dependencies(ticketId, upstream) VALUES (?, ?)')
+        ordered.forEach((t, pos) => {
+          if (planById.has(t.id)) update.run(JSON.stringify(t), pos, t.id)
+          else insert.run(t.id, JSON.stringify(t), pos)
+        })
+        for (const t of ordered) for (const upstream of t.dependsOn) edge.run(t.id, upstream)
+      }
+
       this.#db.prepare("UPDATE run SET mode='active', diagnostic=NULL WHERE singleton=1").run()
       // The review shows every manifest check, so approval covers each of them.
       // An approval without this record predates that and covers none on its own.
@@ -962,6 +1281,7 @@ export class RunStore {
       const planChecks = Object.keys(run.manifest.checks ?? {})
       const details = maxWorkers === undefined ? { planChecks } : { planChecks, maxWorkers }
       if (memberDefaults?.length) details.memberDefaults = memberDefaults
+      if (expansions.length) details.expansions = expansions
       this.#event('run_approved', null, 'Plan approved by the user; dispatch started', details, true)
       return true
     })
@@ -1130,7 +1450,8 @@ export class RunStore {
   }
 
   claim(id, { baseSha, childId, path, branch, dispatchVersion, maxWorkers }) {
-    for (const [field, value] of Object.entries({ baseSha, childId, path, branch })) text(value, field)
+    for (const [field, value] of Object.entries({ baseSha, childId, path })) text(value, field)
+    if (branch !== null) text(branch, 'branch')
     if (dispatchVersion !== undefined && dispatchVersion !== 1) throw new TypeError('unsupported dispatch version')
     if (maxWorkers !== undefined && !isWorkerLimit(maxWorkers))
       throw new RangeError('maxWorkers must be an integer between 1 and 32')
@@ -1138,12 +1459,15 @@ export class RunStore {
       const run = this.meta()
       if (!run || run.mode !== 'active') return null
       const previous = this.get(id)
-      if (!previous || previous.status !== 'PENDING') return null
+      if (!previous) return null
+      const readOnly = isReadOnlyTicket(previous)
+      if (branch === null && !readOnly) throw new TypeError('branch must be non-empty text')
+      if (previous.status !== 'PENDING') return null
       if (previous.attempt === 0) {
         if (baseSha !== run.tipSha) return null
       } else {
         if (previous.baseSha !== baseSha) return null
-        if (previous.path !== null && (previous.branch !== branch || previous.path !== path)) return null
+        if (!readOnly && previous.path !== null && (previous.branch !== branch || previous.path !== path)) return null
       }
       const retired = this.#db.prepare('SELECT 1 FROM retired_resources WHERE kind=? AND value=?')
       if (resourceKeys({ path, branch, childId }).some(([kind, value]) => retired.get(kind, value)))
@@ -1162,9 +1486,9 @@ export class RunStore {
         AND NOT EXISTS (SELECT 1 FROM dependencies d JOIN tickets up ON up.id=d.upstream
                         WHERE d.ticketId=tickets.id AND (up.status!='INTEGRATED' OR up.landedSha IS NULL))
         AND NOT EXISTS (SELECT 1 FROM tickets busy WHERE busy.status='RUNNING'
-                        AND (busy.path=? OR busy.branch=? OR busy.childId=?))`,
+                        AND (busy.path=? OR (? IS NOT NULL AND busy.branch=?) OR busy.childId=?))`,
         )
-        .run(lease, baseSha, childId, path, branch, id, Date.now(), path, branch, childId)
+        .run(lease, baseSha, childId, path, branch, id, Date.now(), path, branch, branch, childId)
       if (changed.changes !== 1) return null
       const ticket = this.get(id)
       const now = Date.now()
@@ -1477,6 +1801,96 @@ export class RunStore {
       if (report) this.#event('worker_report', ticket, 'Worker handoff report recorded', {
         ...report, runId: run.runId, ticketId: id, attempt, childId, lease, sourceSha,
       })
+      return true
+    })
+  }
+
+  /**
+   * Complete a read-only ticket atomically (RUNNING -> INTEGRATED) without
+   * advancing run.tipSha or touching the Git merge lane. Persists any captured
+   * artifacts (and auto-synthesizes the built-in `report.md` artifact up to
+   * 64 KiB from `detail` when not already supplied) bound to `reviewedSha`.
+   */
+  completeReadOnly(
+    id,
+    lease,
+    { attempt, childId, reviewedSha, message, detail, detailTruncated, artifacts = [], complete = true },
+  ) {
+    text(reviewedSha, 'reviewedSha')
+    text(message, 'completion message')
+    if (!Array.isArray(artifacts)) throw new TypeError('artifacts must be an array')
+    const report = normalizeWorkerReport(detail, detailTruncated)
+    const builtInReport = artifacts.some((a) => a?.name === READ_ONLY_REPORT_ARTIFACT)
+      ? null
+      : buildReadOnlyReportArtifact(detail)
+    const allArtifacts = builtInReport ? [...artifacts, builtInReport] : artifacts
+    return this.#transaction(() => {
+      const ticket = this.get(id),
+        run = this.meta()
+      if (!ticket) return false
+      if (!isReadOnlyTicket(ticket)) throw new TypeError(id + ' is not a read-only ticket')
+      if (
+        run?.mode === 'cancelled' ||
+        ticket.status !== 'RUNNING' ||
+        ticket.lease !== lease ||
+        !lease ||
+        ticket.attempt !== attempt ||
+        ticket.childId !== childId
+      ) {
+        return false
+      }
+      const changed = this.#db
+        .prepare(
+          "UPDATE tickets SET status='INTEGRATED', sourceSha=?, landedSha=?, message=? WHERE id=? AND status='RUNNING' AND lease=?",
+        )
+        .run(reviewedSha, reviewedSha, message, id, lease)
+      if (changed.changes !== 1) return false
+      const updated = this.get(id)
+      if (allArtifacts.length) {
+        const used = this.#db.prepare('SELECT COALESCE(SUM(size),0) AS used FROM artifacts').get().used
+        if (used + allArtifacts.reduce((n, a) => n + (a?.size ?? 0), 0) > artifactRunLimit)
+          throw new Error('Run artifact registry reached its 64 MiB limit')
+        const put = this.#db.prepare('INSERT INTO artifacts VALUES (?,?,?,?,?,?,?,?,?,?,?,?)')
+        for (const a of allArtifacts) {
+          const allowed = a?.name === READ_ONLY_REPORT_ARTIFACT || ticket.produces?.includes(a?.name)
+          if (!allowed || !ArrayBuffer.isView(a.bytes) || a.bytes.byteLength !== a.size)
+            throw new Error('Invalid captured artifact')
+          put.run(
+            artifactId(run.runId, updated, a),
+            id,
+            attempt,
+            childId,
+            lease,
+            reviewedSha,
+            a.name,
+            a.relativePath,
+            a.sha256,
+            a.mediaType,
+            a.size,
+            a.bytes,
+          )
+        }
+      }
+      if (report) {
+        this.#event('worker_report', updated, 'Worker handoff report recorded', {
+          ...report,
+          runId: run.runId,
+          ticketId: id,
+          attempt,
+          childId,
+          lease,
+          sourceSha: reviewedSha,
+        })
+      }
+      this.#event('integrated', updated, id + ' completed (read-only)', {
+        lease,
+        landedSha: reviewedSha,
+        reviewedSha,
+        readOnly: true,
+      })
+      if (complete && run.mode !== 'cancelled' && this.allResolved()) {
+        this.#announceRunResult(run.tipSha, false)
+      }
       return true
     })
   }
