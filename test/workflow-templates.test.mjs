@@ -13,11 +13,16 @@ test('all opt-in templates expand to deterministic, valid, ordered DAGs with dur
       ...(template === 'refactor' ? { batches: ['Session storage', 'Token validation'] } : {}) }
     const manifest = draftWorkflow(args)
     assert.deepEqual(manifest, draftWorkflow(args))
+    assert.equal(Object.hasOwn(manifest, 'max_workers'), false)
+    assert.equal(Object.hasOwn(manifest, 'maxWorkers'), false)
     assert.equal(manifest.checks, undefined)
     assert.equal(manifest.reviewGate, undefined)
+    assert.deepEqual(manifest.tickets.map(t => t.id), ids)
+    for (const [i, ticket] of manifest.tickets.entries()) {
+      assert.deepEqual(ticket.depends_on, i > 0 ? [ids[i - 1]] : [])
+    }
     const normalized = normalizeManifest(manifest)
     assert.deepEqual(normalized.tickets.map(t => t.id), ids)
-    assert.equal(normalized.maxWorkers, 1)
     for (const [i, ticket] of normalized.tickets.entries()) {
       assert.deepEqual(ticket.dependsOn, i > 0 ? [ids[i - 1]] : [])
       assert.ok(ticket.prompt.includes(args.goal))
@@ -49,4 +54,24 @@ test('invalid templates and unsafe/bad input are rejected without falling back t
   assert.deepEqual(parseTemplateCommand('template fix login\nafter reconnect'), { template: 'fix', goal: 'login\nafter reconnect' })
   for (const input of ['template', 'template fix', 'template wrong login'])
     assert.match(parseTemplateCommand(input).error, /Usage/)
+})
+
+test('template drafts omit max_workers by default while preserving caller-provided max_workers and stage order', () => {
+  const draft = draftWorkflow({ template: 'feature', spec_id: 'custom-cap', goal: 'Add feature' })
+  assert.equal(Object.hasOwn(draft, 'max_workers'), false)
+  assert.equal(Object.hasOwn(draft, 'maxWorkers'), false)
+
+  const withCap = { ...draft, max_workers: 3 }
+  const normalized = normalizeManifest(withCap)
+  assert.equal(withCap.max_workers, 3)
+  assert.equal(normalized.maxWorkers, 3)
+  assert.deepEqual(
+    normalized.tickets.map(t => [t.id, t.dependsOn]),
+    [
+      ['design', []],
+      ['implement', ['design']],
+      ['acceptance', ['implement']],
+      ['review', ['acceptance']],
+    ],
+  )
 })

@@ -75,5 +75,5 @@ export function draftWorkflow({ template, spec_id: specId, goal: rawGoal, batche
         ? { files: [record] } : {}),
     }
   })
-  return { spec_id: specId, max_workers: 1, tickets }
+  return { spec_id: specId, tickets }
 }
