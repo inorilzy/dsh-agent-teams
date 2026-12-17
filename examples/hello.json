@@ -1,7 +1,6 @@
 {
   "spec_id": "hello-dag",
   "base_ref": "main",
-  "max_workers": 2,
   "tickets": [
     {
       "id": "A",
