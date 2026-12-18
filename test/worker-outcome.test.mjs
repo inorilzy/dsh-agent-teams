@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -768,5 +768,232 @@ test('historical 7-status ledgers remain readable via readLedger and migrate sea
     assert.equal(coldAfter.tickets[1].previousWorkerReports[0].outcome, 'failed')
   } finally {
     store.close()
+  }
+})
+
+test('auto read-only execution, fail-closed invalid DAG-Outcome, screenshot coding tightening, verifier no_changes writeback, and dag_retry baseline refresh', { timeout: timeout(240000) }, async (t) => {
+  const { cwd } = await createRepo(t)
+  const seedSha = await git(cwd, 'rev-parse', 'main')
+  const notices = []
+  const writebackCalls = []
+  const observed = new Map()
+  let ledgerFile
+
+  const agents = {
+    ...defaultAgents,
+    frontend: {
+      name: '前端',
+      instructions: 'Implement UI, capture a real screenshot, and inspect it with read_image.',
+    },
+  }
+
+  const co = new Coordinator({
+    autoCleanup: false,
+    retryDelayMs: 30,
+    maxAutoRetries: 2,
+    trackerWriteback: 'comment',
+    writeback: async (payload) => {
+      writebackCalls.push(payload)
+      return { status: 'commented', target: payload.source.repo + '#' + payload.source.number }
+    },
+    agents,
+    notify: async (n) => {
+      notices.push(n)
+      return true
+    },
+    rememberRun: (f) => {
+      ledgerFile = f
+    },
+    launch: async (job) => {
+      const hasFix = existsSync(join(job.cwd, 'fix-1.txt'))
+      observed.set(job.ticketId + '#' + job.attempt, {
+        cwd: job.cwd,
+        branch: job.branch,
+        baseSha: job.baseSha,
+        readOnly: Boolean(job.readOnly),
+        hasFix,
+      })
+      return {
+        dispose: async () => {},
+        result: (async () => {
+          if (job.ticketId === 'auto-rev') {
+            if (job.attempt === 1) {
+              // Explicit invalid outcome with TIMEOUT keyword must fail-closed without auto-retry!
+              return {
+                ok: true,
+                detail: '## 审查报告\n暂未发现阻塞（TIMEOUT 文本验证禁止自动重试）。\n\nDAG-Outcome: looks_good',
+              }
+            }
+            return {
+              ok: true,
+              detail: '## 审查报告\n已确认 fix-1.txt 合入。\n\nDAG-Outcome: no_changes',
+            }
+          }
+          if (job.ticketId === 'ver-import') {
+            if (job.attempt === 1) {
+              // Commitless non-read-only ticket with invalid outcome must fail-closed without auto-retry!
+              return {
+                ok: true,
+                detail: '## 验收结论\n模拟 RATE_LIMIT 字样但写了非法结果。\n\nDAG-Outcome: LGTM',
+              }
+            }
+            return {
+              ok: true,
+              detail: '## 验收结论\n在快进后的最新基线上验收通过。\n\nDAG-Outcome: no_changes',
+            }
+          }
+          if (job.ticketId === 'ui-shot') {
+            if (job.attempt === 1) {
+              return {
+                ok: true,
+                detail: '## 总结\n虽指令含 screenshot/read_image，但代码票不得以 no_changes 免提交。\n\nDAG-Outcome: no_changes',
+              }
+            }
+            await commitStamped(job, 'ui-shot.txt', 'ui\n')
+            return { ok: true, detail: 'Committed UI.\nDAG-Outcome: done' }
+          }
+          if (job.ticketId === 'iso-code') {
+            if (job.attempt === 1) {
+              return { ok: true, detail: 'Need fix-1 first.\nDAG-Outcome: failed' }
+            }
+            await commitStamped(job, 'iso.txt', 'iso\n')
+            return { ok: true, detail: 'Committed on refreshed isolated base.\nDAG-Outcome: done' }
+          }
+          if (job.ticketId === 'dirty-code') {
+            if (job.attempt === 1) {
+              await writeFile(join(job.cwd, 'wip.txt'), 'uncommitted-work\n')
+              return { ok: false, detail: 'interrupted with local edits' }
+            }
+            const preserved = await readFile(join(job.cwd, 'wip.txt'), 'utf8')
+            await commitStamped(job, 'wip.txt', preserved + 'completed\n')
+            return { ok: true, detail: 'Finished preserved dirty worktree.\nDAG-Outcome: done' }
+          }
+          // fix-1
+          await commitStamped(job, 'fix-1.txt', 'repair\n')
+          return { ok: true, detail: 'Landed fix-1.\nDAG-Outcome: done' }
+        })(),
+      }
+    },
+  })
+
+  const q = { cwd, parentId: 'captain', runId: 'closure-e2e' }
+  try {
+    await co.start({
+      ...q,
+      manifest: {
+        spec_id: 'closure-e2e',
+        tickets: [
+          { id: 'auto-rev', title: 'Auto inferred reviewer (no kind)', agent: 'reviewer' },
+          {
+            id: 'ver-import',
+            title: 'Imported verifier',
+            agent: 'verifier',
+            source: { kind: 'github', repo: 'acme/app', number: 77 },
+          },
+          { id: 'ui-shot', title: 'Frontend with screenshot instructions', agent: 'frontend' },
+          { id: 'iso-code', title: 'Isolated retry target', agent: 'implementer' },
+          { id: 'dirty-code', title: 'Dirty in-place retry target', agent: 'implementer' },
+        ],
+      },
+    })
+
+    const phase1 = await until(async () => {
+      const s = await co.status(q)
+      const byId = new Map(s.tickets.map((x) => [x.id, x]))
+      return (
+        byId.get('auto-rev').status === 'NEEDS_ATTENTION' &&
+        byId.get('ver-import').status === 'NEEDS_ATTENTION' &&
+        byId.get('ui-shot').status === 'NEEDS_ATTENTION' &&
+        byId.get('iso-code').status === 'REJECTED' &&
+        byId.get('dirty-code').status === 'NEEDS_ATTENTION' &&
+        s.pendingNotifications === 0 &&
+        s
+      )
+    }, 'phase 1 tickets settled')
+
+    await sleep(180)
+    const p1 = new Map(phase1.tickets.map((x) => [x.id, x]))
+
+    // 1. Auto-inferred reviewer ran as read-only probe, failed closed on invalid outcome, released probe, preserved report & rawOutcome
+    const rev1 = p1.get('auto-rev')
+    assert.equal(rev1.kind, 'review')
+    assert.equal(rev1.kindInferred, true)
+    assert.equal(rev1.readOnly, true)
+    assert.equal(rev1.attempt, 1, 'invalid read-only outcome must not auto-retry')
+    assert.equal(observed.get('auto-rev#1').readOnly, true)
+    assert.equal(observed.get('auto-rev#1').branch, null)
+    assert.equal(existsSync(observed.get('auto-rev#1').cwd), false, 'probe released cleanly on invalid outcome')
+    assert.equal(rev1.workerReport?.invalidOutcome, 'looks_good')
+    assert.match(rev1.workerReport?.text ?? '', /暂未发现阻塞/)
+    assert.match(rev1.message, /looks_good/)
+    assert.ok(notices.some((n) => n.text.includes('auto-rev') && n.text.includes('looks_good')))
+
+    // 2. Commitless verifier failed closed on invalid outcome without auto-retry
+    const ver1 = p1.get('ver-import')
+    assert.equal(ver1.attempt, 1, 'invalid commitless outcome must not auto-retry')
+    assert.equal(ver1.workerReport?.invalidOutcome, 'LGTM')
+    assert.match(ver1.message, /LGTM/)
+    assert.ok(notices.some((n) => n.text.includes('ver-import') && n.text.includes('LGTM')))
+
+    // 3. Frontend ticket with screenshot/read_image instructions was blocked from no_changes completion
+    const ui1 = p1.get('ui-shot')
+    assert.equal(ui1.status, 'NEEDS_ATTENTION')
+    assert.match(ui1.message, /Code ticket declared no_changes/)
+
+    // 4. Append fix-1 and wait for it to integrate so run.tipSha advances past seedSha
+    await co.add({
+      ...q,
+      tickets: [{ id: 'fix-1', title: 'Land fix-1', agent: 'implementer' }],
+    })
+    const afterFix = await until(async () => {
+      const s = await co.status(q)
+      return s.tickets.find((x) => x.id === 'fix-1')?.status === 'INTEGRATED' && s
+    }, 'fix-1 integrated')
+    const fixTipSha = afterFix.verifiedSha
+    assert.notEqual(fixTipSha, seedSha)
+
+    // 5. Retry all 5 tickets: read-only, clean uncommitted in-place (ver-import & ui-shot), isolated, and dirty in-place!
+    await co.retry({ ...q, id: 'auto-rev' })
+    await co.retry({ ...q, id: 'ver-import' })
+    await co.retry({ ...q, id: 'ui-shot' })
+    await co.retry({ ...q, id: 'iso-code', isolated: true })
+    await co.retry({ ...q, id: 'dirty-code' })
+
+    const done = await until(async () => {
+      const s = await co.status(q)
+      return s.complete && s
+    }, 'all retried tickets complete')
+
+    // Read-only retry refreshed baseSha to fixTipSha, saw fix-1.txt, and persisted report.md
+    assert.equal(observed.get('auto-rev#2').baseSha, fixTipSha)
+    assert.equal(observed.get('auto-rev#2').hasFix, true)
+    assert.ok(done.artifacts.some((a) => a.ticketId === 'auto-rev' && a.name === READ_ONLY_REPORT_ARTIFACT))
+
+    // Clean uncommitted worktrees (ver-import & ui-shot) fast-forwarded to fixTipSha on in-place retry!
+    assert.equal(observed.get('ver-import#2').cwd, observed.get('ver-import#1').cwd)
+    assert.equal(observed.get('ver-import#2').baseSha, fixTipSha)
+    assert.equal(observed.get('ver-import#2').hasFix, true)
+    assert.equal(observed.get('ui-shot#2').baseSha, fixTipSha)
+    assert.equal(observed.get('ui-shot#2').hasFix, true)
+
+    // Isolated retry refreshed baseSha to fixTipSha in a new worktree
+    assert.notEqual(observed.get('iso-code#2').cwd, observed.get('iso-code#1').cwd)
+    assert.equal(observed.get('iso-code#2').baseSha, fixTipSha)
+    assert.equal(observed.get('iso-code#2').hasFix, true)
+
+    // Dirty in-place retry preserved original seedSha base and uncommitted wip.txt!
+    assert.equal(observed.get('dirty-code#2').cwd, observed.get('dirty-code#1').cwd)
+    assert.equal(observed.get('dirty-code#2').baseSha, seedSha)
+    assert.equal(observed.get('dirty-code#2').hasFix, false)
+
+    // Imported verifier completing via completeNoChanges triggered tracker writeback!
+    const liveRun = co.runs.get(ledgerFile)
+    if (liveRun?.writebacks) await liveRun.writebacks
+    assert.equal(writebackCalls.length, 1)
+    assert.equal(writebackCalls[0].source.number, 77)
+    assert.equal(writebackCalls[0].landedSha, fixTipSha)
+    assert.ok(liveRun.db.events().some((e) => e.ticketId === 'ver-import' && e.type === 'writeback_done'))
+  } finally {
+    await co.close()
   }
 })

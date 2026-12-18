@@ -1,9 +1,15 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
+import { execFile } from 'node:child_process'
 import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
+import { promisify } from 'node:util'
+import { Coordinator } from '../src/coordinator.mjs'
+import { RunCatalog, readLedger } from '../src/dashboard.mjs'
 import {
   READ_ONLY_REPORT_ARTIFACT,
   READ_ONLY_REPORT_LIMIT,
@@ -11,6 +17,7 @@ import {
   isReadOnlyTicket,
   normalizeAppend,
   normalizeManifest,
+  reconcileInferredKind,
 } from '../src/store.mjs'
 import { fileOverlaps } from '../src/selection.mjs'
 import { handoffContext } from '../src/handoffs.mjs'
@@ -551,5 +558,244 @@ test('read-only claim and completeReadOnly persist report.md up to 64 KiB, keep 
     assert.equal(notice.details.landedSha, 'tip-code')
   } finally {
     db.close()
+  }
+})
+
+test('omitted-kind reviewer, auditor, and explorer tickets (single and models fan-out) auto-infer read-only kind, implicit report.md, and exclude fileOverlaps', () => {
+  const fullAgents = {
+    ...agents,
+    explorer: { instructions: 'Explore read-only.' },
+    implementer: { instructions: 'Write code.' },
+    verifier: { instructions: 'Verify behavior.' },
+  }
+  const m = normalizeManifest(
+    {
+      spec_id: 'auto-ro',
+      tickets: [
+        { id: 'impl', title: 'Implement feature', agent: 'implementer', files: ['src/a.mjs'] },
+        { id: 'rev', title: 'Auto review', agent: 'reviewer', depends_on: ['impl'] },
+        { id: 'exp', title: 'Auto explore', agent: 'explorer', kind: '   ' },
+        {
+          id: 'fan',
+          title: 'Fanout audit/review',
+          agent: 'reviewer',
+          depends_on: ['impl'],
+          models: [
+            { provider: 'anthropic', model: 'claude' },
+            { id: 'fan-aud', agent: 'auditor', provider: 'openai', model: 'gpt-5' },
+          ],
+        },
+        {
+          id: 'synth',
+          title: 'Synthesize auto reports',
+          agent: 'explorer',
+          depends_on: ['rev', 'fan'],
+          consumes: [READ_ONLY_REPORT_ARTIFACT],
+          context_inputs: {
+            inputs: [
+              { ticketId: 'rev', kind: 'artifact', name: READ_ONLY_REPORT_ARTIFACT },
+              { ticketId: 'fan', kind: 'artifact', name: READ_ONLY_REPORT_ARTIFACT },
+            ],
+          },
+        },
+        { id: 'explicit-ro', title: 'Explicit review', kind: 'review', agent: 'reviewer' },
+        { id: 'rev-files', title: 'Reviewer with files opt-out', agent: 'reviewer', files: ['src/a.mjs'] },
+        { id: 'aud-prod', title: 'Auditor with produces opt-out', agent: 'auditor', produces: ['findings.json'] },
+        { id: 'exp-ver', title: 'Explorer with verify opt-out', agent: 'explorer', verify: ['unit'] },
+        { id: 'ver', title: 'Regular verifier', agent: 'verifier', depends_on: ['impl'] },
+      ],
+    },
+    checks,
+    fullAgents,
+  )
+
+  const byId = new Map(m.tickets.map((t) => [t.id, t]))
+  assert.equal(byId.get('impl').kind, undefined)
+  assert.equal(Boolean(byId.get('impl').kindInferred), false)
+
+  assert.equal(byId.get('rev').kind, 'review')
+  assert.equal(byId.get('rev').kindInferred, true)
+  assert.equal(isReadOnlyTicket(byId.get('rev')), true)
+
+  assert.equal(byId.get('exp').kind, 'explore')
+  assert.equal(byId.get('exp').kindInferred, true)
+
+  assert.equal(byId.get('fan-1').kind, 'review')
+  assert.equal(byId.get('fan-1').kindInferred, true)
+  assert.equal(byId.get('fan-aud').kind, 'audit')
+  assert.equal(byId.get('fan-aud').kindInferred, true)
+
+  assert.equal(byId.get('synth').kind, 'explore')
+  assert.equal(byId.get('synth').kindInferred, true)
+
+  assert.equal(byId.get('explicit-ro').kind, 'review')
+  assert.equal(Boolean(byId.get('explicit-ro').kindInferred), false)
+
+  for (const id of ['rev-files', 'aud-prod', 'exp-ver', 'ver']) {
+    assert.equal(byId.get(id).kind, undefined, id)
+    assert.equal(Boolean(byId.get(id).kindInferred), false, id)
+    assert.equal(isReadOnlyTicket(byId.get(id)), false, id)
+  }
+
+  assert.equal(JSON.stringify(normalizeManifest(m, checks, fullAgents)), JSON.stringify(m))
+  assert.deepEqual(fileOverlaps(m.tickets), [{ tickets: ['impl', 'rev-files'], files: ['src/a.mjs'] }])
+
+  const app = normalizeAppend([{ id: 'app-aud', title: 'Appended audit', agent: 'auditor' }], checks, fullAgents)
+  assert.equal(app[0].kind, 'audit')
+  assert.equal(app[0].kindInferred, true)
+
+  // reconcileInferredKind strips any synthetic report.md when exiting inferred read-only mode
+  const stripped = reconcileInferredKind(
+    { id: 'rev', kind: 'review', kindInferred: true, agent: 'reviewer', produces: [READ_ONLY_REPORT_ARTIFACT] },
+    { id: 'rev', kind: 'review', kindInferred: true, agent: 'implementer', produces: [READ_ONLY_REPORT_ARTIFACT] },
+  )
+  assert.equal(stripped.kind, undefined)
+  assert.equal(stripped.kindInferred, undefined)
+  assert.equal(stripped.produces, undefined)
+})
+
+test('RunStore.approve, Coordinator.approve, Coordinator._snapshot, RunCatalog.read, and readLedger sync kindInferred across owner changes and clones and enforce checkGraph', async (t) => {
+  const fullAgents = {
+    ...agents,
+    explorer: { instructions: 'Explore read-only.' },
+    implementer: { instructions: 'Write code.' },
+  }
+
+  // 1. RunStore.approve enforces checkGraph even without cloneOf when reassigning inferred reviewer -> implementer breaks downstream report.md consumer
+  const brokenFile = tempDb(t)
+  const brokenDb = new RunStore(brokenFile)
+  try {
+    const m = normalizeManifest(
+      {
+        spec_id: 'approve-graph-check',
+        tickets: [
+          { id: 'rev', title: 'Auto review', agent: 'reviewer' },
+          { id: 'consumer', title: 'Consume report', depends_on: ['rev'], consumes: [READ_ONLY_REPORT_ARTIFACT] },
+        ],
+      },
+      checks,
+      fullAgents,
+    )
+    initRun(brokenDb, m, { mode: 'staged', runId: 'graph-check' })
+    assert.throws(
+      () =>
+        brokenDb.approve([
+          { id: 'rev', agent: 'implementer', agentSpec: { instructions: 'Write code.' } },
+          { id: 'consumer' },
+        ]),
+      /no declared dependency or external input produces report\.md/,
+    )
+    assert.equal(brokenDb.meta().mode, 'staged')
+  } finally {
+    brokenDb.close()
+  }
+
+  // 2. End-to-end Coordinator.approve + _snapshot + RunCatalog.read + readLedger with reassignment and cloneOf
+  const exec = promisify(execFile)
+  const gitEnv = {
+    ...process.env,
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
+    GIT_TERMINAL_PROMPT: '0',
+  }
+  const git = async (cwd, ...args) => (await exec('git', args, { cwd, env: gitEnv })).stdout.trim()
+  const root = await mkdtemp(join(tmpdir(), 'dag-approve-infer-'))
+  const cwd = join(root, 'repo')
+  await mkdir(cwd)
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }))
+  await git(cwd, 'init', '-q', '-b', 'main')
+  await git(cwd, 'config', 'user.name', 'fixture')
+  await git(cwd, 'config', 'user.email', 'fixture@example.invalid')
+  await writeFile(join(cwd, 'README.md'), 'seed\n')
+  await git(cwd, 'add', '--', 'README.md')
+  await git(cwd, 'commit', '-qm', 'seed')
+
+  const catalog = new RunCatalog()
+  let ledgerFile
+  const co = new Coordinator({
+    autoCleanup: false,
+    agents: fullAgents,
+    notify: async () => true,
+    rememberRun: (f, meta, at) => {
+      ledgerFile = f
+      catalog.remember(f, meta, at)
+    },
+    // Block admission after approve by pausing via capacity/never-resolving launch; we inspect snapshot immediately!
+    launch: async () => ({ dispose: async () => {}, result: new Promise(() => {}) }),
+  })
+  const q = { cwd, parentId: 'captain', runId: 'approve-infer-e2e' }
+  try {
+    // Manifest check triggers staged mode without running any worker yet
+    const staged = await co.start({
+      ...q,
+      manifest: {
+        spec_id: 'approve-infer-e2e',
+        checks: { noop: [[process.execPath, '-e', '0']] },
+        tickets: [
+          { id: 'was-ro', title: 'Inferred reviewer -> implementer', agent: 'reviewer' },
+          { id: 'was-code', title: 'Implementer -> reviewer + auditor/explorer/code clones', agent: 'implementer' },
+          { id: 'explicit-ro', title: 'Explicit review -> implementer keeps kind', kind: 'review', agent: 'reviewer' },
+          { id: 'code-files', title: 'Code with files -> reviewer stays code', agent: 'implementer', files: ['src/x.js'] },
+        ],
+      },
+    })
+    assert.equal(staged.mode, 'staged')
+    const expectedBefore = [
+      ['was-ro', 'review', true, true],
+      ['was-code', null, false, false],
+      ['explicit-ro', 'review', false, true],
+      ['code-files', null, false, false],
+    ]
+    assert.deepEqual(
+      staged.tickets.map((x) => [x.id, x.kind, x.kindInferred, x.readOnly]),
+      expectedBefore,
+    )
+    const entry = catalog.entries()[0]
+    assert.deepEqual(
+      readLedger(ledgerFile, entry, true, 16, fullAgents).tickets.map((x) => [x.id, x.kind, x.kindInferred, x.readOnly]),
+      expectedBefore,
+    )
+    assert.deepEqual(
+      catalog.read(co, entry.key).selected.tickets.map((x) => [x.id, x.kind, x.kindInferred, x.readOnly]),
+      expectedBefore,
+    )
+
+    const approved = await co.approve(
+      ledgerFile,
+      [
+        { id: 'was-ro', agent: 'implementer' },
+        { id: 'was-code', agent: 'reviewer', provider: 'default-prov', model: 'default-rev' },
+        { id: 'was-code-aud', cloneOf: 'was-code', agent: 'auditor' },
+        { id: 'was-code-exp', cloneOf: 'was-code', agent: 'explorer' },
+        { id: 'was-code-impl', cloneOf: 'was-code', agent: 'implementer' },
+        { id: 'explicit-ro', agent: 'implementer' },
+        { id: 'code-files', agent: 'reviewer', provider: 'default-prov', model: 'default-rev' },
+      ],
+      { revision: staged.revision },
+    )
+    const expectedAfter = [
+      ['was-ro', null, false, false],
+      ['was-code', 'review', true, true],
+      ['was-code-aud', 'audit', true, true],
+      ['was-code-exp', 'explore', true, true],
+      ['was-code-impl', null, false, false],
+      ['explicit-ro', 'review', false, true],
+      ['code-files', null, false, false],
+    ]
+    assert.deepEqual(
+      approved.tickets.map((x) => [x.id, x.kind, x.kindInferred, x.readOnly]),
+      expectedAfter,
+    )
+    assert.deepEqual(
+      catalog.read(co, entry.key).selected.tickets.map((x) => [x.id, x.kind, x.kindInferred, x.readOnly]),
+      expectedAfter,
+    )
+    assert.deepEqual(
+      readLedger(ledgerFile, entry, true, 16, fullAgents).tickets.map((x) => [x.id, x.kind, x.kindInferred, x.readOnly]),
+      expectedAfter,
+    )
+    await co.cancel(q)
+  } finally {
+    await co.close()
   }
 })

@@ -427,6 +427,7 @@ export class RunCatalog {
             ...(t.contextInputAudit ? { contextInputAudit: t.contextInputAudit } : {}),
             title: t.title,
             kind: t.kind ?? null,
+            kindInferred: Boolean(t.kindInferred),
             readOnly: t.readOnly ?? isReadOnlyTicket(t),
             status: t.status,
             agent: t.agent ?? null,
@@ -548,6 +549,7 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
         .prepare(
           `SELECT id,json_extract(definition,'$.title') AS title,
         json_extract(definition,'$.kind') AS kind,
+        json_extract(definition,'$.kindInferred') AS kindInferred,
         json_extract(definition,'$.fanoutFrom') AS fanoutFrom,
         json_extract(definition,'$.instanceLabel') AS instanceLabel,
         json_extract(definition,'$.dependsOn') AS deps,json_extract(definition,'$.verify') AS checkIds,
@@ -562,6 +564,7 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
         .map(({ deps, checkIds, declared, provider, modelId, frozenRoute, verifier, ...row }) => ({
           ...row,
           kind: row.kind ?? null,
+          kindInferred: Boolean(row.kindInferred),
           readOnly: isReadOnlyTicket(row),
           fanoutFrom: row.fanoutFrom ?? null,
           instanceLabel: row.instanceLabel ?? null,
