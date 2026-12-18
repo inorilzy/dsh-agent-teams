@@ -4,7 +4,7 @@ import { resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { formatRoute, normalizeFallbackModels } from './agents.mjs'
 import { compileGlob, isReadOnlyTicket, READ_ONLY_KINDS } from './selection.mjs'
-import { decodeWorkerReport, normalizeWorkerReport, parseWorkerOutcome, WORKER_OUTCOMES } from './handoffs.mjs'
+import { decodeWorkerReport, normalizeWorkerReport, parseWorkerOutcome, WORKER_OUTCOMES, WORKER_REPORT_LIMIT } from './handoffs.mjs'
 import { readWorkerLifecycles } from './lifecycle.mjs'
 import { dispatchForTicket, dispatchPhases, latestDispatches } from './dispatch.mjs'
 import { TicketMailbox } from './mailbox.mjs'
@@ -12,6 +12,9 @@ import { normalizeSpecSnapshot } from './spec-snapshot.mjs'
 import { artifactId, artifactRunLimit } from './artifacts.mjs'
 import { normalizeContextInputs } from './context-inputs.mjs'
 import { estimate, normalizePrices, normalizeUsage, usageSummary } from './usage-ledger.mjs'
+import {
+  candidateKey, finalCriteria, parseVerifierReceipt, readFinalChecks, readFinalVerification,
+} from './final-verification.mjs'
 import { normalizeReviewGate, reviewCandidate } from './review-gate.mjs'
 
 export { isReadOnlyTicket, READ_ONLY_KINDS, WORKER_OUTCOMES, parseWorkerOutcome }
@@ -439,8 +442,13 @@ function normalizeTickets(list, checkRegistry, agentRegistry) {
       throw new TypeError(origId + ': read-only ticket (' + raw.kind + ') cannot declare verify checks')
     }
     const acceptance = strings(raw.acceptance, origId + '.acceptance')
+    const final = raw.finalVerifier ?? raw.final_verifier
+    if (final !== undefined && typeof final !== 'boolean') throw new TypeError(origId + ': invalid final_verifier flag')
+    if (final && !acceptance.length) throw new TypeError(origId + ': a final verifier needs acceptance criteria')
     const files = strings(raw.files, origId + '.files', fileGlob)
     const produces = raw.produces !== undefined ? strings(raw.produces, origId + '.produces') : undefined
+    if (final && (files.length || produces?.length))
+      throw new TypeError(origId + ': a final verifier cannot declare files or produces')
     const consumes = raw.consumes !== undefined ? strings(raw.consumes, origId + '.consumes') : undefined
     const source = raw.source !== undefined ? trackerSource(raw.source, origId + '.source') : undefined
     const rawContextInputs = raw.contextInputs ?? raw.context_inputs
@@ -487,6 +495,7 @@ function normalizeTickets(list, checkRegistry, agentRegistry) {
             dependsOn: [...dependsOn],
             verify: [...verify],
             acceptance: [...acceptance],
+            ...(final && { finalVerifier: true }),
             ...(raw.kind !== undefined && { kind: raw.kind }),
             ...(files.length && { files: [...files] }),
             ...(produces !== undefined && { produces: [...produces] }),
@@ -534,6 +543,7 @@ function normalizeTickets(list, checkRegistry, agentRegistry) {
         dependsOn,
         verify,
         acceptance,
+        ...(final && { finalVerifier: true }),
         ...(raw.kind !== undefined && { kind: raw.kind }),
         // Kept only when non-empty, so a manifest without files keeps its exact JSON and run identity.
         ...(files.length && { files }),
@@ -569,6 +579,8 @@ function checkGraph(tickets, externalInputs) {
   for (const ticket of tickets) {
     for (const dep of ticket.dependsOn) {
       if (!byId.has(dep)) throw new TypeError(ticket.id + ': unknown dependency ' + dep)
+      if (byId.get(dep).finalVerifier)
+        throw new TypeError(ticket.id + ': cannot depend on a final verifier; depend on the implementation instead')
       downstream.get(dep).push(ticket.id)
     }
     for (const input of ticket.contextInputs?.inputs ?? []) {
@@ -883,6 +895,18 @@ export function normalizeManifest(input, checkRegistry = {}, agentRegistry = {},
   const checks = planChecks(input.checks, checkRegistry)
   const tickets = normalizeTickets(input.tickets, { ...checkRegistry, ...checks }, agentRegistry)
   checkGraph(tickets, externalInputs)
+  // Public dag_run always supplies a policy. Preserve unmarked, pre-gate
+  // ledgers (and their replay identity) instead of silently adding workers.
+  const policy = input.finalVerification ?? input.final_verification
+  const marked = tickets.some(t => t.finalVerifier)
+  let finalVerification
+  if (policy || marked) {
+    if (policy?.mode === 'skip' && !marked)
+      finalVerification = { mode: 'skip', reason: text(policy.reason, 'finalVerification.reason').trim() }
+    else if (policy?.mode === 'required' && marked)
+      finalVerification = { mode: 'required' }
+    else throw new TypeError('Final verification policy and terminal verifier tickets disagree')
+  }
   const budget = normalizeBudget(input.budget)
   const reviewGate = normalizeReviewGate(input.reviewGate ?? input.review_gate)
   const usagePrices = normalizePrices(input.usagePrices ?? input.usage_prices)
@@ -901,6 +925,7 @@ export function normalizeManifest(input, checkRegistry = {}, agentRegistry = {},
     ...(usagePrices ? { usagePrices } : {}),
     ...(budget ? { budget } : {}),
     ...(reviewGate ? { reviewGate } : {}),
+    ...(finalVerification ? { finalVerification } : {}),
     ...(externalInputs.length ? { externalInputs } : {}),
     ...(Object.keys(checks).length ? { checks } : {}),
     ...(integration.mode !== 'each' || integration.selectChecksByFiles ? { integration } : {}),
@@ -989,6 +1014,10 @@ const SCHEMA = `
     childId TEXT NOT NULL, seq INTEGER NOT NULL, ticketId TEXT NOT NULL REFERENCES tickets(id),
     attempt INTEGER NOT NULL, lease TEXT NOT NULL, observation TEXT NOT NULL, createdAt INTEGER NOT NULL,
     PRIMARY KEY(childId,seq)
+  );
+  CREATE TABLE IF NOT EXISTS pending_handoffs (
+    ticketId TEXT PRIMARY KEY REFERENCES tickets(id), attempt INTEGER NOT NULL,
+    childId TEXT NOT NULL, lease TEXT NOT NULL, sourceSha TEXT NOT NULL, report TEXT NOT NULL
   );
   CREATE TABLE IF NOT EXISTS artifacts (
     artifactId TEXT PRIMARY KEY, ticketId TEXT NOT NULL REFERENCES tickets(id), attempt INTEGER NOT NULL,
@@ -1272,6 +1301,8 @@ export class RunStore {
         const entry = baseEntries[i]
         const { agent, agentSpec: _spec, route: _route, ...rest } = old
         const next = { ...rest }
+        // A staged append also extends the terminal barrier.
+        if (old.finalVerifier) next.dependsOn = this.get(old.id).dependsOn
         if (entry.agent !== undefined) next.agent = safeId(entry.agent, old.id + '.agent')
         if (entry.agentSpec !== undefined) next.agentSpec = record(entry.agentSpec, old.id + '.agentSpec')
         if (entry.fanoutFrom !== undefined) next.fanoutFrom = safeId(entry.fanoutFrom, old.id + '.fanoutFrom')
@@ -1416,6 +1447,8 @@ export class RunStore {
       if (same)
         return { batch: same.batch, appendedAt: same.createdAt, tickets: same.tickets.map((t) => t.id), added: false }
       const existing = this.tickets()
+      if (tickets.some(t => t.finalVerifier))
+        throw new TypeError('Choose final verifiers in the original plan, not dag_add')
       const appendedIds = new Set(batches.flatMap((b) => b.tickets.map((t) => t.id)))
       const known = new Map(existing.map((t) => [t.id.toLowerCase(), t.id]))
       for (const t of tickets) {
@@ -1449,6 +1482,25 @@ export class RunStore {
         note.run(t.id, batch, JSON.stringify(t), policyHash, createdAt)
       })
       for (const t of tickets) for (const upstream of t.dependsOn) edge.run(t.id, upstream)
+      // Extend only the system barrier, never edit a product assignment.
+      // An in-flight worker retains its lease until disposal, but the changed
+      // scope invalidates its receipt even before another commit lands.
+      const interior = new Set(tickets.flatMap(t => t.dependsOn))
+      const verifiers = existing.filter(t => t.finalVerifier)
+      const retired = verifiers.some(t => t.status === 'NEEDS_ATTENTION') ? this.retiredVerifierPaths() : null
+      for (const verifier of verifiers) {
+        const definition = JSON.parse(this.#db.prepare('SELECT definition FROM tickets WHERE id=?').get(verifier.id).definition)
+        for (const ticket of tickets) {
+          if (interior.has(ticket.id)) continue
+          definition.dependsOn.push(ticket.id)
+          edge.run(verifier.id, ticket.id)
+        }
+        this.#db.prepare('UPDATE tickets SET definition=? WHERE id=?').run(JSON.stringify(definition), verifier.id)
+        // A malformed report can also be superseded, but not an unknown
+        // activation. An explicit stop still requires the captain to retry.
+        if (verifier.status === 'INTEGRATED' || (verifier.status === 'NEEDS_ATTENTION' &&
+            verifier.lease && retired.get(verifier.path) === verifier.baseSha)) this.#reopenVerifier(verifier)
+      }
       const ids = tickets.map((t) => t.id)
       this.#event('tickets_appended', null, 'Appended ' + ids.join(', '), { batch, tickets: ids })
       return { batch, appendedAt: createdAt, tickets: ids, added: true }
@@ -1520,11 +1572,15 @@ export class RunStore {
       const previous = this.get(id)
       if (!previous) return null
       const readOnly = isReadOnlyTicket(previous)
-      if (branch === null && !readOnly) throw new TypeError('branch must be non-empty text')
       if (previous.status !== 'PENDING') return null
-      if (previous.attempt === 0) {
+      if (previous.finalVerifier) {
+        if (branch !== null || baseSha !== run.tipSha || !this.productsResolved() || !this.finalChecksSettled(baseSha)) return null
+      } else if (!readOnly) {
+        text(branch, 'branch')
+      }
+      if (!previous.finalVerifier && previous.attempt === 0) {
         if (baseSha !== run.tipSha) return null
-      } else {
+      } else if (!previous.finalVerifier) {
         if (previous.baseSha !== baseSha) return null
         if (!readOnly && previous.path !== null && (previous.branch !== branch || previous.path !== path)) return null
       }
@@ -1542,12 +1598,12 @@ export class RunStore {
           `UPDATE tickets SET status='RUNNING', attempt=attempt+1, lease=?,
         baseSha=?, childId=?, path=?, branch=?, sourceSha=NULL, landedSha=NULL, retryAt=0
         WHERE id=? AND status='PENDING' AND retryAt <= ?
-        AND NOT EXISTS (SELECT 1 FROM dependencies d JOIN tickets up ON up.id=d.upstream
-                        WHERE d.ticketId=tickets.id AND (up.status!='INTEGRATED' OR up.landedSha IS NULL))
+        AND (?=1 OR NOT EXISTS (SELECT 1 FROM dependencies d JOIN tickets up ON up.id=d.upstream
+                        WHERE d.ticketId=tickets.id AND (up.status!='INTEGRATED' OR up.landedSha IS NULL)))
         AND NOT EXISTS (SELECT 1 FROM tickets busy WHERE busy.status='RUNNING'
                         AND (busy.path=? OR (? IS NOT NULL AND busy.branch=?) OR busy.childId=?))`,
         )
-        .run(lease, baseSha, childId, path, branch, id, Date.now(), path, branch, branch, childId)
+        .run(lease, baseSha, childId, path, branch, id, Date.now(), previous.finalVerifier ? 1 : 0, path, branch, branch, childId)
       if (changed.changes !== 1) return null
       const ticket = this.get(id)
       const now = Date.now()
@@ -1751,6 +1807,39 @@ export class RunStore {
     })
   }
 
+  // Detached verifier paths are never reused. Retain an exact historical exit
+  // fact so a later cleanup cannot infer that an unknown activation stopped.
+  recordVerifierExit(identity) {
+    return this.#transaction(() => {
+      if (this.meta()?.runId !== identity.runId || !this.get(identity.ticketId)?.finalVerifier ||
+          !this.#db.prepare(`SELECT 1 FROM worker_lifecycle
+            WHERE ticketId=? AND attempt=? AND childId=? AND lease=?`)
+            .get(identity.ticketId, identity.attempt, identity.childId, identity.lease) ||
+          this.#db.prepare(`SELECT 1 FROM events WHERE type='final_verifier_exited' AND ticketId=?
+            AND attempt=? AND json_extract(details,'$.lease')=?`).get(identity.ticketId, identity.attempt, identity.lease))
+        return false
+      this.#event('final_verifier_exited', { id: identity.ticketId, attempt: identity.attempt },
+        'Detached verifier exit confirmed', identity)
+      return true
+    })
+  }
+
+  retiredVerifierPaths() {
+    return new Map(this.#db.prepare(`
+      SELECT json_extract(c.details,'$.path') AS path, json_extract(c.details,'$.baseSha') AS sha
+      FROM events c JOIN tickets t ON t.id=c.ticketId JOIN worker_lifecycle w
+        ON w.ticketId=c.ticketId AND w.attempt=c.attempt
+        AND w.lease=json_extract(c.details,'$.lease') AND w.childId=json_extract(c.details,'$.childId')
+      WHERE c.type='claimed' AND json_extract(t.definition,'$.finalVerifier')=1 AND
+        (w.stoppedAt IS NOT NULL OR EXISTS (
+          SELECT 1 FROM events e WHERE e.ticketId=c.ticketId AND e.attempt=c.attempt
+          AND json_extract(e.details,'$.lease')=w.lease AND json_extract(e.details,'$.childId')=w.childId
+          AND (e.type IN ('final_verifier_exited','final_verifier_receipt')
+            OR (e.type='dispatch_reconciled' AND json_extract(e.details,'$.outcome')='not_started'))
+        ))
+    `).all().map(({ path, sha }) => [path, sha]))
+  }
+
   // The launch boundary must be committed before calling the host. Missing
   // acknowledgement then means "unknown", never "safe to launch again".
   recordDispatch(id, identity, phase, messageId = null) {
@@ -1770,7 +1859,7 @@ export class RunStore {
     })
   }
 
-  reconcileDispatch(id, identity, { outcome, sourceSha = null, message }) {
+  reconcileDispatch(id, identity, { outcome, sourceSha = null, message, handoff }) {
     const target = { not_started: 'PENDING', completion_adopted: 'SUBMITTED', uncertain: 'NEEDS_ATTENTION' }[outcome]
     if (!target) throw new TypeError('invalid dispatch recovery outcome')
     text(message, 'dispatch recovery message')
@@ -1778,12 +1867,14 @@ export class RunStore {
     return this.#transaction(() => {
       const ticket = this.get(id), run = this.meta()
       if (!ticket || ticket.status !== 'RUNNING' || !sameDispatch(run, ticket, identity)) return false
+      if (ticket.finalVerifier && target === 'SUBMITTED') return false
       if (run.mode === 'cancelled' && target !== 'NEEDS_ATTENTION') return false
       const prior = dispatchForTicket(latestDispatches(this.events()), ticket)
       if (!prior || prior.lease !== ticket.lease) return false
       if (outcome === 'not_started' && !['claimed', 'workspace_ready'].includes(prior.phase)) return false
       this.#db.prepare('UPDATE tickets SET status=?,lease=?,sourceSha=?,message=? WHERE id=? AND lease=?')
         .run(target, target === 'PENDING' ? null : ticket.lease, sourceSha, message, id, ticket.lease)
+      if (target === 'SUBMITTED' && handoff) this.#storeHandoff(ticket, run, sourceSha, handoff)
       this.#event('dispatch_reconciled', ticket, message, { ...identity, outcome, phase: prior.phase })
       this.#event(target.toLowerCase(), ticket, message,
         { from: 'RUNNING', to: target, lease: ticket.lease, sourceSha }, target === 'NEEDS_ATTENTION')
@@ -1791,7 +1882,7 @@ export class RunStore {
     })
   }
 
-  move(id, lease, from, to, patch = {}) {
+  move(id, lease, from, to, patch = {}, details = {}) {
     if (!MOVES[from]?.includes(to)) throw new TypeError('invalid ticket transition: ' + from + ' -> ' + to)
     const entries = Object.entries(record(patch, 'patch'))
     for (const [field, value] of entries) {
@@ -1804,7 +1895,7 @@ export class RunStore {
       if (this.meta()?.mode === 'cancelled' && (to === 'PENDING' || to === 'SUBMITTED')) return false
       if (ticket.status === 'NEEDS_ATTENTION' && this.#hasIntent(id)) return false
       if (to === 'SUBMITTED') {
-        if (lease === null) return false
+        if (ticket.finalVerifier || lease === null) return false
         // A late result may only return through the same non-revoked lease.
         // Its caller must verify the durable Git receipt before this CAS.
         const source =
@@ -1826,44 +1917,71 @@ export class RunStore {
         to.toLowerCase(),
         ticket,
         patch.message ?? id + ' ' + to,
-        { from, to, lease, ...patch },
+        { from, to, lease, ...patch, ...details },
         RETRYABLE_STATUSES.has(to),
       )
       return true
     })
   }
 
+  // Stage a bounded declaration before reading the inbox. It is not an accepted
+  // report and is never exposed to consumers. One slot per producer; the exact
+  // execution identity and Git source must still match on adoption.
+  stageHandoff(row, sourceSha, { detail, detailTruncated }) {
+    const report = JSON.stringify({
+      detail: typeof detail === 'string' ? detail.slice(0, WORKER_REPORT_LIMIT) : undefined,
+      detailTruncated: detailTruncated === true || detail?.length > WORKER_REPORT_LIMIT,
+    })
+    return this.#db.prepare(`INSERT OR REPLACE INTO pending_handoffs
+      SELECT id,attempt,childId,lease,?,? FROM tickets
+      WHERE id=? AND status='RUNNING' AND attempt=? AND childId=? AND lease=?`)
+      .run(sourceSha, report, row.id, row.attempt, row.childId, row.lease).changes === 1
+  }
+
+  pendingHandoff(row, sourceSha) {
+    const pending = this.#db.prepare(`SELECT report FROM pending_handoffs
+      WHERE ticketId=? AND attempt=? AND childId=? AND lease=? AND sourceSha=?`)
+      .get(row.id, row.attempt, row.childId, row.lease, sourceSha)
+    return pending ? JSON.parse(pending.report) : null
+  }
+
+  #storeHandoff(ticket, run, sourceSha, { detail, detailTruncated, parsedOutcome = null, artifacts = [] }) {
+    const { id, attempt, childId, lease } = ticket
+    const report = normalizeWorkerReport(detail, detailTruncated, parsedOutcome)
+    if (artifacts.length) {
+      const used = this.#db.prepare('SELECT COALESCE(SUM(size),0) AS used FROM artifacts').get().used
+      if (used + artifacts.reduce((n, a) => n + a.size, 0) > artifactRunLimit)
+        throw new Error('Run artifact registry reached its 64 MiB limit')
+      const put = this.#db.prepare('INSERT INTO artifacts VALUES (?,?,?,?,?,?,?,?,?,?,?,?)')
+      for (const a of artifacts) {
+        if (!ticket.produces?.includes(a.name) || !ArrayBuffer.isView(a.bytes) || a.bytes.byteLength !== a.size)
+          throw new Error('Invalid captured artifact')
+        put.run(artifactId(run.runId, ticket, a), id, attempt, childId, lease, sourceSha,
+          a.name, a.relativePath, a.sha256, a.mediaType, a.size, a.bytes)
+      }
+    }
+    if (report) this.#event('worker_report', ticket, 'Worker handoff report recorded', {
+      ...report, runId: run.runId, ticketId: id, attempt, childId, lease, sourceSha,
+    })
+    if (ticket.produces?.length)
+      this.#db.prepare('DELETE FROM pending_handoffs WHERE ticketId=?').run(id)
+  }
+
   /** The caller must verify the Git completion receipt before entering this transaction. */
-  submitReceipt(
-    id,
-    lease,
-    { attempt, childId, sourceSha, message, detail, detailTruncated, parsedOutcome = null, artifacts = [] },
-  ) {
+  submitReceipt(id, lease, receipt, { retry = false } = {}) {
+    const { attempt, childId, sourceSha, message } = receipt
+    const from = retry ? 'NEEDS_ATTENTION' : 'RUNNING'
     text(sourceSha, 'submitted sourceSha')
     text(message, 'submission message')
-    const report = normalizeWorkerReport(detail, detailTruncated, parsedOutcome)
     return this.#transaction(() => {
       const ticket = this.get(id), run = this.meta()
-      if (!ticket || run?.mode === 'cancelled' || ticket.status !== 'RUNNING' ||
-          ticket.lease !== lease || !lease || ticket.attempt !== attempt || ticket.childId !== childId) return false
+      if (!ticket || ticket.finalVerifier || run?.mode === 'cancelled' || ticket.status !== from ||
+          ticket.lease !== lease || !lease || ticket.attempt !== attempt || ticket.childId !== childId ||
+          (retry && this.#hasIntent(id))) return false
       this.#db.prepare("UPDATE tickets SET status='SUBMITTED',sourceSha=?,message=? WHERE id=?")
         .run(sourceSha, message, id)
-      this.#event('submitted', ticket, message, { from: 'RUNNING', to: 'SUBMITTED', lease, sourceSha, message })
-      if (artifacts.length) {
-        const used = this.#db.prepare('SELECT COALESCE(SUM(size),0) AS used FROM artifacts').get().used
-        if (used + artifacts.reduce((n, a) => n + a.size, 0) > artifactRunLimit)
-          throw new Error('Run artifact registry reached its 64 MiB limit')
-        const put = this.#db.prepare('INSERT INTO artifacts VALUES (?,?,?,?,?,?,?,?,?,?,?,?)')
-        for (const a of artifacts) {
-          if (!ticket.produces?.includes(a.name) || !ArrayBuffer.isView(a.bytes) || a.bytes.byteLength !== a.size)
-            throw new Error('Invalid captured artifact')
-          put.run(artifactId(run.runId, ticket, a), id, attempt, childId, lease, sourceSha,
-            a.name, a.relativePath, a.sha256, a.mediaType, a.size, a.bytes)
-        }
-      }
-      if (report) this.#event('worker_report', ticket, 'Worker handoff report recorded', {
-        ...report, runId: run.runId, ticketId: id, attempt, childId, lease, sourceSha,
-      })
+      this.#event('submitted', ticket, message, { from, to: 'SUBMITTED', lease, sourceSha, message })
+      this.#storeHandoff(ticket, run, sourceSha, receipt)
       return true
     })
   }
@@ -2006,7 +2124,7 @@ export class RunStore {
         },
       )
       if (complete && run.mode !== 'cancelled' && this.allResolved()) {
-        this.#announceRunResult(run.tipSha, false)
+        this.#announceRunResult(run.tipSha)
       }
       return true
     })
@@ -2240,7 +2358,7 @@ export class RunStore {
         run.mode !== 'cancelled' &&
         this.allResolved()
       ) {
-        this.#announceRunResult(landedSha, false)
+        this.#announceRunResult(landedSha)
       }
       return true
     })
@@ -2248,8 +2366,67 @@ export class RunStore {
 
   supersessions() { return readSupersessions(this.#db) }
 
-  allResolved() {
-    return !this.#db.prepare("SELECT 1 FROM tickets t WHERE status != 'INTEGRATED' AND NOT (status='CANCELLED' AND EXISTS (SELECT 1 FROM events e WHERE e.type='ticket_superseded' AND e.ticketId=t.id AND e.attempt=t.attempt)) LIMIT 1").get()
+  allResolved({ productsOnly = false } = {}) {
+    return !this.#db.prepare(`SELECT 1 FROM tickets t WHERE status != 'INTEGRATED'
+      AND (?=0 OR json_extract(t.definition,'$.finalVerifier') IS NOT 1)
+      AND NOT (status='CANCELLED' AND EXISTS (SELECT 1 FROM events e
+        WHERE e.type='ticket_superseded' AND e.ticketId=t.id AND e.attempt=t.attempt)) LIMIT 1`)
+      .get(productsOnly ? 1 : 0)
+  }
+
+  productsResolved() { return this.allResolved({ productsOnly: true }) }
+  candidateKey() { return candidateKey(this.#db) }
+  finalVerification() { return readFinalVerification(this.#db) }
+  finalChecksSettled(tipSha) { return readFinalChecks(this.#db, tipSha) }
+  finalVerified(tipSha) { return readFinalChecks(this.#db, tipSha, { passedOnly: true }) }
+
+  #reopenVerifier(ticket) {
+    this.#db.prepare(`UPDATE tickets SET status='PENDING', lease=NULL, baseSha=NULL, childId=NULL,
+      path=NULL, branch=NULL, sourceSha=NULL, landedSha=NULL, message=NULL, retryAt=0, autoRetries=0
+      WHERE id=?`).run(ticket.id)
+    this.#event('final_verifier_stale', ticket, 'Verification scope changed; awaiting the new candidate',
+      { candidateSha: ticket.baseSha })
+  }
+
+  retireStaleVerification(identity, key) {
+    return this.#transaction(() => {
+      const ticket = this.get(identity.ticketId), run = this.meta()
+      if (!ticket?.finalVerifier || ticket.status !== 'RUNNING' || run.mode === 'cancelled' ||
+          !sameDispatch(run, ticket, identity) || key === this.candidateKey()) return false
+      this.#reopenVerifier(ticket)
+      return true
+    })
+  }
+
+  // The dispatch, checked-out commit and frozen scope are host facts; only
+  // the per-criterion observations and verdict come from the worker.
+  submitVerification(identity, key, result) {
+    return this.#transaction(() => {
+      const ticket = this.get(identity.ticketId), run = this.meta()
+      if (!ticket?.finalVerifier || ticket.status !== 'RUNNING' || run.mode === 'cancelled' ||
+          !sameDispatch(run, ticket, identity)) return false
+      // Pausing stops admission, not a verifier already reading this exact
+      // candidate. A safety hold, unlike a user pause, cannot accept results.
+      if (run.diagnostic || ticket.baseSha !== run.tipSha || key !== this.candidateKey() ||
+          !this.productsResolved() || !this.finalChecksSettled(run.tipSha)) {
+        this.#reopenVerifier(ticket)
+        return false
+      }
+      const receipt = parseVerifierReceipt(result.detail, result.detailTruncated, run.tipSha,
+        finalCriteria(ticket, this.tickets()))
+      const passed = receipt.verdict === 'PASS'
+      const explanation = receipt.results.filter(r => r.status !== 'PASS')
+        .map(r => r.criterion + ': ' + r.evidence).join('; ').slice(0, 2400)
+      const message = ticket.id + ' ' + receipt.verdict + ' at ' + run.tipSha +
+        (passed ? '' : ': ' + explanation + '. Retry this verifier after resolving the blocker, or append a repair with dag_add.')
+      this.#db.prepare('UPDATE tickets SET status=?,landedSha=?,message=? WHERE id=?')
+        .run(passed ? 'INTEGRATED' : 'NEEDS_ATTENTION', passed ? run.tipSha : null, message, ticket.id)
+      this.#event('final_verifier_receipt', ticket, message, { ...identity, key, ...receipt }, !passed)
+      this.#event(passed ? 'integrated' : 'needs_attention', ticket, message,
+        { from: 'RUNNING', lease: ticket.lease, finalVerifier: true, landedSha: passed ? run.tipSha : null })
+      if (passed && this.allResolved()) this.#announceRunResult(run.tipSha)
+      return true
+    })
   }
 
   supersede(id, { attempt, replacementId, replacementSha, tipSha, reason }) {
@@ -2260,7 +2437,8 @@ export class RunStore {
       if (run?.mode !== 'active' || run.tipSha !== tipSha || old?.status !== 'NEEDS_ATTENTION' ||
           old.attempt !== attempt || old.attempt < 1 || old.landedSha || next?.status !== 'INTEGRATED' ||
           !replacementSha || next.landedSha !== replacementSha ||
-          this.#db.prepare('SELECT 1 FROM dependencies WHERE upstream=?').get(id) ||
+          old.finalVerifier || next.finalVerifier ||
+          this.#db.prepare("SELECT 1 FROM dependencies d JOIN tickets t ON t.id=d.ticketId WHERE d.upstream=? AND json_extract(t.definition,'$.finalVerifier') IS NOT 1").get(id) ||
           this.#db.prepare('SELECT 1 FROM intents WHERE ticketId=?').get(id) ||
           !old.verify.every((name) => next.verify.includes(name)) ||
           !this.#db.prepare('SELECT 1 FROM tickets a JOIN tickets b ON b.position>a.position WHERE a.id=? AND b.id=?').get(id,replacementId))
@@ -2269,32 +2447,39 @@ export class RunStore {
       this.#event('ticket_superseded', this.get(id), id + ' superseded by ' + replacementId, {
         replacementId, replacementSha, tipSha, reason: reason.trim(),
       })
-      if (!END_MODES.has(integrationOf(run.manifest).mode) && this.allResolved()) this.#announceRunResult(tipSha, false)
+      if (!END_MODES.has(integrationOf(run.manifest).mode) && this.allResolved()) this.#announceRunResult(tipSha)
       return true
     })
   }
 
-  /**
-   * The final full check passed at tipSha. Records final_verified and, while
-   * tipSha is still the tip and every ticket is integrated, run_completed.
-   * @returns true when the run completed.
-   */
-  completeRun(tipSha, details = {}) {
+  // Settle the command stage only. A required independent verifier still
+  // has to run, even when there are no commands for this candidate.
+  completeRun(tipSha, { checks = [], key = this.candidateKey() } = {}) {
     text(tipSha, 'tipSha')
     return this.#transaction(() => {
       const run = this.meta()
-      if (!run || run.mode === 'cancelled') return false
-      this.#event('final_verified', null, 'Final checks passed at ' + tipSha, { ...details, tipSha })
-      if (run.tipSha !== tipSha || !this.allResolved())
-        return false
-      this.#announceRunResult(tipSha, true)
+      if (run?.mode !== 'active' || run.tipSha !== tipSha || !this.productsResolved() ||
+          key !== this.candidateKey()) return false
+      const expected = new Set(this.tickets().flatMap(t => t.verify))
+      if (expected.size !== checks.length || !checks.every(id => expected.delete(id)))
+        throw new Error('Final checks must cover exactly the frozen check IDs')
+      if (!this.finalChecksSettled(tipSha)) {
+        this.#event(checks.length ? 'final_verified' : 'final_checks_unconfigured', null,
+          (checks.length ? 'Final checks passed at ' : 'No automated checks configured at ') + tipSha,
+          { checks, key, tipSha })
+      }
+      if (!this.allResolved()) return false
+      this.#announceRunResult(tipSha)
       return true
     })
   }
 
   #reviewReady(run) {
-    return this.allResolved() &&
-      (!END_MODES.has(integrationOf(run.manifest).mode) || this.finalVerified(run.tipSha))
+    if (run.mode === 'cancelled' || run.diagnostic || !this.allResolved()) return false
+    const verification = this.finalVerification()
+    if (verification && !['passed', 'skipped'].includes(verification.state)) return false
+    return (!END_MODES.has(integrationOf(run.manifest).mode) && !verification) ||
+      this.finalChecksSettled(run.tipSha)
   }
 
   reviewStatus() {
@@ -2302,26 +2487,37 @@ export class RunStore {
     return run?.manifest.reviewGate ? reviewCandidate(this.#db, run, this.#reviewReady(run)) : null
   }
 
-  #announceRunResult(tipSha, finalVerified) {
+  complete() {
     const run = this.meta()
+    return this.#reviewReady(run) && (!run.manifest.reviewGate || this.reviewStatus()?.state === 'approved')
+  }
+
+  #announceRunResult(tipSha) {
+    const run = this.meta()
+    if (!this.#reviewReady(run)) return
     const review = this.reviewStatus()
     if (run.manifest.reviewGate && review?.state !== 'approved') {
       if (review?.state === 'pending' && !this.#db.prepare(
         "SELECT 1 FROM events WHERE type='run_review_pending' AND json_extract(details,'$.key')=?",
       ).get(review.key)) this.#event('run_review_pending', null,
-        'Checks finished; this run is waiting for the owner review of ' + tipSha + ' in the dashboard.', review, true)
+        'This run is waiting for owner review of ' + tipSha + ' in the dashboard.', review, true)
       return
     }
-    if (review?.key && this.#db.prepare(
-      "SELECT 1 FROM events WHERE type='run_completed' AND json_extract(details,'$.reviewKey')=?",
-    ).get(review.key)) return
+    const key = this.candidateKey()
+    if (this.#db.prepare(
+      "SELECT 1 FROM events WHERE type='run_completed' AND json_extract(details,'$.key')=?",
+    ).get(key)) return
     const superseded = this.supersessions().size
     const settled = superseded ? 'All remaining tickets integrated (' + superseded + ' superseded)' : 'All tickets integrated'
-    this.#event('run_completed', null, finalVerified
-      ? settled + ' and the final checks passed at ' + tipSha
-      : settled + ' at ' + tipSha, {
-        landedSha: tipSha, ...(finalVerified && { finalVerified: true }), ...(review?.key && { reviewKey: review.key }),
-      }, true)
+    const finalVerified = this.finalVerified(tipSha)
+    const verification = this.finalVerification()
+    const automation = finalVerified ? '; final checks passed' :
+      this.tickets().some(t => t.verify.length) ? '' : '; no automated checks configured'
+    const evidence = verification?.state === 'passed' ? '; independent verification passed: ' + verification.ids.join(', ') :
+      verification?.state === 'skipped' ? '; independent verification skipped: ' + verification.reason.slice(0, 500) : ''
+    this.#event('run_completed', null, settled + ' at ' + tipSha + automation + evidence, {
+      landedSha: tipSha, key, ...(finalVerified && { finalVerified: true }), ...(review?.key && { reviewKey: review.key }),
+    }, true)
   }
 
   recordRunReview(key, verdict, findings) {
@@ -2344,18 +2540,9 @@ export class RunStore {
       this.#event('run_review_decided', null,
         verdict === 'approved' ? 'Owner approved final run review' : 'Owner requested changes before final acceptance',
         reviewed, verdict === 'changes_requested')
-      if (verdict === 'approved') this.#announceRunResult(run.tipSha, this.finalVerified(run.tipSha))
+      if (verdict === 'approved') this.#announceRunResult(run.tipSha)
       return reviewed
     })
-  }
-
-  /** Whether a final full check already passed at this tip. */
-  finalVerified(tipSha) {
-    return Boolean(
-      this.#db
-        .prepare("SELECT 1 FROM events WHERE type='final_verified' AND json_extract(details,'$.tipSha')=? LIMIT 1")
-        .get(tipSha),
-    )
   }
 
   /** Fix tickets a failed final check has appended so far in this run. */
@@ -2369,11 +2556,12 @@ export class RunStore {
    * The ledger preserves progress across restarts and outbox acknowledgements.
    * Callers serialize this check with recordFinal to notify once per type and tip.
    */
-  hasFinalEvent(type, tipSha) {
+  hasFinalEvent(type, tipSha, key = null) {
     return Boolean(
       this.#db
-        .prepare("SELECT 1 FROM events WHERE type=? AND json_extract(details,'$.tipSha')=? LIMIT 1")
-        .get(type, tipSha),
+        .prepare(`SELECT 1 FROM events WHERE type=? AND json_extract(details,'$.tipSha')=?
+          AND (? IS NULL OR json_extract(details,'$.key')=?) LIMIT 1`)
+        .get(type, tipSha, key, key),
     )
   }
 

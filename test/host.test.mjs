@@ -331,6 +331,9 @@ test('built-in agent presets are the default; profile presets replace them; a pr
 test('notification dedup survives missed flush receipt and only acknowledges a durable inbox', async () => {
   const h = harness()
   const event = { parentId: 'root', eventId: 'r.complete', text: 'Ready' }
+  // A candidate superseded while resolving the captain cannot reach the inbox.
+  assert.equal(await h.api.notify({ ...event, eventId: 'stale', current: async () => false }), false)
+  assert.equal(h.logs.get('root').events.length, 0)
   h.ctx.sessions.flush = async () => false
   assert.equal(await h.api.notify(event), false)
   h.ctx.sessions.flush = async () => true
@@ -627,6 +630,9 @@ test('a template is opt-in, previews without starting, and hands its draft to or
     assert.equal(Object.hasOwn(manifest, 'max_workers'), false)
     assert.equal(Object.hasOwn(manifest, 'maxWorkers'), false)
     assert.deepEqual(manifest.tickets.map(t => t.id), ['reproduce', 'fix', 'regression'])
+    assert.equal(manifest.tickets[1].agent, 'debugger')
+    assert.equal(manifest.tickets[2].agent, 'verifier')
+    assert.equal(manifest.tickets[2].finalVerifier, true)
     assert.equal(h.calls.filter(([action]) => action === 'start').length, before)
     await h.invoke('dag_run', { manifest })
     assert.deepEqual(h.calls.find(([action]) => action === 'start')[1].manifest, manifest)
@@ -710,7 +716,10 @@ test('/dag carries the built-in orchestration workflow: no default auto-checks, 
   assert.doesNotMatch(dagText, /ticket dependencies, max_workers,/i)
   assert.match(dagText, /Do NOT add manifest "checks" \/ "check_meta" or populate ticket verify by default/i)
   assert.match(dagText, /include 1 distinct verifier ticket at the end of the DAG by default/i)
-  assert.match(dagText, /git merge --ff-only integration\/<runId>/)
+  assert.match(dagText, /git merge --ff-only <verifiedSha>/)
+  assert.doesNotMatch(dagText, /git merge --ff-only integration\//)
+  assert.match(dagText, /final_verification:.*skip.*reason/)
+  assert.match(dagText, /NOT_RUN/)
   assert.doesNotMatch(dagText, /dag_template/)
 
   const tplText = (await run([user('/dag template feature 给设置页加导出功能')])).messages.at(-1).content[0].text
@@ -852,4 +861,53 @@ test('agent/pre-step handles attachment-only /dag without claiming no goal was g
   assert.match(text, /inspect the attached images\/files/i)
   assert.doesNotMatch(text, /No goal was given/i)
   await h.close()
+})
+
+
+test('dag_run completes an inline plan with one verifier before approval and keeps explicit opt-outs', async () => {
+  const h = harness({ agents: {} })
+  try {
+    const manifest = { spec_id: 'example', tickets: [{ id: 'A', title: 'build' }] }
+    await h.invoke('dag_run', { manifest })
+    const submitted = h.calls.at(-1)[1].manifest
+    assert.equal(submitted.tickets.length, 2)
+    assert.equal(submitted.tickets[1].finalVerifier, true)
+    assert.deepEqual(submitted.tickets[1].dependsOn, ['A'])
+    assert.equal(submitted.tickets[1].agent, undefined, 'missing verifier preset uses the default route')
+    assert.equal(submitted.checks, undefined)
+    assert.deepEqual(submitted.finalVerification, { mode: 'required' })
+    assert.deepEqual(h.calls.at(-1)[1].legacyInput, manifest, 'only the untouched request can match an old plan')
+    assert.equal(manifest.tickets.length, 1, 'does not mutate input')
+    const policy = { mode: 'skip', reason: 'User explicitly opted out' }
+    await h.invoke('dag_run', { manifest: { ...manifest, final_verification: policy } })
+    assert.deepEqual(h.calls.at(-1)[1].manifest, { ...manifest, finalVerification: policy })
+    assert.equal(Object.hasOwn(h.calls.at(-1)[1], 'legacyInput'), false)
+    await h.invoke('dag_run', { manifest: { ...manifest, finalVerification: { mode: 'required' } } })
+    assert.equal(Object.hasOwn(h.calls.at(-1)[1], 'legacyInput'), false)
+    await h.invoke('dag_run', { manifest: { ...manifest, tickets: [
+      ...manifest.tickets, { id: 'V', title: 'verify', final_verifier: true },
+    ] } })
+    assert.equal(Object.hasOwn(h.calls.at(-1)[1], 'legacyInput'), false)
+  } finally { await h.close() }
+})
+
+test('the host carries detailed final receipts without relaxing worker report limits', async () => {
+  const h = harness()
+  try {
+    const output = async (text, finalVerifier) => {
+      h.ctx.subagents.startActivation = async ({ childId }) => ({
+        childId, result: Promise.resolve({ stopReason: 'completed', output: [{ type: 'text', text }] }),
+        dispose: async () => {},
+      })
+      const activation = await h.api.launch({ parentId: 'root', childId: 'test-child', cwd: '/repo-wt', prompt: 'test',
+        signal: new AbortController().signal, runId: 'r', ticketId: 'V', attempt: 1, finalVerifier })
+      return activation.result
+    }
+    const detail = '结果'.repeat(3000)
+    assert.deepEqual(await output(detail, true), { ok: true, detail })
+    assert.equal((await output(detail, false)).detail.length, 4096)
+    const tooLong = await output('界'.repeat(22000), true)
+    assert.equal(tooLong.ok, false)
+    assert.equal(tooLong.detailTruncated, true)
+  } finally { await h.close() }
 })

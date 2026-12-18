@@ -58,7 +58,7 @@ test('two failed leaves can be replaced by one newer integrated ticket without s
   assert.equal(cold().total, 3)
   assert.equal(cold().supersessions.acceptance.replacementId, 'acceptance-r3')
   assert.equal(db.events().filter((e) => e.type === 'run_completed').length, 0)
-  assert.equal(db.completeRun(tip), true)
+  assert.equal(db.completeRun(tip, { checks: ['smoke'] }), true)
   assert.equal(cold().complete, true)
   assert.equal(db.supersede(choice.id, choice), false)
   assert.equal(db.events().filter((e) => e.type === 'run_completed').length, 1)

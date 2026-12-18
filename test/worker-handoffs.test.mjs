@@ -2,11 +2,12 @@ import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { test } from 'node:test'
 import { promisify } from 'node:util'
 import { Coordinator } from '../src/coordinator.mjs'
+import { artifactInbox } from '../src/artifacts.mjs'
 import { RunCatalog } from '../src/dashboard.mjs'
 
 const exec = promisify(execFile)
@@ -114,4 +115,54 @@ test('a successful model report cannot substitute for the stamped Git completion
   assert.equal(failed.tickets[0].workerReport.sourceSha, null)
   assert.match(failed.tickets[0].workerReport.text, /Work is complete and all tests pass/)
   assert.deepEqual(failed.tickets[0].previousWorkerReports, [])
+})
+
+test('retry recollects declared artifacts before adopting the same source, even after restart', { timeout: 90000 }, async t => {
+  const launches = []
+  const f = await fixture(t, {
+    canRetry: async () => true,
+    launch: async job => {
+      launches.push(job.ticketId)
+      return {
+        dispose: async () => {},
+        result: (async () => {
+          await commit(job)
+          return { ok: true, ...(job.ticketId === 'A' && { detail: JSON.stringify({
+            summary: 'handoff ready', artifacts: [{ name: 'report', file: 'proof.txt' }],
+          }) }) }
+        })(),
+      }
+    },
+  })
+  const inputs = [{ ticketId: 'A', kind: 'artifact', name: 'report' }]
+  await f.co.start({ ...f.query, manifest: { spec_id: 'handoffs', tickets: [
+    { id: 'A', title: 'Producer', produces: ['report'] },
+    { id: 'B', title: 'Consumer', depends_on: ['A'], consumes: ['report'], context_inputs: { inputs } },
+  ] } })
+  const [run] = f.co.runs.values()
+  await until(() => run.db.get('A').status === 'NEEDS_ATTENTION' && !run.work.size)
+  const row = run.db.get('A')
+  const original = await git(row.path, 'rev-parse', 'HEAD')
+  assert.equal(run.db.pendingHandoff(row, 'different-source'), null)
+  assert.equal(run.db.pendingHandoff({ ...row, lease: 'different-lease' }, original), null)
+  // The failed attempt's report is recorded for the captain without a source.
+  const failedReport = (await f.co.status(f.query)).tickets[0].workerReport
+  assert.equal(failedReport.sourceSha, null)
+  assert.match(failedReport.text, /handoff ready/)
+  const retry = { ...f.query, id: 'A' }
+  await assert.rejects(f.co.retry(retry), { code: 'ENOENT' })
+  assert.deepEqual(launches, ['A'])
+  assert.equal(run.db.get('A').status, 'NEEDS_ATTENTION')
+  await f.reopen()
+  await writeFile(join(artifactInbox(dirname(run.file), row), 'proof.txt'), 'recovered evidence')
+  await f.co.retry(retry)
+  const done = await until(async () => { const s = await f.co.status(f.query); return s.complete && s })
+  assert.deepEqual(launches, ['A', 'B'])
+  assert.equal(done.tickets[0].workerReport.sourceSha, original)
+  assert.equal(done.tickets[0].workerReport.structured.summary, 'handoff ready')
+  assert.equal(done.artifacts[0].sourceSha, original)
+  const [received] = done.tickets[1].contextInputAudit.entries
+  assert.equal(received.status, 'reference')
+  assert.equal(received.artifactId, done.artifacts[0].artifactId)
+  assert.equal([...f.co.runs.values()][0].db.pendingHandoff(row, original), null)
 })
