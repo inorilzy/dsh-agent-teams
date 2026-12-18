@@ -2792,7 +2792,9 @@ export class Coordinator {
       if (row.finalVerifier) requireValue(job.key === run.db.candidateKey(), 'Candidate changed before verification')
       requireValue(run.db.recordDispatch(row.id, dispatch, 'launch_requested'), 'Stale dispatch before activation')
       launching = true
-      const launchingTask = Promise.resolve().then(() => this.launch({
+      const launchingTask = Promise.resolve().then(() => {
+        job.launched = true
+        return this.launch({
         parentId: m.parentId,
         childId: row.childId,
         cwd: row.path,
@@ -2815,7 +2817,8 @@ export class Coordinator {
         attempt: row.attempt,
         baseSha: row.baseSha,
         branch: row.branch,
-      })).then((handle) => {
+      })
+      }).then((handle) => {
         // Stop/shutdown may already have won the launch race. Observe this
         // detached completion too; the normal path still awaits its rejection.
         void Promise.resolve(handle.result).catch(() => {})
@@ -2874,6 +2877,16 @@ export class Coordinator {
 
       const parsedOutcome = result.parsedOutcome ?? parseWorkerOutcome(result.detail)
       job.parsedOutcome = parsedOutcome
+      const settleOutcome = (payload) => {
+        let recorded
+        try {
+          recorded = run.db.recordOutcome(row.id, row.lease, payload)
+        } catch (err) {
+          job.ledgerFailed = true
+          throw err
+        }
+        requireValue(recorded, 'Stale worker outcome')
+      }
 
       if (parsedOutcome.outcome === 'failed' || parsedOutcome.outcome === 'blocked') {
         if (readOnly && probeCreated && !probeReleased) {
@@ -2885,20 +2898,17 @@ export class Coordinator {
         job.ctrl.signal.throwIfAborted()
         if (run.db.meta().mode === 'cancelled') throw new Error('Run cancelled')
         const status = OUTCOME_STATUS_MAP[parsedOutcome.outcome]
-        requireValue(
-          run.db.recordOutcome(row.id, row.lease, {
-            attempt: row.attempt,
-            childId: row.childId,
-            status,
-            outcome: parsedOutcome.outcome,
-            reason: parsedOutcome.reason,
-            message: outcomeMessage(row, parsedOutcome),
-            detail: result.detail,
-            detailTruncated: result.detailTruncated,
-            parsedOutcome,
-          }),
-          'Stale worker outcome',
-        )
+        settleOutcome({
+          attempt: row.attempt,
+          childId: row.childId,
+          status,
+          outcome: parsedOutcome.outcome,
+          reason: parsedOutcome.reason,
+          message: outcomeMessage(row, parsedOutcome),
+          detail: result.detail,
+          detailTruncated: result.detailTruncated,
+          parsedOutcome,
+        })
         return
       }
       if (readOnly) {
@@ -2912,24 +2922,21 @@ export class Coordinator {
           job.ctrl.signal.throwIfAborted()
           if (run.db.meta().mode === 'cancelled') throw new Error('Run cancelled')
           const rawLabel = JSON.stringify(String(parsedOutcome.rawOutcome ?? 'unknown').slice(0, 80))
-          requireValue(
-            run.db.recordOutcome(row.id, row.lease, {
-              attempt: row.attempt,
-              childId: row.childId,
-              status: 'NEEDS_ATTENTION',
-              outcome: null,
-              reason: parsedOutcome.reason,
-              message:
-                'Read-only worker declared unrecognized DAG-Outcome ' +
-                rawLabel +
-                ' (expected done, no_changes, failed, or blocked)' +
-                (parsedOutcome.reason ? ': ' + parsedOutcome.reason : ''),
-              detail: result.detail,
-              detailTruncated: result.detailTruncated,
-              parsedOutcome,
-            }),
-            'Stale worker outcome',
-          )
+          settleOutcome({
+            attempt: row.attempt,
+            childId: row.childId,
+            status: 'NEEDS_ATTENTION',
+            outcome: null,
+            reason: parsedOutcome.reason,
+            message:
+              'Read-only worker declared unrecognized DAG-Outcome ' +
+              rawLabel +
+              ' (expected done, no_changes, failed, or blocked)' +
+              (parsedOutcome.reason ? ': ' + parsedOutcome.reason : ''),
+            detail: result.detail,
+            detailTruncated: result.detailTruncated,
+            parsedOutcome,
+          })
           return
         }
         const artifacts = row.produces?.length
@@ -2989,20 +2996,17 @@ export class Coordinator {
         } else {
           job.ctrl.signal.throwIfAborted()
           if (run.db.meta().mode === 'cancelled') throw new Error('Run cancelled')
-          requireValue(
-            run.db.recordOutcome(row.id, row.lease, {
-              attempt: row.attempt,
-              childId: row.childId,
-              status: 'NEEDS_ATTENTION',
-              outcome: 'no_changes',
-              reason: parsedOutcome.reason,
-              message: outcomeMessage(row, parsedOutcome),
-              detail: result.detail,
-              detailTruncated: result.detailTruncated,
-              parsedOutcome,
-            }),
-            'Stale worker outcome',
-          )
+          settleOutcome({
+            attempt: row.attempt,
+            childId: row.childId,
+            status: 'NEEDS_ATTENTION',
+            outcome: 'no_changes',
+            reason: parsedOutcome.reason,
+            message: outcomeMessage(row, parsedOutcome),
+            detail: result.detail,
+            detailTruncated: result.detailTruncated,
+            parsedOutcome,
+          })
         }
       } else {
         let sourceSha
@@ -3103,14 +3107,21 @@ export class Coordinator {
   }
 
   async _failed(run, row, job, err) {
+    if (job.ledgerFailed) throw err
     const note = message(err),
       m = run.db.meta(),
       patch = { message: note }
-    const hasWorkerText = typeof job.completionReport?.detail === 'string' && job.completionReport.detail.trim().length > 0
+    const isFinal = Boolean(row.finalVerifier)
+    const hasWorkerText =
+      !isFinal && typeof job.completionReport?.detail === 'string' && job.completionReport.detail.trim().length > 0
+    const canRecordReport = !isFinal && (Boolean(job.launched) || hasWorkerText)
     const reportDetail = hasWorkerText ? job.completionReport.detail : note
     const reportTruncated = Boolean(hasWorkerText && job.completionReport?.detailTruncated)
-    const parsed = row.finalVerifier ? null : (job.parsedOutcome ?? (hasWorkerText ? parseWorkerOutcome(job.completionReport.detail) : null))
+    const parsed = isFinal
+      ? null
+      : (job.parsedOutcome ?? (hasWorkerText ? parseWorkerOutcome(job.completionReport.detail) : null))
     const saveReport = () => {
+      if (!canRecordReport) return
       try {
         run.db.recordWorkerReport(row.id, {
           attempt: row.attempt,
@@ -3184,6 +3195,10 @@ export class Coordinator {
         this._later(run, at)
         return
       }
+    }
+    if (!canRecordReport) {
+      run.db.move(row.id, row.lease, 'RUNNING', 'NEEDS_ATTENTION', patch)
+      return
     }
     const recorded = run.db.recordOutcome(row.id, row.lease, {
       attempt: row.attempt,

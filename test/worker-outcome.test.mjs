@@ -9,6 +9,7 @@ import { test } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import { Coordinator } from '../src/coordinator.mjs'
+import { prepareFinalPlan } from '../src/final-plan.mjs'
 import { readLedger, RunCatalog } from '../src/dashboard.mjs'
 import {
   normalizeWorkerReport,
@@ -994,6 +995,199 @@ test('auto read-only execution, fail-closed invalid DAG-Outcome, screenshot codi
     assert.equal(writebackCalls[0].landedSha, fixTipSha)
     assert.ok(liveRun.db.events().some((e) => e.ticketId === 'ver-import' && e.type === 'writeback_done'))
   } finally {
+    await co.close()
+  }
+})
+
+test('pre-launch failures never fabricate worker_report and finalVerifier failures/stops stay isolated from outcome parsing', { timeout: timeout(180000) }, async (t) => {
+  const { cwd } = await createRepo(t)
+  let launches = 0
+  let stopEnteredResolve
+  const stopEntered = new Promise((r) => {
+    stopEnteredResolve = r
+  })
+  let releaseStopWorker
+  const holdStopWorker = new Promise((r) => {
+    releaseStopWorker = r
+  })
+
+  const co = new Coordinator({
+    autoCleanup: false,
+    requireApproval: true,
+    workerStopTimeoutMs: 500,
+    notify: async () => true,
+    launch: async (job) => {
+      launches++
+      if (!job.finalVerifier) {
+        return {
+          dispose: async () => {},
+          result: commitStamped(job).then(() => ({ ok: true, detail: 'Implemented A\nDAG-Outcome: done' })),
+        }
+      }
+      if (job.attempt === 1) {
+        return {
+          dispose: async () => {},
+          result: Promise.resolve({ ok: false, detail: '## 终验异常\nDAG-Outcome: failed — must not leak' }),
+        }
+      }
+      stopEnteredResolve()
+      return {
+        dispose: async () => {
+          releaseStopWorker({ ok: false, detail: 'DAG-Outcome: blocked — stopped verifier' })
+        },
+        result: holdStopWorker,
+      }
+    },
+  })
+
+  // 1A. Pre-launch ledger failure + resume reconciliation must never fabricate a worker_report
+  const preQ = { cwd, parentId: 'captain', runId: 'prelaunch-no-fake-report' }
+  const finalQ = { cwd, parentId: 'captain', runId: 'final-verifier-isolated' }
+  try {
+    const stagedPre = await co.start({
+      ...preQ,
+      manifest: { spec_id: preQ.runId, tickets: [{ id: 'P', title: 'Pre-launch failure ticket' }] },
+    })
+    const preRun = [...co.runs.values()].find((r) => r.db.meta().runId === preQ.runId)
+    const origRecordDispatch = preRun.db.recordDispatch
+    let failPreOnce = true
+    preRun.db.recordDispatch = (...args) => {
+      if (failPreOnce) {
+        failPreOnce = false
+        throw new Error('SQLITE_FULL prelaunch')
+      }
+      return origRecordDispatch.apply(preRun.db, args)
+    }
+    await co.approve(preRun.file, [], { revision: stagedPre.revision })
+    const preFailed = await until(async () => {
+      const s = await co.status(preQ)
+      return s.tickets[0].status === 'NEEDS_ATTENTION' && s
+    }, 'pre-launch failure moved directly to NEEDS_ATTENTION')
+    assert.equal(launches, 0, 'worker was never launched')
+    assert.equal(preFailed.tickets[0].workerReport, null, 'pre-launch error must not fabricate workerReport')
+    assert.equal(preRun.db.workerReports().size, 0, 'no worker_report event written on pre-launch error')
+
+    // 1B. finalVerifier failure and dag_stop bypass recordOutcome, worker_report, and parseWorkerOutcome
+    const stagedFinal = await co.start({
+      ...finalQ,
+      manifest: prepareFinalPlan({
+        spec_id: finalQ.runId,
+        tickets: [{ id: 'A', title: 'Work A', acceptance: ['A.txt exists'] }],
+      }),
+    })
+    const finalRun = [...co.runs.values()].find((r) => r.db.meta().runId === finalQ.runId)
+    const finalOutcomeCalls = []
+    const origRecordOutcome = finalRun.db.recordOutcome.bind(finalRun.db)
+    const origRecordWorkerReport = finalRun.db.recordWorkerReport.bind(finalRun.db)
+    finalRun.db.recordOutcome = (id, ...rest) => {
+      finalOutcomeCalls.push(['recordOutcome', id])
+      return origRecordOutcome(id, ...rest)
+    }
+    finalRun.db.recordWorkerReport = (id, ...rest) => {
+      finalOutcomeCalls.push(['recordWorkerReport', id])
+      return origRecordWorkerReport(id, ...rest)
+    }
+
+    await co.approve(finalRun.file, [], { revision: stagedFinal.revision })
+    const finalFail1 = await until(async () => {
+      const s = await co.status(finalQ)
+      const fv = s.tickets.find((x) => x.id === 'final-verify')
+      return fv?.status === 'NEEDS_ATTENTION' && s
+    }, 'final-verify attempt 1 settled in NEEDS_ATTENTION')
+    const fv1 = finalFail1.tickets.find((x) => x.id === 'final-verify')
+    assert.equal(fv1.status, 'NEEDS_ATTENTION', 'finalVerifier never maps DAG-Outcome: failed to REJECTED')
+    assert.equal(fv1.workerOutcome ?? null, null)
+    assert.equal(fv1.workerReport, null)
+    assert.equal(finalRun.db.workerReports().has('final-verify'), false)
+    assert.deepEqual(
+      finalOutcomeCalls.filter(([, id]) => id === 'final-verify'),
+      [],
+      'finalVerifier failure must not call recordOutcome or recordWorkerReport',
+    )
+
+    await co.retry({ ...finalQ, id: 'final-verify' })
+    await stopEntered
+    await co.stop({ ...finalQ, id: 'final-verify' })
+    await until(() => !finalRun.work.has('final-verify'), 'stopped final-verify released runner')
+    const finalFail2 = await co.status(finalQ)
+    const fv2 = finalFail2.tickets.find((x) => x.id === 'final-verify')
+    assert.equal(fv2.status, 'NEEDS_ATTENTION')
+    assert.equal(fv2.workerReport, null)
+    assert.equal(finalRun.db.workerReports().has('final-verify'), false)
+    assert.deepEqual(finalOutcomeCalls.filter(([, id]) => id === 'final-verify'), [])
+  } finally {
+    releaseStopWorker?.({ ok: false })
+    await co.close()
+  }
+})
+
+test('overwriting run.db.move injects ledger faults across REJECTED, BLOCKED, and NEEDS_ATTENTION worker outcome transitions', { timeout: timeout(180000) }, async (t) => {
+  const { cwd } = await createRepo(t)
+  const unhandled = []
+  const onUnhandled = (err) => unhandled.push(err)
+  process.on('unhandledRejection', onUnhandled)
+  t.after(() => process.off('unhandledRejection', onUnhandled))
+
+  const cases = [
+    { runId: 'fault-rejected', target: 'REJECTED', reply: { ok: true, detail: '验收失败\nDAG-Outcome: failed — 接口 500' } },
+    { runId: 'fault-blocked', target: 'BLOCKED', reply: { ok: true, detail: '环境受阻\nDAG-Outcome: blocked — 缺少密钥' } },
+    { runId: 'fault-attention', target: 'NEEDS_ATTENTION', reply: { ok: false, detail: 'Worker crashed mid-step' } },
+  ]
+  const gates = new Map(cases.map((c) => [c.runId, Promise.withResolvers()]))
+
+  const co = new Coordinator({
+    autoCleanup: false,
+    notify: async () => true,
+    launch: async (job) => ({
+      dispose: async () => {},
+      result: (async () => {
+        await gates.get(job.runId).promise
+        if (job.attempt === 1) return cases.find((c) => c.runId === job.runId).reply
+        await commitStamped(job)
+        return { ok: true, detail: 'Fixed\nDAG-Outcome: done' }
+      })(),
+    }),
+  })
+
+  try {
+    for (const c of cases) {
+      const q = { cwd, parentId: 'captain', runId: c.runId }
+      await co.start({
+        ...q,
+        manifest: { spec_id: c.runId, tickets: [{ id: 'T', title: c.runId }] },
+      })
+      const run = [...co.runs.values()].find((r) => r.db.meta().runId === c.runId)
+      const origMove = run.db.move.bind(run.db)
+      let tripped = false
+      run.db.move = (...args) => {
+        if (!tripped && args[3] === c.target) {
+          tripped = true
+          throw new Error('SQLITE_FULL on ' + c.target)
+        }
+        return origMove(...args)
+      }
+      gates.get(c.runId).resolve()
+
+      const held = await until(async () => {
+        const s = await co.status(q)
+        return s.mode === 'paused' && !run.work.has('T') && s
+      }, 'held ' + c.runId)
+      assert.equal(tripped, true, 'run.db.move intercepted ' + c.target)
+      assert.match(held.diagnostic, new RegExp('SQLITE_FULL on ' + c.target))
+      assert.equal(run.db.get('T').status, 'RUNNING', 'failed move rolled back status change for ' + c.target)
+      assert.equal(run.db.workerReports().size, 0, 'failed move rolled back worker_report in transaction for ' + c.target)
+
+      run.db.move = origMove
+      const resumed = await co.resume(q)
+      assert.equal(resumed.tickets[0].status, 'NEEDS_ATTENTION')
+      assert.equal(resumed.tickets[0].workerReport, null, 'resume reconciliation does not fabricate worker_report')
+      await co.retry({ ...q, id: 'T' })
+      await until(async () => (await co.status(q)).complete, 'recovered ' + c.runId)
+    }
+    await sleep(150)
+    assert.deepEqual(unhandled, [])
+  } finally {
+    for (const g of gates.values()) g.resolve()
     await co.close()
   }
 })

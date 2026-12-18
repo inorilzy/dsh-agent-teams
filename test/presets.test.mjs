@@ -17,6 +17,7 @@ const env = {
   GIT_TERMINAL_PROMPT: '0',
 }
 const git = async (cwd, ...args) => (await exec('git', args, { cwd, env })).stdout.trim()
+const timeScale = process.platform === 'win32' ? 3 : 1
 
 async function repo(t) {
   const root = await mkdtemp(join(tmpdir(), 'dag-presets-'))
@@ -55,7 +56,7 @@ const slow = [
   ],
 ]
 async function completed(co, q) {
-  const deadline = Date.now() + 90000
+  const deadline = Date.now() + 90000 * timeScale
   while (Date.now() < deadline) {
     const s = await co.status(q)
     if (s.counts.NEEDS_ATTENTION || s.diagnostic) throw Error(JSON.stringify(s.tickets.map((r) => [r.id, r.status, r.message])))
@@ -113,7 +114,7 @@ test('read-only and stop-on-blocker built-in presets align with explicit outcome
   }
 })
 
-test('every worker gets the shared working rules and its declared files; a fix ticket goes to debugger', { timeout: 150000 }, async (t) => {
+test('every worker gets the shared working rules and its declared files; a fix ticket goes to debugger', { timeout: 150000 * timeScale }, async (t) => {
   const cwd = await repo(t)
   const seen = []
   const agents = {
@@ -187,7 +188,7 @@ test('a repair keeps the route the user approved for debugger in this run; witho
 
 for (const agent of ['', 'implementer']) {
   test('append and automatic repair use the approved default of ' + (agent || 'the unnamed member'),
-    { timeout: 150000 }, async (t) => {
+    { timeout: 150000 * timeScale }, async (t) => {
       const cwd = await repo(t)
       const seen = []
       const agents = agent ? { implementer: { instructions: 'Build it.' } } : {}
@@ -239,7 +240,7 @@ test('an explicit host-default member clears one-off settings even with a malfor
 })
 
 test('replaying the same plan preserves approved capacity for appended verifiers and honors a saved cap',
-  { timeout: 90000 }, async (t) => {
+  { timeout: 90000 * timeScale }, async (t) => {
     const cwd = await repo(t)
     const launch = worker([])
     const started = []
@@ -255,7 +256,7 @@ test('replaying the same plan preserves approved capacity for appended verifiers
     const q = { cwd, parentId: 'captain', runId: 'capacity' }
     const manifest = { spec_id: 'capacity', max_workers: 1, tickets: [{ id: 'A', title: 'A' }] }
     const until = async (n) => {
-      const deadline = Date.now() + 20000
+      const deadline = Date.now() + 20000 * timeScale
       while (started.length < n && Date.now() < deadline) await sleep(25)
       assert.equal(started.length, n)
     }
