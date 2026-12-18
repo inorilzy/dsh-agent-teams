@@ -43,7 +43,7 @@ window.__ModuleLoader__.load({
         name: '修复',
         description: '修复（建议高智力模型）：复现、定位根因，最小修复并补回归测试',
         instructions:
-          'Fix a defect or a failing check. Reproduce it first; if you cannot, find the conditions that trigger it before changing code. Read the whole error output, then write three to five ranked candidate causes with the evidence for each, and test them one at a time. Fix the root cause with the smallest change; do not refactor, rename or add features. Add a regression test that fails before the fix and passes after it; if no correct seam allows one, say so in the report. Tag temporary debug output with one unique marker and remove it before committing. Put the confirmed cause in the commit message. After three disproved hypotheses, stop and report what you ruled out.',
+          'Fix a defect or a failing check. Reproduce it first; if you cannot, find the conditions that trigger it before changing code. Read the whole error output, then write three to five ranked candidate causes with the evidence for each, and test them one at a time. Fix the root cause with the smallest change; do not refactor, rename or add features. Add a regression test that fails before the fix and passes after it; if no correct seam allows one, say so in the report. Tag temporary debug output with one unique marker and remove it before committing. Put the confirmed cause in the commit message. After three disproved hypotheses, stop, declare blocked, and report what you ruled out.',
         provider: '',
         model: '',
         reasoningEffort: '',
@@ -73,7 +73,7 @@ window.__ModuleLoader__.load({
         name: '文书',
         description: '文书（建议便宜模型）：文档、注释、配置，以及照上游产出做的机械登记',
         instructions:
-          'Do mechanical work that needs no new logic: documentation, README files, code comments, configuration, renames, and registering entries that upstream tickets already produced (for example adding each new module to a shared registry, index or route table). Copy names and values from the upstream code exactly. Do not change program behavior beyond the registration the ticket names; if the work turns out to need a design decision, stop and describe it.',
+          'Do mechanical work that needs no new logic: documentation, README files, code comments, configuration, renames, and registering entries that upstream tickets already produced (for example adding each new module to a shared registry, index or route table). Copy names and values from the upstream code exactly. Do not change program behavior beyond the registration the ticket names; if the work turns out to need a design decision, stop, declare blocked, and describe it.',
         provider: '',
         model: '',
         reasoningEffort: '',
@@ -83,7 +83,7 @@ window.__ModuleLoader__.load({
         name: '验收员',
         description: '验收员（建议普通模型）：运行真实宿主、浏览器和 SDK 验收，如实记录结果',
         instructions:
-          'Run the acceptance the ticket names against real hosts, browsers or SDKs. Verify the current host OS first; for other target OS platforms not present here, run platform-independent checks, mark platform-specific items NOT RUN (deferred: <OS>), and list follow-up verification steps. For UI or interactive changes, capture screenshots of the live state, inspect every screenshot directly with read_image to confirm layout, alignment, copy and data, and record the screenshot paths. Record the actual operations and results for each required item; never claim an unexecuted check passed or rely on an earlier report. A missing environment is NOT RUN. Report defects instead of fixing them. For independent final verification, leave the candidate unchanged, do not commit code or evidence, and return the required JSON receipt exactly as specified in the final verification task. Only for ordinary Git tickets, follow the ticket completion protocol and commit the requested acceptance record.',
+          'Run the acceptance the ticket names against real hosts, browsers or SDKs. Verify the current host OS first; for other target OS platforms not present here, run platform-independent checks, mark platform-specific items NOT RUN (deferred: <OS>), and list follow-up verification steps. For UI or interactive changes, capture screenshots of the live state, inspect every screenshot directly with read_image to confirm layout, alignment, copy and data, and record the screenshot paths. Record the actual operations and results for each required item; run every command yourself instead of trusting an earlier report, and never claim an unexecuted check passed. A missing environment is NOT RUN, never VERIFIED; wording such as should, probably or seems is not evidence. Report defects instead of fixing production code. For independent final verification, leave the candidate unchanged, do not commit code or evidence, do not append DAG-Outcome markers, and return only the required pure JSON receipt exactly as specified in the final verification task. Only for ordinary non-final tickets, declare the outcome explicitly (DAG-Outcome: done|no_changes|failed|blocked or JSON outcome): when acceptance passes with a committed acceptance record, commit it and declare done; when acceptance passes with no repository changes (read-only verification), leave the worktree clean and declare no_changes; when acceptance fails, declare failed with clear reasons and evidence in the report instead of relying on omitting a commit; when blocked by a missing environment or prerequisite, declare blocked with what is missing.',
         provider: '',
         model: '',
         reasoningEffort: '',
@@ -93,7 +93,7 @@ window.__ModuleLoader__.load({
         name: '探索',
         description: '探索（建议便宜模型）：只读搜索本地代码库与外部资料，返回路径与原文摘录',
         instructions:
-          'Explore codebases and external documentation strictly read-only: locate files, trace call paths, summarize relevant symbols and configs, or execute web/documentation lookups (such as multi-search). Return exact file paths, line ranges, URLs, and verbatim excerpts with any gaps noted. Never modify, create, or delete repository files.',
+          'Explore codebases and external documentation strictly read-only: locate files, trace call paths, summarize relevant symbols and configs, or execute web/documentation lookups (such as multi-search). Return exact file paths, line ranges, URLs, and verbatim excerpts with any gaps noted. Never modify, create, or delete repository files. End with an explicit outcome declaration: declare no_changes when complete, or blocked if essential context or access is missing.',
         provider: '',
         model: '',
         reasoningEffort: '',
@@ -103,7 +103,7 @@ window.__ModuleLoader__.load({
         name: '审计',
         description: '审计（建议高智力模型）：只读审查安全、权限、并发、数据一致性与凭据合规风险',
         instructions:
-          'Audit the target code, diff, or design strictly read-only for security, authorization, sandbox/trust boundaries, secret exposure, injection, race conditions, failure recovery, and data-integrity risks. Report findings ordered by severity with exact file paths, line numbers, concrete exploit or failure paths, and minimal remediation advice. Do not modify code.',
+          'Audit the target code, diff, or design strictly read-only for security, authorization, sandbox/trust boundaries, secret exposure, injection, race conditions, failure recovery, and data-integrity risks. Report findings ordered by severity with exact file paths, line numbers, concrete exploit or failure paths, and minimal remediation advice. Do not modify code. End with an explicit outcome declaration: declare no_changes when complete, failed if blocking defects reject the target, or blocked if essential context or access is missing.',
         provider: '',
         model: '',
         reasoningEffort: '',
@@ -113,7 +113,7 @@ window.__ModuleLoader__.load({
         name: '审查',
         description: '审查（建议高智力模型）：只读审查代码正确性、边界条件、规范与需求一致度',
         instructions:
-          'Review the target changes or modules strictly read-only for correctness, edge cases, contract adherence, maintainability, and test coverage. Prioritize real bugs, regressions, and spec mismatches over style nits, citing exact file paths and line numbers for each finding. Do not modify code.',
+          'Review the target changes or modules strictly read-only for correctness, edge cases, contract adherence, maintainability, and test coverage. Prioritize real bugs, regressions, and spec mismatches over style nits, citing exact file paths and line numbers for each finding. Do not modify code. End with an explicit outcome declaration: declare no_changes when complete, failed if review rejects the target, or blocked if essential context or access is missing.',
         provider: '',
         model: '',
         reasoningEffort: '',
@@ -170,7 +170,7 @@ window.__ModuleLoader__.load({
 .dtd-panel .dtd-command {display:grid;gap:.5rem;border-inline-start:2px solid color-mix(in srgb,currentColor 24%,transparent);padding-inline-start:.75rem}
 .dtd-panel .dtd-primary {background:#245d9b;border-color:transparent;color:#fff;font-weight:600}
 .dtd-panel .dtd-alert {padding:.5rem .7rem;border-inline-start:3px solid #d38f39}
-.dtd-dashboard {--dtd-work:var(--dsw-alias-state-business-primary,#4c8df6);--dtd-wait:var(--dsw-alias-state-warn-primary,#e5a03a);--dtd-done:var(--dsw-alias-state-success-primary,#3fb27f);--dtd-blocked:var(--dsw-alias-state-error-primary,#e5534b);--dtd-pending:var(--dsw-alias-text-secondary,#8b9099);--dtd-idle:color-mix(in srgb,currentColor 38%,transparent);--dtd-line:var(--dsw-alias-border-l2,color-mix(in srgb,currentColor 16%,transparent));--dtd-card:color-mix(in srgb,currentColor 4%,transparent)}
+.dtd-dashboard {--dtd-work:var(--dsw-alias-state-business-primary,#4c8df6);--dtd-wait:var(--dsw-alias-state-warn-primary,#e5a03a);--dtd-done:var(--dsw-alias-state-success-primary,#3fb27f);--dtd-blocked:var(--dsw-alias-state-error-primary,#e5534b);--dtd-rejected:color-mix(in srgb,var(--dtd-blocked) 55%,#b04ad8);--dtd-held:var(--dtd-wait);--dtd-pending:var(--dsw-alias-text-secondary,#8b9099);--dtd-idle:color-mix(in srgb,currentColor 38%,transparent);--dtd-line:var(--dsw-alias-border-l2,color-mix(in srgb,currentColor 16%,transparent));--dtd-card:color-mix(in srgb,currentColor 4%,transparent)}
 .dtd-sr {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 .dtd-card {border:1px solid var(--dtd-line);border-radius:.75rem;background:var(--dtd-card);padding:.8rem .95rem;display:grid;gap:.3rem}
 .dtd-run-head {display:flex;align-items:baseline;gap:.6rem;flex-wrap:wrap}[aria-label=运行概况] .dtd-run-head .dtd-badge {margin-inline-start:0}.dtd-summary-captain {display:inline-flex;align-items:center;gap:.4rem;margin-inline-start:auto;font-weight:600}.dtd-run-head strong {font-size:1.02rem}.dtd-run-head .dtd-badge {margin-inline-start:auto}
@@ -183,6 +183,13 @@ window.__ModuleLoader__.load({
 [data-tone=done]>.dtd-dot,.dtd-bar [data-dag-segment=done],.dtd-dot[data-tone=done],.dtd-bar [data-dag-segment=verified],.dtd-dot[data-tone=verified] {background:var(--dtd-done)}
 .dtd-bar [data-dag-segment=superseded],.dtd-dot[data-tone=superseded] {background:var(--dtd-pending)}
 [data-tone=blocked]>.dtd-dot,.dtd-bar [data-dag-segment=blocked],.dtd-dot[data-tone=blocked] {background:var(--dtd-blocked)}
+[data-tone=rejected]>.dtd-dot,.dtd-bar [data-dag-segment=rejected],.dtd-dot[data-tone=rejected] {background:var(--dtd-rejected)}
+[data-tone=held]>.dtd-dot,.dtd-bar [data-dag-segment=held],.dtd-dot[data-tone=held] {background:var(--dtd-held)}
+.dtd-badge.rejected {background:color-mix(in srgb,var(--dtd-rejected) 24%,transparent)}.dtd-badge.held {background:color-mix(in srgb,var(--dtd-held) 24%,transparent)}
+.dtd-node[data-tone=rejected] {border-color:color-mix(in srgb,var(--dtd-rejected) 70%,transparent)}.dtd-node[data-tone=held] {border-color:color-mix(in srgb,var(--dtd-held) 70%,transparent)}
+.dtd-status[data-tone=rejected] {stroke:var(--dtd-rejected)}.dtd-status[data-tone=held] {stroke:var(--dtd-held)}
+.dtd-node-reason {font-size:.85em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dtd-panel .dtd-alert[data-dag-outcome=failed] {border-inline-start-color:var(--dtd-rejected)}.dtd-panel .dtd-alert[data-dag-outcome=blocked] {border-inline-start-color:var(--dtd-held)}
 .dtd-badge.wait {background:color-mix(in srgb,var(--dtd-wait) 24%,transparent)}.dtd-progress .dtd-badge.wait {background:color-mix(in srgb,var(--dtd-pending) 24%,transparent)}.dtd-badge.blocked {background:color-mix(in srgb,var(--dtd-blocked) 24%,transparent)}
 .dtd-badge.warn {background:color-mix(in srgb,var(--dtd-wait) 24%,transparent)}
 .dtd-banner {display:flex;align-items:center;gap:.5rem;border-radius:.5rem;padding:.4rem .7rem;font-size:.86rem;background:color-mix(in srgb,var(--dtd-blocked) 12%,transparent)}
@@ -1490,8 +1497,45 @@ window.__ModuleLoader__.load({
       SUBMITTED: ['等待集成', 'work'],
       PUBLISHING: ['正在发布', 'work'],
       INTEGRATED: ['已集成', 'done'],
-      NEEDS_ATTENTION: ['需要处理', 'blocked'],
+      // Three distinct failures, each with its own colour, glyph and words.
+      REJECTED: ['验收未通过', 'rejected'],
+      BLOCKED: ['已受阻', 'held'],
+      NEEDS_ATTENTION: ['执行异常', 'blocked'],
       CANCELLED: ['已取消', 'neutral'],
+    }
+    const failedStatuses = ['REJECTED', 'BLOCKED', 'NEEDS_ATTENTION']
+    const outcomeLabels = { done: '完成 (done)', no_changes: '无需改动 (no_changes)', failed: '验收未通过 (failed)', blocked: '受阻 (blocked)' }
+    // The worker's declared outcome and its one-line reason, from the ticket's
+    // current report; a ledger without reports falls back to the plugin message.
+    function ticketOutcome(ticket) {
+      const report = ticket.workerReport
+      const outcome = ticket.workerOutcome ?? report?.outcome ?? null
+      const declared = outcome ? outcomeLabels[outcome] ?? outcome
+        : report?.invalidOutcome ? '声明无效：' + report.invalidOutcome : null
+      const reason = report?.reason ?? report?.structured?.summary ?? null
+      return declared || reason ? { outcome, declared, reason } : null
+    }
+    // One line on the ticket row: the declaration and its reason, then the full report folded.
+    function OutcomeNote({ ticket, view }) {
+      const o = view.outcome
+      if (!o) return null
+      const failed = failedStatuses.includes(ticket.status)
+      return h(
+        'div',
+        { 'data-dag-outcome-for': ticket.id },
+        h(
+          'p',
+          { className: failed ? 'dtd-alert' : 'dtd-hint', 'data-dag-outcome': o.outcome ?? '' },
+          [o.declared && '成员声明：' + o.declared, o.reason && (failed ? '原因：' : '摘要：') + o.reason].filter(Boolean).join(' · '),
+        ),
+        ticket.workerReport &&
+          h(
+            'details',
+            { 'data-dag-report-full': ticket.id },
+            h('summary', null, '完整报告'),
+            h('pre', { style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } }, ticket.workerReport.text),
+          ),
+      )
     }
     const stages = {
       worktree: '准备工作树',
@@ -1640,7 +1684,7 @@ window.__ModuleLoader__.load({
       } else if (ticket.status === 'RUNNING' && life?.softTimeoutAt) {
         stage = (stage ? stage + ' · ' : '') + '已超过提醒阈值'
       }
-      return { label, tone, glyph, stage, missing, worker, readOnly, receipt, wait: ticket.status === 'PENDING' ? wait : null }
+      return { label, tone, glyph, stage, missing, worker, readOnly, receipt, wait: ticket.status === 'PENDING' ? wait : null, outcome: ticketOutcome(ticket) }
     }
 
     const isSafetyHalted = (run) => run.mode === 'active' && run.halted === true
@@ -1654,7 +1698,7 @@ window.__ModuleLoader__.load({
       if (verificationBlocked(run)) return run.finalVerification.state === 'failed' ? '最终验收失败' : '待验证'
       if (run.mode === 'active' && run.runReview?.state === 'pending') return '等待人工签收'
       if (run.mode === 'active' && run.finalVerification?.state === 'running') return '最终验收中'
-      if (run.mode === 'active' && run.counts?.NEEDS_ATTENTION > 0) return '运行中 · 有待处理工单'
+      if (run.mode === 'active' && failedStatuses.some((s) => run.counts?.[s] > 0)) return '运行中 · 有待处理工单'
       if (run.mode === 'active' && run.finalPhase) return run.finalPhase.stage === 'bisect' ? '二分定位中' : '最终验收中'
       return modes[run.mode] ?? run.mode
     }
@@ -1827,14 +1871,15 @@ window.__ModuleLoader__.load({
             { className: worker.state === 'failed' ? 'dtd-alert' : 'dtd-phase', 'data-dag-worker-verify': worker.state },
             worker.text,
           ),
-        message && status === 'NEEDS_ATTENTION' && h('p', { className: 'dtd-alert' }, message),
+        message && failedStatuses.includes(status) && h('p', { className: 'dtd-alert' }, message),
+        h(OutcomeNote, { ticket, view }),
         h(DispatchEvidence, { ticket }),
-        (info.length > 0 || (message && status !== 'NEEDS_ATTENTION')) &&
+        (info.length > 0 || (message && !failedStatuses.includes(status))) &&
           h(
             'details',
             null,
             h('summary', null, '执行信息'),
-            message && status !== 'NEEDS_ATTENTION' && h('p', null, message),
+            message && !failedStatuses.includes(status) && h('p', null, message),
             info.length > 0 &&
               h(
                 'dl',
@@ -1937,7 +1982,7 @@ window.__ModuleLoader__.load({
       const integrated = (counts.INTEGRATED ?? 0) - finished.length
       const resolved = integrated + verified + superseded
       const count = (s) => counts[s] ?? 0
-      const attention = count('NEEDS_ATTENTION')
+      const attention = failedStatuses.reduce((sum, s) => sum + count(s), 0)
       const halted = isSafetyHalted(run)
       const finalStage = run.mode === 'active' && !run.complete && !halted ? run.finalPhase?.stage : null
       const waiting = verificationBlocked(run) && run.finalVerification.state === 'not_run'
@@ -1949,7 +1994,9 @@ window.__ModuleLoader__.load({
         ...(verified ? [['verified', '已验收', verified]] : []),
         ['work', '进行中', rows.filter((r) => r.view.tone === 'work').length],
         ['wait', '等待', rows.filter((r) => r.view.tone === 'wait').length],
-        ['blocked', '需要处理', attention],
+        ['rejected', '验收未通过', count('REJECTED')],
+        ['held', '已受阻', count('BLOCKED')],
+        ['blocked', '执行异常', count('NEEDS_ATTENTION')],
         ['superseded', '已替代', superseded],
         ['neutral', '已取消', count('CANCELLED')],
       ]
@@ -1957,7 +2004,7 @@ window.__ModuleLoader__.load({
         ({ ticket, view }) =>
           filter === 'all' ||
           (filter === 'blocked'
-            ? ticket.status === 'NEEDS_ATTENTION'
+            ? failedStatuses.includes(ticket.status)
             : filter === 'waiting'
               ? view.label.startsWith('等待依赖')
               : view.tone === 'work'),
@@ -2105,7 +2152,7 @@ window.__ModuleLoader__.load({
             'div',
             { className: 'dtd-legend', 'data-dag-legend': '' },
             ...groups
-              .filter(([tone, , n]) => !['neutral', 'superseded'].includes(tone) || n > 0)
+              .filter(([tone, , n]) => !['neutral', 'superseded', 'rejected', 'held'].includes(tone) || n > 0)
               .map(([tone, title, n]) =>
                 h(
                   'span',
@@ -2311,7 +2358,7 @@ window.__ModuleLoader__.load({
         )
       }
       const urgent =
-        rows.find((r) => r.ticket.status === 'NEEDS_ATTENTION') ??
+        rows.find((r) => failedStatuses.includes(r.ticket.status)) ??
         rows.find((r) => r.view.tone === 'work') ??
         rows.find((r) => r.ticket.status === 'PENDING') ??
         rows[0]
@@ -2344,12 +2391,15 @@ window.__ModuleLoader__.load({
             ...rows.flatMap(({ ticket, view }) => {
               const { x, y } = layout.at.get(ticket.id)
               const owner = ownerOf(ticket)
+              // A failed ticket names why on the node; without a report the plugin message stands in.
+              const reason = failedStatuses.includes(ticket.status) ? view.outcome?.reason ?? ticket.message ?? null : null
               // The state is spelled out, not only coloured.
               const summary = [
                 ticket.id,
                 ticket.title !== ticket.id && ticket.title,
                 view.label,
                 view.stage,
+                reason && '原因：' + reason,
                 ticket.agent && [owner.name, ticket.effectiveRoute?.model
                   ? routeLabelFor(ticket.effectiveRoute) : ticket.model].filter(Boolean).join(' / '),
               ]
@@ -2390,6 +2440,11 @@ window.__ModuleLoader__.load({
                 // Why it has not started, spelled out on the node itself.
                 ticket.agent && ticket.status === 'PENDING' &&
                   h('span', { className: 'dtd-node-wait', 'data-dag-wait': view.wait?.kind ?? '' }, view.label),
+                // A failed ticket spells out its state and reason, not only its colour.
+                failedStatuses.includes(ticket.status) && (ticket.agent || reason) &&
+                  h('span', { className: 'dtd-node-reason', 'data-dag-node-reason': ticket.id },
+                    ticket.agent && h('strong', null, view.label),
+                    reason ? (ticket.agent ? ' · ' : '') + reason : ''),
                 ticket.title && ticket.title !== ticket.id && h('span', { className: 'dtd-node-title' }, ticket.title),
               )
               // A button cannot nest inside the card's button, so this one overlays the
@@ -2425,6 +2480,8 @@ window.__ModuleLoader__.load({
       wait: 'M8 1.8a6.2 6.2 0 1 0 0 12.4a6.2 6.2 0 1 0 0-12.4M8 4.8v3.4l2.4 1.6',
       done: 'M3 8.5l3.2 3L13 4.5',
       blocked: 'M8 1.5a6.5 6.5 0 1 0 0 13a6.5 6.5 0 1 0 0-13M8 4.5v4.2M8 11v.5',
+      rejected: 'M8 1.5a6.5 6.5 0 1 0 0 13a6.5 6.5 0 1 0 0-13M5.7 5.7l4.6 4.6M10.3 5.7l-4.6 4.6',
+      held: 'M8 1.5a6.5 6.5 0 1 0 0 13a6.5 6.5 0 1 0 0-13M4.8 8h6.4',
       cancelled: 'M4 4l8 8M12 4l-8 8',
       superseded: 'M2 8h11M9 4l4 4-4 4',
     }
@@ -2604,7 +2661,13 @@ window.__ModuleLoader__.load({
           (downstream.length ? '解锁 ' + downstream.join('、') : '无下游工单') +
             (ticket.attempt > 1 ? ' · 第 ' + ticket.attempt + ' 次尝试' : ''),
         ),
-        ticket.message && ticket.status === 'NEEDS_ATTENTION' && h('p', { className: 'dtd-alert' }, ticket.message),
+        ticket.message && failedStatuses.includes(ticket.status) && h('p', { className: 'dtd-alert' }, ticket.message),
+        view.outcome && h(
+          'p',
+          { className: failedStatuses.includes(ticket.status) ? 'dtd-alert' : 'dtd-hint', 'data-dag-outcome': view.outcome.outcome ?? '' },
+          [view.outcome.declared && '成员声明：' + view.outcome.declared,
+            view.outcome.reason && (failedStatuses.includes(ticket.status) ? '原因：' : '摘要：') + view.outcome.reason].filter(Boolean).join(' · '),
+        ),
         (ticket.workerReport || ticket.previousWorkerReports?.length > 0) &&
           h(
             'section',
@@ -2615,9 +2678,10 @@ window.__ModuleLoader__.load({
                 'details',
                 { key: report.childId + ':' + report.sourceSha },
                 h('summary', null,
-                  (report === ticket.workerReport ? '本次提交报告' : '历史尝试报告') + ' · 第 ' + report.attempt + ' 次尝试'),
+                  (report === ticket.workerReport ? (report.sourceSha ? '本次提交报告' : '本次结束报告') : '历史尝试报告') +
+                  ' · 第 ' + report.attempt + ' 次尝试' + (report.outcome ? ' · ' + (outcomeLabels[report.outcome] ?? report.outcome) : '')),
                 h('p', { className: 'dtd-hint' }, '运行 ' + report.runId + ' · 工单 ' + report.ticketId +
-                  ' · 提交 ' + report.sourceSha + ' · 会话 ' + report.childId),
+                  ' · 提交 ' + (report.sourceSha ?? '未提交') + ' · 会话 ' + report.childId),
                 h('pre', { style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } }, report.text),
                 report.truncated && h('p', { className: 'dtd-hint' }, '报告超过长度限制，已截断。'),
               ),
@@ -3842,7 +3906,7 @@ window.__ModuleLoader__.load({
             h('ul', { className: 'dtd-collab-feed' }, ...otherRoots.map((row) =>
               h('li', { key: row.id },
                 h('span', null, nameOf(row.id), '：', row.checkId ? row.checkId + ' 未通过'
-                  : row.status === 'CANCELLED' ? '上游工单已取消' : '工单需要处理'),
+                  : row.status === 'CANCELLED' ? '上游工单已取消' : states[row.status]?.[0] ?? '工单需要处理'),
                 button('定位工单', () => openTicket(row.id), { 'aria-label': '定位工单 ' + row.id }))))))
       }
       // Enriched capacity diagnoses name the bottleneck with live counts; older ones stay generic.
@@ -3883,6 +3947,7 @@ window.__ModuleLoader__.load({
               h('strong', null, row.id + (row.attempt ? ' · 第 ' + row.attempt + ' 次' : '')),
               row.checkId && h('p', null, '验收未通过：' + row.checkId),
               row.status === 'CANCELLED' && h('p', null, '上游工单已取消'),
+              !row.checkId && ['REJECTED', 'BLOCKED'].includes(row.status) && h('p', null, states[row.status][0]),
               row.affected?.length > 0 && h('p', { className: 'dtd-hint' }, '影响：' + row.affected.join('、')),
               button('查看工单 ' + row.id, () => openTicket(row.id))))),
       )

@@ -1274,3 +1274,77 @@ test('detached board requires a settled command stage and current evidence even 
     assert.equal(view().runReview.state, 'waiting_checks')
   } finally { resumed.close() }
 })
+
+// 03-board: cold reads, history rows and live snapshots all carry the new
+// failure states and the declared outcome; an undeclared report stays null.
+test('dashboard passes rejected and blocked states with the declared outcome and reason in cold, history and live reads', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'dag-outcome-'))
+  const profile = join(root, 'profile')
+  const catalog = new RunCatalog(profile)
+  const { db, file } = addRun(root, 'outcome', catalog, 1000)
+  t.after(() => {
+    db.close()
+    rmSync(root, { recursive: true, force: true })
+  })
+  const job = db.claim('A', { childId: 'child-a', path: '/fixture/work', branch: 'ticket/A', baseSha: 'start' })
+  assert.equal(db.recordOutcome('A', job.lease, {
+    attempt: job.attempt, childId: 'child-a', status: 'REJECTED', message: 'Worker declared failed',
+    detail: '## 总结\n| 项 | 结果 |\n| --- | --- |\n| 登录 | 失败 |\n\nDAG-Outcome: failed — 登录页 500',
+  }), true)
+  const cold = { maxWorkers: 16, runs: new Map(), peek() { throw Error('Unexpected attach') } }
+  const view = new RunCatalog(profile).read(cold, null)
+  assert.equal(view.runs[0].counts.REJECTED, 1)
+  assert.equal(view.runs[0].complete, false)
+  const [a, b] = view.selected.tickets
+  assert.equal(a.status, 'REJECTED')
+  assert.equal(a.workerOutcome, 'failed')
+  assert.equal(a.workerReport.outcome, 'failed')
+  assert.equal(a.workerReport.reason, '登录页 500')
+  assert.equal(a.workerReport.sourceSha, null)
+  assert.match(a.workerReport.text, /DAG-Outcome: failed/)
+  assert.equal(b.status, 'PENDING')
+  // The cached history summary keeps the new status count after a reopen.
+  assert.equal(new RunCatalog(profile).read(cold, null).runs[0].counts.REJECTED, 1)
+
+  // A live snapshot without workerOutcome falls back to its report's outcome.
+  const live = {
+    maxWorkers: 16,
+    runs: new Map([[file, {}]]),
+    peek: () => ({
+      mode: 'active', complete: false, counts: { BLOCKED: 1, PENDING: 1 },
+      tickets: db.tickets().map((row) => row.id === 'A'
+        ? { ...row, status: 'BLOCKED', workerReport: { ...a.workerReport, outcome: 'blocked', reason: '缺少账号' } }
+        : row),
+    }),
+  }
+  const attached = catalog.read(live, null).selected
+  assert.equal(attached.counts.BLOCKED, 1)
+  assert.equal(attached.tickets[0].status, 'BLOCKED')
+  assert.equal(attached.tickets[0].workerOutcome, 'blocked')
+  assert.equal(attached.tickets[0].workerReport.reason, '缺少账号')
+  assert.equal(attached.tickets[1].workerOutcome, null)
+})
+
+test('a needs-attention report without a declaration reads as an undeclared execution error', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'dag-outcome-legacy-'))
+  const profile = join(root, 'profile')
+  const catalog = new RunCatalog(profile)
+  const { db } = addRun(root, 'legacy', catalog, 1000)
+  t.after(() => {
+    db.close()
+    rmSync(root, { recursive: true, force: true })
+  })
+  const job = db.claim('A', { childId: 'child-a', path: '/fixture/work', branch: 'ticket/A', baseSha: 'start' })
+  db.recordOutcome('A', job.lease, {
+    attempt: job.attempt, childId: 'child-a', status: 'NEEDS_ATTENTION',
+    message: 'Ticket must have a clean worktree and a new commit', detail: 'old free-form summary',
+  })
+  const data = new RunCatalog(profile).read({ maxWorkers: 16, runs: new Map() }, null).selected
+  const [a] = data.tickets
+  assert.equal(a.status, 'NEEDS_ATTENTION')
+  assert.equal(a.workerOutcome, null)
+  assert.equal(a.workerReport.outcome, null)
+  assert.equal(a.workerReport.text, 'old free-form summary')
+  assert.equal(a.message, 'Ticket must have a clean worktree and a new commit')
+  assert.equal(data.counts.NEEDS_ATTENTION, 1)
+})

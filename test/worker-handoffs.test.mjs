@@ -112,7 +112,8 @@ test('a successful model report cannot substitute for the stamped Git completion
   const failed = await until(async () => { const s = await f.co.status(f.query); return s.tickets[0].status === 'NEEDS_ATTENTION' && s })
   assert.equal(failed.complete, false)
   assert.equal(failed.tickets[0].sourceSha, null)
-  assert.equal(failed.tickets[0].workerReport, null)
+  assert.equal(failed.tickets[0].workerReport.sourceSha, null)
+  assert.match(failed.tickets[0].workerReport.text, /Work is complete and all tests pass/)
   assert.deepEqual(failed.tickets[0].previousWorkerReports, [])
 })
 
@@ -144,7 +145,9 @@ test('retry recollects declared artifacts before adopting the same source, even 
   const original = await git(row.path, 'rev-parse', 'HEAD')
   assert.equal(run.db.pendingHandoff(row, 'different-source'), null)
   assert.equal(run.db.pendingHandoff({ ...row, lease: 'different-lease' }, original), null)
-  assert.equal((await f.co.status(f.query)).tickets[0].workerReport, null)
+  const beforeRetry = (await f.co.status(f.query)).tickets[0]
+  assert.equal(beforeRetry.sourceSha, null)
+  assert.equal(beforeRetry.workerReport.sourceSha, null)
   const retry = { ...f.query, id: 'A' }
   await assert.rejects(f.co.retry(retry), { code: 'ENOENT' })
   assert.deepEqual(launches, ['A'])

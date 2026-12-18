@@ -456,6 +456,7 @@ export class RunCatalog {
             dispatch: t.dispatch ?? null,
             // Worker modes: the latest worker-side check result of this ticket.
             workerVerify: t.workerVerify ?? null,
+            workerOutcome: t.workerOutcome ?? t.workerReport?.outcome ?? null,
             workerReport: t.workerReport ?? null,
             previousWorkerReports: t.previousWorkerReports ?? [],
             workerLifecycle: t.workerLifecycle ?? null,

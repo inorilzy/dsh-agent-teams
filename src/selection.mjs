@@ -5,10 +5,55 @@
 /** Ticket kinds that run strictly read-only without Git commits or merge-lane traffic. */
 export const READ_ONLY_KINDS = Object.freeze(new Set(['readonly', 'read-only', 'review', 'audit', 'explore']))
 
+/**
+ * Built-in presets that default to detached read-only execution when a ticket
+ * omits an explicit `kind` and declares no Git-worktree deliverables or checks.
+ * `verifier` is excluded: terminal verifiers become `finalVerifier` JSON-receipt
+ * probes via `prepareFinalPlan`, while non-final verifiers run real commands in
+ * a worktree and settle via `DAG-Outcome: done | no_changes`.
+ */
+export const AUTO_READ_ONLY_AGENT_KINDS = Object.freeze({
+  reviewer: 'review',
+  auditor: 'audit',
+  explorer: 'explore',
+})
+
 /** Whether a ticket (or kind string) is read-only. */
 export function isReadOnlyTicket(ticket) {
   const kind = typeof ticket === 'string' ? ticket : ticket?.kind
   return typeof kind === 'string' && READ_ONLY_KINDS.has(kind)
+}
+
+/**
+ * Resolve `{ kind, kindInferred }` for a raw or normalized ticket definition.
+ *
+ * Contract for downstream normalization, approval reassignment, and PlanReview:
+ * - An explicit non-empty `kind` (`!ticket?.kindInferred`) always wins as
+ *   `{ kind: lower, kindInferred: false }` and is never overwritten on owner change.
+ * - When `kind` is omitted/blank, or `ticket?.kindInferred === true` is being
+ *   re-evaluated after an owner change, infer `AUTO_READ_ONLY_AGENT_KINDS[agent]`
+ *   only when `!isFinal && !hasFiles && !hasProduces && !hasVerify` (ignoring
+ *   synthesized `report.md` when `kindInferred === true` so `reviewer <-> implementer`
+ *   reassignment toggles cleanly before implicit `report.md` synthesis).
+ */
+export function inferTicketKind(ticket) {
+  if (typeof ticket?.kind === 'string' && ticket.kind.trim() && !ticket?.kindInferred) {
+    return { kind: ticket.kind.trim().toLowerCase(), kindInferred: false }
+  }
+  const isFinal = Boolean(ticket?.finalVerifier || ticket?.final_verifier)
+  const hasFiles = Array.isArray(ticket?.files) && ticket.files.some((f) => typeof f === 'string' && f.trim())
+  const rawProduces = Array.isArray(ticket?.produces) ? ticket.produces : []
+  const userProduces = ticket?.kindInferred
+    ? rawProduces.filter((p) => (typeof p === 'string' ? p : p?.name) !== 'report.md')
+    : rawProduces
+  const hasProduces = userProduces.length > 0
+  const hasVerify = Array.isArray(ticket?.verify) && ticket.verify.length > 0
+  const agent = typeof ticket?.agent === 'string' ? ticket.agent.trim() : ''
+  const mapped = Object.hasOwn(AUTO_READ_ONLY_AGENT_KINDS, agent) ? AUTO_READ_ONLY_AGENT_KINDS[agent] : undefined
+  if (!isFinal && !hasFiles && !hasProduces && !hasVerify && mapped) {
+    return { kind: mapped, kindInferred: true }
+  }
+  return { kind: undefined, kindInferred: false }
 }
 
 /**

@@ -85,6 +85,34 @@ test('the built-in presets are graded by judgement and name a suggested tier, wi
   assert.ok(Object.hasOwn(builtinAgents, repairAgent))
 })
 
+test('verifier preset instructions use the explicit outcome declaration protocol instead of omitting commits to signal failure', () => {
+  const { instructions } = builtinAgents.verifier
+  assert.match(instructions, /DAG-Outcome:\s*done\|no_changes\|failed\|blocked/)
+  assert.match(instructions, /JSON outcome/)
+  assert.match(instructions, /commit it and declare done/)
+  assert.match(instructions, /declare no_changes/)
+  assert.match(instructions, /declare failed with clear reasons and evidence/)
+  assert.match(instructions, /instead of relying on omitting a commit/)
+  assert.match(instructions, /declare blocked/)
+  assert.doesNotMatch(instructions, /Commit the acceptance record\./)
+})
+
+test('read-only and stop-on-blocker built-in presets align with explicit outcome declarations', () => {
+  for (const id of ['explorer', 'auditor', 'reviewer']) {
+    assert.match(builtinAgents[id].instructions, /declare no_changes/, id)
+    assert.match(builtinAgents[id].instructions, /\bblocked\b/, id)
+  }
+  for (const id of ['auditor', 'reviewer']) {
+    assert.match(builtinAgents[id].instructions, /\bfailed\b/, id)
+  }
+  for (const id of ['debugger', 'scribe']) {
+    assert.match(builtinAgents[id].instructions, /declare blocked/, id)
+  }
+  for (const [id, preset] of Object.entries(builtinAgents)) {
+    assert.equal(preset.maxConcurrent, 0, id + ' maxConcurrent unchanged')
+  }
+})
+
 test('every worker gets the shared working rules and its declared files; a fix ticket goes to debugger', { timeout: 150000 }, async (t) => {
   const cwd = await repo(t)
   const seen = []
