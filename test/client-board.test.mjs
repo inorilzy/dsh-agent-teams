@@ -422,7 +422,7 @@ test('overall progress shows one segment and one legend entry per state group', 
     ],
   )
   const legend = text(find(root, (n) => n.props['data-dag-legend'] !== undefined))
-  for (const part of ['进行中 1', '等待 1', '需要处理 0', '已集成 1']) assert.ok(legend.includes(part), legend)
+  for (const part of ['进行中 1', '等待 1', '执行异常 0', '已集成 1']) assert.ok(legend.includes(part), legend)
 })
 
 test('overall progress runs integrated, working, waiting, then needs attention, in bar and legend alike', () => {
@@ -440,7 +440,7 @@ test('overall progress runs integrated, working, waiting, then needs attention, 
   const legend = find(root, (n) => n.props['data-dag-legend'] !== undefined)
   assert.deepEqual(
     legend.children.map((entry) => text(entry)),
-    ['已集成 1', '进行中 1', '等待 1', '需要处理 1'],
+    ['已集成 1', '进行中 1', '等待 1', '执行异常 1'],
   )
 })
 
@@ -504,7 +504,7 @@ test('ticket detail defaults to the most urgent ticket and names its neighbours'
   assert.equal(detail.props['data-dag-detail'], 'B')
   assert.match(text(detail), /上游 A、C/)
   assert.match(text(detail), /无下游工单/)
-  assert.match(text(blocked), /需要处理 1/)
+  assert.match(text(blocked), /执行异常 1/)
 })
 
 test('dispatch recovery details distinguish uncertain activation from a safe replay', () => {
@@ -3684,4 +3684,90 @@ test('replacement receipts count as resolved without claiming cancellation or ex
   assert.equal(find(root, n => n.type === 'progress').props.value, 3)
   assert.equal(find(root, n => n.props['data-dag-node'] === 'A').props['data-tone'], 'superseded')
   assert.match(text(root), /替代工单：C · 包含 A/)
+})
+
+// 03-board: the three failure states and the worker's declared outcome.
+const failedReport = (over = {}) => ({ version: 1, runId: 'hello-01', ticketId: 'V', attempt: 1, childId: 'child-v',
+  sourceSha: null, outcome: 'failed', reason: '登录页 500，验收用例 3/5 失败', truncated: false,
+  text: '## 总结\n| 项 | 结果 |\n| --- | --- |\n| 登录 | 失败 |\nDAG-Outcome: failed', structured: null, ...over })
+
+test('rejected, blocked and execution errors each get their own label, colour, glyph and legend entry', () => {
+  const root = boardFor([
+    { id: 'A', status: 'INTEGRATED' },
+    { id: 'V', status: 'REJECTED', attempt: 1 },
+    { id: 'H', status: 'BLOCKED', attempt: 1 },
+    { id: 'X', status: 'NEEDS_ATTENTION', attempt: 1 },
+  ], { listOpen: true })
+  const node = (id) => find(root, (n) => n.props['data-dag-node'] === id)
+  const glyph = (id) => find(node(id), (n) => n.props.className === 'dtd-status')
+  assert.deepEqual(
+    ['V', 'H', 'X'].map((id) => [node(id).props['data-tone'], glyph(id).props['data-dag-glyph']]),
+    [['rejected', 'rejected'], ['held', 'held'], ['blocked', 'blocked']],
+  )
+  assert.equal(new Set(['V', 'H', 'X'].map((id) => find(glyph(id), (n) => n.type === 'path').props.d)).size, 3)
+  const badge = (id) => text(find(find(root, (n) => n.props['data-dag-ticket'] === id), (n) => /dtd-badge/.test(n.props.className ?? '')))
+  assert.deepEqual(['V', 'H', 'X'].map(badge), ['验收未通过', '已受阻', '执行异常'])
+  const legend = find(root, (n) => n.props['data-dag-legend'] !== undefined)
+  assert.deepEqual(legend.children.map((entry) => text(entry)), ['已集成 1', '进行中 0', '等待 0', '验收未通过 1', '已受阻 1', '执行异常 1'])
+  const bar = find(root, (n) => n.props['data-dag-bar'] !== undefined)
+  assert.deepEqual(findAll(bar, (n) => n.props['data-dag-segment'] !== undefined).map((s) => s.props['data-dag-segment']),
+    ['done', 'rejected', 'held', 'blocked'])
+  assert.match(text(root), /运行中 · 有待处理工单/)
+  for (const selector of ['.dtd-badge.rejected', '.dtd-badge.held', '.dtd-status[data-tone=rejected]', '.dtd-status[data-tone=held]'])
+    assert.ok(cssFor(root, selector).length > 0, selector)
+})
+
+test('a failed ticket shows its declared outcome and reason on the row, node and detail, with the full report folded', () => {
+  const root = boardFor([
+    { id: 'A', status: 'INTEGRATED' },
+    { id: 'V', title: '验收', agent: 'verifier', status: 'REJECTED', attempt: 1, childId: 'child-v', dependsOn: ['A'],
+      message: 'Worker declared failed', workerOutcome: 'failed', workerReport: failedReport() },
+  ], { listOpen: true })
+  const row = find(root, (n) => n.props['data-dag-ticket'] === 'V')
+  const note = find(row, (n) => n.props['data-dag-outcome'] === 'failed')
+  assert.equal(note.props.className, 'dtd-alert')
+  assert.equal(text(note), '成员声明：验收未通过 (failed) · 原因：登录页 500，验收用例 3/5 失败')
+  const full = find(row, (n) => n.props['data-dag-report-full'] === 'V')
+  assert.equal(full.type, 'details')
+  assert.match(text(full), /完整报告[\s\S]*DAG-Outcome: failed/)
+  const nodeReason = find(root, (n) => n.props['data-dag-node-reason'] === 'V')
+  assert.equal(text(nodeReason), '验收未通过 · 登录页 500，验收用例 3/5 失败')
+  assert.match(find(root, (n) => n.props['data-dag-node'] === 'V').props['aria-label'], /验收未通过.*原因：登录页 500/)
+  const detail = find(root, (n) => n.props['data-dag-detail'] !== undefined)
+  assert.equal(detail.props['data-dag-detail'], 'V', 'a rejected ticket is the most urgent one')
+  assert.match(text(detail), /成员声明：验收未通过 \(failed\) · 原因：登录页 500/)
+  assert.match(text(detail), /本次结束报告 · 第 1 次尝试 · 验收未通过 \(failed\)/)
+  assert.match(text(detail), /提交 未提交/)
+})
+
+test('a blocked ticket without an agent keeps its reason on the node, and an integrated no_changes report reads as a summary', () => {
+  const root = boardFor([
+    { id: 'H', status: 'BLOCKED', attempt: 1, childId: 'c', workerReport: failedReport({ ticketId: 'H', outcome: 'blocked', reason: '缺少测试账号' }) },
+    { id: 'R', status: 'INTEGRATED', attempt: 1, childId: 'r', workerReport: failedReport({ ticketId: 'R', outcome: 'no_changes', reason: null,
+      structured: { summary: '只读核对完成' } }) },
+  ], { listOpen: true })
+  assert.equal(text(find(root, (n) => n.props['data-dag-node-reason'] === 'H')), '缺少测试账号')
+  const rowNote = (id) => find(find(root, (n) => n.props['data-dag-ticket'] === id), (n) => n.props['data-dag-outcome'] !== undefined)
+  assert.equal(text(rowNote('H')), '成员声明：受阻 (blocked) · 原因：缺少测试账号')
+  assert.equal(rowNote('R').props.className, 'dtd-hint')
+  assert.equal(text(rowNote('R')), '成员声明：无需改动 (no_changes) · 摘要：只读核对完成')
+  assert.equal(find(root, (n) => n.props['data-dag-node-reason'] === 'R'), undefined)
+})
+
+test('legacy snapshots without outcomes still render: old reports, plain needs-attention messages and unknown statuses', () => {
+  const legacyReport = { version: 1, runId: 'hello-01', ticketId: 'X', attempt: 1, childId: 'x', sourceSha: 'abc123',
+    text: 'old free-form report', structured: null, truncated: false }
+  const root = boardFor([
+    { id: 'X', agent: 'implementer', status: 'NEEDS_ATTENTION', attempt: 1, childId: 'x', sourceSha: 'abc123',
+      message: 'Ticket must have a clean worktree and a new commit', workerReport: legacyReport },
+    { id: 'O', status: 'SOMETHING_OLD', attempt: 1 },
+  ], { listOpen: true })
+  const row = find(root, (n) => n.props['data-dag-ticket'] === 'X')
+  assert.match(text(row), /执行异常/)
+  assert.match(text(row), /Ticket must have a clean worktree and a new commit/)
+  assert.equal(find(row, (n) => n.props['data-dag-outcome'] !== undefined), undefined, 'no declaration, no outcome line')
+  assert.equal(text(find(root, (n) => n.props['data-dag-node-reason'] === 'X')),
+    '执行异常 · Ticket must have a clean worktree and a new commit')
+  assert.match(text(find(root, (n) => n.props['data-dag-detail'] !== undefined)), /本次提交报告 · 第 1 次尝试[\s\S]*提交 abc123/)
+  assert.match(text(find(root, (n) => n.props['data-dag-ticket'] === 'O')), /SOMETHING_OLD/)
 })
