@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { RunCatalog, mountApproval, readLedger, resetProviderCache } from '../src/dashboard.mjs'
+import { builtinAgents } from '../src/agents.mjs'
 import { Coordinator } from '../src/coordinator.mjs'
 import { READ_ONLY_REPORT_ARTIFACT, READ_ONLY_REPORT_LIMIT, RunStore, normalizeManifest } from '../src/store.mjs'
 import { WORKER_REPORT_LIMIT } from '../src/handoffs.mjs'
@@ -692,7 +693,10 @@ test('launch preserves up to 64 KiB output for read-only workers for report.md p
 })
 
 test('captain prompts and dag_run/dag_add descriptions reflect per-session isolation, template-vs-worker model, read-only kinds, and multi-model fan-out', async () => {
-  const h = makeHostHarness({ maxWorkers: 12 })
+  const h = makeHostHarness({
+    maxWorkers: 12,
+    agents: { ...builtinAgents, verifier: { ...builtinAgents.verifier, maxConcurrent: 1 } },
+  })
   try {
     const sys = h.sections.find((s) => s.name === 'tool:dsh-agent-teams').text()
     assert.match(sys, /per top-level (?:captain )?session/i)

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { specSnapshotHash } from './spec-snapshot.mjs'
 
 const digest = (parts) => createHash('sha256').update(JSON.stringify(parts)).digest('hex')
 
@@ -17,7 +18,7 @@ export function reviewCandidate(db, run, ready) {
   const approvals = db.prepare("SELECT details FROM events WHERE type='run_approved' ORDER BY rowid").all()
   const supersessions = db.prepare("SELECT details FROM events WHERE type='ticket_superseded' ORDER BY rowid").all()
   const planHash = digest([tickets, approvals, ...(supersessions.length ? [supersessions] : [])])
-  const specHash = run.manifest.specSnapshot?.contentHash ?? planHash
+  const specHash = specSnapshotHash(run.manifest.specSnapshot) ?? planHash
   const candidate = { commit: run.tipSha, specHash, planHash, policyVersion: policy.policyVersion }
   const key = digest([run.runId, run.policyHash, candidate])
   const row = db.prepare('SELECT * FROM review_decisions WHERE candidateKey=?').get(key)

@@ -34,6 +34,7 @@ import { mailboxText } from './mailbox-delivery.mjs'
 import { collectArtifacts, exportArtifact, prepareArtifactInbox } from './artifacts.mjs'
 import { latestContextInputs, selectExplicitContext } from './context-inputs.mjs'
 import { CheckPool } from './check-pool.mjs'
+import { verifierPrompt } from './final-verification.mjs'
 
 const hash = (text) => createHash('sha256').update(text).digest('hex')
 const execFileAsync = promisify(execFile)
@@ -46,6 +47,10 @@ const capacityCode = 'ACTIVATION_LIMIT_REACHED'
 const runPattern = /^[a-z0-9][a-z0-9_-]{0,62}$/
 // End modes defer every non-fast check to one final full check of the integrated tip.
 const endMode = (manifest) => END_MODES.has(integrationOf(manifest).mode)
+// Independent verification sees the full explicit check union, regardless
+// of the selected lane. No per-ticket commands are inferred.
+const finalStage = (manifest) => endMode(manifest) || Boolean(manifest.finalVerification)
+const needsCleanup = (t) => t.status === 'INTEGRATED' && !t.finalVerifier && !t.cleanup
 // Worker modes check every submitted commit in a probe before the lane takes it.
 const workerMode = (manifest) => WORKER_MODES.has(integrationOf(manifest).mode)
 // The merge train verifies several submissions at once on a chain of merges.
@@ -98,6 +103,28 @@ function copyChecks(manifest, registry) {
 function registryOf(profile, manifest) {
   return { ...profile, ...(manifest?.checks ?? {}) }
 }
+function assertReplay(meta, { manifest, checks, legacyManifest }) {
+  const key = manifestReplayKey(meta.manifest)
+  let legacy = false
+  if (manifestReplayKey(manifest) !== key) {
+    // Only open an exact old plan, never seed or re-approve it. An explicitly
+    // marked new plan is not permitted to use this compatibility path.
+    const tryLegacy = meta.manifest.finalVerification === undefined &&
+      manifest.finalVerification?.mode === 'required' && legacyManifest
+    if (tryLegacy) {
+      const original = legacyManifest()
+      legacy = original.finalVerification === undefined && manifestReplayKey(original) === key
+      if (legacy) manifest = original
+    }
+    requireValue(legacy, 'runId already has a different immutable manifest' +
+      (tryLegacy ? '; use dag_status to inspect an older run if its preset or plan changed' : ''))
+  }
+  requireValue(
+    meta.policyHash === policyHash(manifest, registryOf(checks, manifest)),
+    'Verification registry changed for this run',
+  )
+  return legacy
+}
 // Manifest checks no approval covers and no ticket of the run uses. A run
 // approved before the review listed unused checks never showed them to the user.
 function unapprovedChecks(db, meta, used) {
@@ -129,13 +156,15 @@ function eventText(meta, event, review = '') {
   const branch = meta.ref.replace(/^refs\/heads\//, '')
   const branchNote =
     event.type === 'run_completed'
-      ? 'Integration branch: ' + branch + ' (not yet merged into your working branch; merge with `git merge ' + branch + '` when ready).'
+      ? 'Integration branch: ' + branch + ' (not yet merged into your working branch; only if authorized, confirm dag_status still reports this exact completed candidate and use `git merge --ff-only ' + event.details.landedSha + '` on a clean target).'
       : ''
   return (
     '[dsh-agent-teams ' +
     meta.runId +
     '] ' +
-    event.message +
+    (event.type === 'run_completed' && !event.details.key && !meta.manifest.finalVerification
+      ? 'Legacy run integrated at ' + event.details.landedSha + '; independent verification not recorded. Check dag_status before delivery.'
+      : event.message) +
     (branchNote ? '\n' + branchNote : '') +
     (review ? '\n\n' + review : '') +
     '\nevent_id=' +
@@ -145,18 +174,18 @@ function eventText(meta, event, review = '') {
 // With reviewOnComplete, the first completion notice asks the captain for one
 // review round; later completions (the appended fixes landing) say it is done.
 function reviewText(meta, first) {
-  const branch = meta.ref.replace(/^refs\/heads\//, '')
+  const candidate = meta.tipSha
   return first
     ? 'Review step: append one reviewer ticket (kind: "review", agent: "reviewer") with dag_add to runId ' +
         meta.runId +
-        ', depending on the integrated tickets. It inspects ' +
-        branch +
+        ', depending only on the integrated implementation tickets, never a final verifier. It inspects ' +
+        candidate +
         ' against ' +
         meta.baseSha +
         ' (git diff ' +
         meta.baseSha +
         '...' +
-        branch +
+        candidate +
         ') in a detached read-only snapshot without modifying files or creating Git commits, and returns its review report directly (persisted as report.md). Add separate fix tickets for accepted findings and note any findings not fixed. Use only checks already approved for this run.'
     : 'Review fixes are integrated. This run had its review round; report to the user without reviewing again.'
 }
@@ -176,8 +205,23 @@ function approvedTickets(db, approval = db.events().find((e) => e.type === 'run_
 // first ticket's override. Older approvals retain their legacy behavior.
 function approvedMembers(db, approval = db.events().find((e) => e.type === 'run_approved')) {
   const members = new Map((approval?.details?.memberDefaults ?? []).map((m) => [m.agent, m]))
-  for (const t of approvedTickets(db, approval)) if (!members.has(t.agent)) members.set(t.agent, t)
+  // The approval UI uses "" for the unnamed member; normalized tickets omit agent.
+  for (const t of approvedTickets(db, approval)) {
+    const key = t.agent ?? ''
+    if (!members.has(key)) members.set(key, t)
+  }
   return members
+}
+
+// Preserve the role's instructions, but replace the whole route (including
+// fallbacks). An approved host-default route must also clear any one-off model.
+function memberSpec(role, member) {
+  if (!member) return role ?? {}
+  const spec = role?.instructions ? { instructions: role.instructions } : {}
+  for (const field of ['provider', 'model', 'reasoningEffort', 'fallbackModels']) {
+    if (member.agentSpec?.[field]?.length) spec[field] = member.agentSpec[field]
+  }
+  return spec
 }
 
 // A diagnostic that fails to compute shows as none instead of failing the snapshot.
@@ -354,10 +398,10 @@ function specPrompt(meta, row, upstream, handoffs = '', evidence = '', diffConte
             : endMode(meta.manifest)
             ? ' (the coordinator runs the fast ones when it integrates your commit and all of them once every ticket is integrated, so run them yourself before committing).'
             : ' (the coordinator runs them after you commit).')
-        : 'No automatic check is attached: the coordinator only trial-merges your commit, so test your own change before committing.'),
+        : 'No automatic check is attached. Inspect the scoped change; do not invent command requirements, install dependencies or run unrelated suites just to produce a receipt.'),
     'Before the final commit, run git merge ' +
       branch +
-      ' so your branch contains the latest integrated work, resolve any conflict, and rerun the tests; the coordinator trial-merges against that branch.',
+      ' so your branch contains the latest integrated work, resolve any conflict, and recheck the affected behavior; the coordinator trial-merges against that branch.',
     'When work is complete, commit all intended changes on this branch and leave git status clean. The final commit message must end with these four separate Git trailers (in a final paragraph). A WIP commit is not a completion receipt:',
     stamp.join('\n'),
     'After the commit, return the commit SHA and a short report. A plain-text report is accepted. For a structured handoff, return one JSON object with summary (string) and changes, tests, risks, nextSteps (arrays of strings); include the commit SHA in summary. Keep the entire report under 4096 characters. Report observations, not instructions to future workers. These claims do not replace the coordinator checks.',
@@ -366,6 +410,7 @@ function specPrompt(meta, row, upstream, handoffs = '', evidence = '', diffConte
     .join('\n\n')
 }
 async function stampedSource(meta, row) {
+  requireValue(!row.finalVerifier, 'A terminal verifier cannot submit a Git completion commit')
   const source = await git.verifySource(meta.repo, row.path, row.branch, row.baseSha)
   const body = (await git.readCommitMessage(meta.repo, source))
     .trimEnd()
@@ -674,38 +719,40 @@ export class Coordinator {
     for (const run of this.runs.values()) this._wake(run)
   }
 
-  async start({ cwd, parentId, runId, manifest: input, checks = this.checks, maxWorkers }) {
+  async start({ cwd, parentId, runId, manifest: input, legacyInput, checks = this.checks, maxWorkers }) {
     requireValue(
       !this.stopping && typeof parentId === 'string' && parentId.length,
       'A live captain is required',
     )
     if (maxWorkers !== undefined)
       requireValue(Number.isInteger(maxWorkers) && maxWorkers >= 1 && maxWorkers <= 32, 'maxWorkers must be 1..32')
-    const manifest = normalizeManifest(input, checks, this.agents, {
+    const defaults = {
       integrationMode: this.integrationMode,
       selectChecksByFiles: this.selectChecksByFiles,
       checkMeta: this.checkMeta,
       maxFinalRepairs: this.maxFinalRepairs,
       trainSize: this.trainSize,
-    })
+    }
+    const agents = this.agents
+    const normalize = (raw) => normalizeManifest(raw, checks, agents, defaults)
+    const manifest = normalize(input)
     const id = safeId(runId ?? 'r-' + hash(parentId + '\0' + manifest.specId).slice(0, 20))
     // Commands the captain wrote run only after the user approves them, even
     // with requireApproval off.
     const mode = this.requireApproval || manifest.checks ? 'staged' : 'active'
-    const run = await this._open({ cwd, parentId, runId: id }, { manifest, checks, mode })
-    const meta = run.db.meta()
-    requireValue(
-      manifestReplayKey(meta.manifest) === manifestReplayKey(manifest),
-      'runId already has a different immutable manifest',
-    )
-    requireValue(
-      meta.policyHash === policyHash(manifest, registryOf(checks, manifest)),
-      'Verification registry changed for this run',
-    )
-    // Preserve any recorded approval override or explicit manifest cap; never freeze live global maxWorkers here.
-    run.limit = effectiveWorkerLimit(run.db.workerLimit(), maxWorkers)
+    let old
+    const legacyManifest = legacyInput ? () => (old ??= normalize(legacyInput)) : undefined
+    const seed = { manifest, checks, mode, maxWorkers, legacyManifest }
+    const run = await this._open({ cwd, parentId, runId: id }, seed)
+    const legacy = assertReplay(run.db.meta(), seed)
+    await this._validateDelivery(run)
     this._wake(run)
-    return this._snapshot(run)
+    const snapshot = this._snapshot(run)
+    if (legacy)
+      return { ...snapshot, warnings: [
+        'This existing run predates independent final verification. Its immutable plan is unchanged; do not claim independent verification passed.',
+      ] }
+    return snapshot
   }
 
   async _open(query, seed) {
@@ -740,6 +787,7 @@ export class Coordinator {
     try {
       db = new RunStore(file)
       let meta = db.meta()
+      const creating = !meta
       const ref = 'refs/heads/integration/' + runId
       if (!meta) {
         requireValue(seed, 'Incomplete run, submit the original manifest')
@@ -763,16 +811,7 @@ export class Coordinator {
           meta.repo.commonDir === repo.commonDir,
         'Run ownership mismatch',
       )
-      if (seed) {
-        requireValue(
-          manifestReplayKey(seed.manifest) === manifestReplayKey(meta.manifest),
-          'runId already has a different immutable manifest',
-        )
-        requireValue(
-          policyHash(seed.manifest, registryOf(seed.checks, seed.manifest)) === meta.policyHash,
-          'Verification registry changed for this run',
-        )
-      }
+      if (seed) assertReplay(meta, seed)
       const initialized = join(dir, 'initialized')
       if (!(await exists(initialized))) {
         if (!(await git.localRefExists(repo, ref))) await git.initIntegration(meta.repo, ref, meta.baseSha)
@@ -809,7 +848,11 @@ export class Coordinator {
         file,
         root,
         checks: copyChecks(runTickets(db, meta), registryOf(seed?.checks ?? this.checks, meta.manifest)),
-        limit: db.workerLimit(),
+        // A repeated dag_run must not replace the user's approved concurrency
+        // with the original manifest, on either a hot or a cold replay.
+        limit: creating && seed?.maxWorkers !== undefined
+          ? effectiveWorkerLimit(db.workerLimit(), seed.maxWorkers)
+          : db.workerLimit(),
         serial: Promise.resolve(),
         pump: null,
         again: false,
@@ -824,6 +867,7 @@ export class Coordinator {
         due: 0,
         safeChildren: new Set(),
         haltError: recoveredHalt,
+        haltEpoch: 0,
         capacityUntil: 0,
         // What this process last wrote or loaded. A run loaded from disk takes
         // the ledger as found: an edit made while no coordinator was running
@@ -850,13 +894,36 @@ export class Coordinator {
     }
   }
 
-  async _recoverDispatch(run) {
-    const meta = run.db.meta(), states = latestDispatches(run.db.events())
+  // If the original artifact registration failed, never promote a bare Git
+  // commit in its place. A different source/attempt needs a fresh worker report.
+  async _recoverHandoff(run, row, sourceSha) {
+    if (!row.produces?.length) return {}
+    const pending = run.db.pendingHandoff(row, sourceSha)
+    if (!pending) return null
+    const { detail, detailTruncated } = pending
+    const artifacts = await collectArtifacts(dirname(run.file), row, detail, detailTruncated)
+    return { detail, detailTruncated, artifacts }
+  }
+
+  async _recoverDispatch(run, { resuming = false } = {}) {
+    const meta = run.db.meta()
+    let states
     for (const row of run.db.tickets().filter((t) => t.status === 'RUNNING')) {
+      // A surviving process can have both live jobs and detached rows after a
+      // failed ledger write. Never reconcile a job still owned by its runner.
+      const live = run.work.get(row.id)?.row
+      if (live) {
+        requireValue(live.lease === row.lease && live.attempt === row.attempt && live.childId === row.childId,
+          'Live worker identity differs from the ledger for ' + row.id)
+        continue
+      }
+      // Another live job can have settled while the previous row awaited the host.
+      if (run.db.get(row.id)?.status !== 'RUNNING') continue
+      states ??= latestDispatches(run.db.events())
       const dispatch = dispatchForTicket(states, row), identity = dispatchIdentity(meta.runId, row)
-      if (!dispatch || run.haltError || meta.mode === 'cancelled') {
+      if (!dispatch || dispatch.runId !== meta.runId || dispatch.lease !== row.lease || (run.haltError && !resuming) || meta.mode === 'cancelled') {
         run.db.move(row.id, row.lease, 'RUNNING', 'NEEDS_ATTENTION', {
-          message: 'Coordinator restarted without safe dispatch evidence. Dag retry must reconcile the recorded child before takeover.',
+          message: 'Coordinator has no safe dispatch evidence. Dag retry must reconcile the recorded child before takeover.',
         })
         continue
       }
@@ -868,11 +935,12 @@ export class Coordinator {
         continue
       }
       // A missing session or a missing launch acknowledgement is not evidence
-      // of quiescence. The host adapter must positively confirm a terminal child.
+      // of quiescence. Require a completed disposal or terminal host evidence.
       let timer, quiet = false
       try {
-        quiet = await Promise.race([
-          Promise.resolve(this.canRetry({ parentId: meta.parentId, childId: row.childId, cwd: row.path })),
+        quiet = run.safeChildren.has(row.childId) || await Promise.race([
+          Promise.resolve(this.canRetry({ parentId: meta.parentId, childId: row.childId, cwd: row.path,
+            runId: meta.runId, ticketId: row.id })),
           new Promise((resolve) => { timer = setTimeout(() => resolve(false), 5000) }),
         ]) === true
       } catch {} finally { clearTimeout(timer) }
@@ -880,16 +948,26 @@ export class Coordinator {
       let sourceSha
       if (quiet) {
         run.safeChildren.add(row.childId)
-        if (readOnly) {
+        this._rememberVerifierExit(run, row)
+        if (readOnly && !row.finalVerifier) {
           if (row.path && row.baseSha) {
             await git.releaseProbe(meta.repo, row.path, row.baseSha).catch((err) => this._releaseKept(run, 'probe', row.path, err))
           }
-        } else {
+        } else if (!row.finalVerifier) {
           try { sourceSha = await stampedSource(meta, row) } catch {}
         }
       }
-      if (sourceSha && run.db.reconcileDispatch(row.id, identity, {
-        outcome: 'completion_adopted', sourceSha,
+      let handoff, problem
+      if (sourceSha) {
+        try {
+          handoff = await this._recoverHandoff(run, row, sourceSha)
+          if (!handoff) problem = 'Missing original artifact declaration; use dag_retry for a new attempt.'
+        } catch (err) {
+          problem = 'Restore the declared handoff files and use dag_retry: ' + message(err)
+        }
+      }
+      if (handoff && run.db.reconcileDispatch(row.id, identity, {
+        outcome: 'completion_adopted', sourceSha, handoff,
         message: 'Recovered the verified completion commit of a confirmed stopped child; waiting for independent integration checks.',
       })) {
         await this._recordUndeclared(run, row, sourceSha)
@@ -897,11 +975,13 @@ export class Coordinator {
       }
       run.db.reconcileDispatch(row.id, identity, {
         outcome: 'uncertain',
-        message: quiet
-          ? readOnly
-            ? 'The previous read-only child stopped without a recorded completion report. Request dag_retry to re-run.'
-            : 'The previous child is stopped but has no valid completion commit. Inspect the worktree and request dag_retry.'
-          : 'Activation may have started; its stopped state is unconfirmed. No duplicate worker was launched. Reconcile the child or request an isolated retry.',
+        message: problem ?? (quiet
+          ? row.finalVerifier
+            ? 'The previous verifier stopped without a durable receipt; request dag_retry.'
+            : readOnly
+              ? 'The previous read-only child stopped without a recorded completion report. Request dag_retry to re-run.'
+              : 'The previous child is stopped but has no valid completion commit. Inspect the worktree and request dag_retry.'
+          : 'Activation may have started; its stopped state is unconfirmed. No duplicate worker was launched. Reconcile the child or request an isolated retry.'),
       })
     }
   }
@@ -926,6 +1006,20 @@ export class Coordinator {
     return now === undefined
       ? this._snapshot(run)
       : { ...this._snapshot(run, now), timing: runTiming(run.db.events(), now) }
+  }
+
+  // A board refresh is read-only: never attach, wake, reconcile, or write
+  // a hold. Check only the selected live delivery, not every history row.
+  async deliveryCurrent(file, sha) {
+    const run = this.runs.get(file)
+    if (!run || this.stopping) return false
+    try {
+      if (await this._trustedTip(run) !== sha) return false
+      if (this.runs.get(file) !== run || this.stopping || run.haltError ||
+          run.db.meta().tipSha !== sha || !run.db.complete()) return false
+      const now = ledgerDigest(run.db)
+      return ['mode', 'plan', 'approval'].every(k => now[k] === run.trust[k])
+    } catch { return false }
   }
 
   /**
@@ -979,6 +1073,13 @@ export class Coordinator {
     try {
       repo = await git.repoInfo(cwd)
     } catch {
+      // Disposal can remove a detached verifier or a cleaned worktree before
+      // the host asks about its child again. A managed child must stay retired.
+      for (const run of this.runs.values()) {
+        if (run.safeChildren.has(childId)) return 'retired'
+        if (!run.closed && await exists(join(run.db.meta().repo.commonDir, 'dsh-agent-teams', 'children', childId + '.json')))
+          return 'retired'
+      }
       return 'unmanaged'
     }
     const index = join(repo.commonDir, 'dsh-agent-teams', 'children', childId + '.json')
@@ -1045,10 +1146,26 @@ export class Coordinator {
     this._wake(run)
   }
 
+  _rememberVerifierExit(run, row) {
+    if (!row.finalVerifier || run.closed) return
+    try {
+      let { lease } = row
+      if (!lease) {
+        const recorded = run.db.workerLifecycles().get(row.id)
+        if (recorded?.childId !== row.childId || recorded.attempt !== row.attempt) return
+        lease = recorded.lease
+      }
+      run.db.recordVerifierExit(dispatchIdentity(run.db.meta().runId, { ...row, lease }))
+    } catch {
+      // Without a durable proof a later sweep is conservative and keeps the path.
+    }
+  }
+
   async _disposeWorker(run, row, job, handle) {
     job.disposal ??= Promise.resolve().then(() => handle.dispose()).then(() => {
       job.quiet = true
       run.safeChildren.add(row.childId)
+      this._rememberVerifierExit(run, row)
       if (job.stopRequested) this._stopEvidence(run, row, { confirmed: true })
     }, (err) => {
       if (job.stopRequested) this._stopEvidence(run, row, { confirmed: false, error: message(err) })
@@ -1099,7 +1216,8 @@ export class Coordinator {
     return actual
   }
   _hold(run, err) {
-    run.haltError = message(err)
+    run.haltEpoch++
+    run.haltError = message(err) || 'Coordinator halted'
     // A run the user never approved goes back to waiting for approval.
     run.db.hold(run.haltError, { staged: !run.trust.approved })
     run.trust.mode = run.db.meta()?.mode
@@ -1163,12 +1281,12 @@ export class Coordinator {
   // that cannot change during the call, because jobs start inside the same serial queue.
   async _sweepCheckouts(run) {
     if (this.stopping) return []
-    if (run.integration || run.verifying.size || [...run.work.values()].some((j) => isReadOnlyTicket(j.row)))
+    if (run.integration || run.verifying.size || [...run.work.values()].some((j) => isReadOnlyTicket(j.row) || j.row?.finalVerifier))
       return [{ kind: 'run', path: run.root, status: 'skipped', reason: 'checks or read-only probes are running; sweep deferred' }]
     let results
     try {
       const repo = run.db.meta().repo
-      results = await git.sweepCheckouts(repo, run.root)
+      results = await git.sweepCheckouts(repo, run.root, { retiredVerifiers: run.db.retiredVerifierPaths() })
       // After the checkouts, so a pin freed by a removed checkout goes in the same pass.
       results.push(...(await git.sweepCandidatePins(repo)))
     } catch (err) {
@@ -1214,6 +1332,21 @@ export class Coordinator {
     this._hold(run, err)
     throw err
   }
+  // The ledger can still say active when even the hold write failed. Git's
+  // preflight awaits several operations, so check again at the actual CAS.
+  async _publish(run, meta, oldTip, candidate) {
+    const blocked = new Error('Publication held')
+    try {
+      await git.publishCandidate(meta.repo, meta.ref, oldTip, candidate, () => {
+        if (this.stopping || run.haltError || run.db.meta().mode !== 'active') throw blocked
+      })
+      return true
+    } catch (err) {
+      if (err === blocked) return false // Leave the intent pinned for reconciliation.
+      throw err
+    }
+  }
+
   async _reconcile(run, publish = true) {
     const m = run.db.meta(),
       open = run.db.intents()
@@ -1229,9 +1362,9 @@ export class Coordinator {
           run.db.abandonIntent(i.id, i.lease)
           continue
         }
-        if (m.mode !== 'active' || !publish) continue
+        if (m.mode !== 'active' || run.haltError || !publish) continue
         this._checkPolicy(run)
-        await git.publishCandidate(m.repo, m.ref, i.oldTip, i.candidateSha)
+        if (!await this._publish(run, m, i.oldTip, i.candidateSha)) return
         requireValue(run.db.finish(i.id, i.lease, i.candidateSha, complete), 'Cannot finish recovered publication')
         this._writeback(run, i.id)
       } else throw new Error('Unrecognized target tip during publication recovery: ' + i.id)
@@ -1245,7 +1378,8 @@ export class Coordinator {
   _runDiagnosis(run, now = Date.now()) {
     const m = run.db.meta()
     const verificationJobs = [run.integration, ...run.verifying.values()].filter(Boolean)
-    const rows = run.db.tickets()
+    const replacements = run.db.supersessions()
+    const rows = run.db.tickets().map(t => replacements.has(t.id) ? { ...t, status: 'INTEGRATED' } : t)
     const live = run.work.size ? run.db.workerLifecycles() : new Map()
     const alive = [...run.work].map(([id, job]) => ({
       id, at: live.get(id)?.lease === job.row?.lease ? live.get(id)?.lastActivityAt : undefined,
@@ -1273,6 +1407,9 @@ export class Coordinator {
     quietly(() => {
       const d = this._runDiagnosis(run)
       if (d?.wakeAt) this._later(run, d.wakeAt)
+      // The verifier sends its own actionable receipt. Do not announce
+      // the same terminal wait again as a generic whole-run blockage.
+      if (d?.kind === 'blocked' && d.roots.every(r => run.db.get(r.id)?.finalVerifier)) return
       const identity = diagnosticIdentity(d)
       if (identity && run.db.recordRunDiagnostic(hash(identity), diagnosticNotice(d))) this._drainOutbox(run)
     })
@@ -1312,13 +1449,15 @@ export class Coordinator {
     const checkCooldownAt =
       submitted.length && !verificationJobs.length && trainMode(m.manifest) && run.trainAt > now ? run.trainAt : 0
     // Final verification and the optional owner review gate still define completion.
-    const complete = m.mode !== 'cancelled' && run.db.allResolved() &&
-      (!endMode(m.manifest) || run.db.finalVerified(m.tipSha)) && (!runReview || runReview.state === 'approved')
+    const finalVerification = run.db.finalVerification()
+    const complete = !run.haltError && run.db.complete()
     return {
       runId: m.runId,
       ...(diagnosis?.kind ? { runDiagnosis: diagnosis } : {}),
       ...(artifacts.length ? { artifacts } : {}),
       ...(runReview ? { runReview } : {}),
+      reviewGate: Boolean(m.manifest.reviewGate),
+      ...(finalVerification && { finalVerification }),
       specId: m.manifest.specId,
       usage: run.db.usageSummary(),
       checkPool: this.checkPool.snapshot(),
@@ -1345,7 +1484,7 @@ export class Coordinator {
       rawMaxWorkers: run.limit,
       counts,
       cleanupPending: m.mode !== 'cancelled' && (run.cleaningTicket !== null ||
-        (this.autoCleanup && !this.stopping && complete && tickets.some((t) => !t.cleanup))),
+        (this.autoCleanup && !this.stopping && complete && tickets.some(needsCleanup))),
       cleanup: {
         cleaned: tickets.filter((t) => t.cleanup === 'cleaned').length,
         skipped: tickets.filter((t) => t.cleanup === 'skipped').length,
@@ -1388,6 +1527,7 @@ export class Coordinator {
           cleanupReason,
           source,
           files,
+          finalVerifier,
         } = t
         const livePhase =
           status === 'RUNNING'
@@ -1414,6 +1554,7 @@ export class Coordinator {
         )
         return {
           id,
+          ...(finalVerifier && { finalVerifier: true }),
           title,
           kind: kind ?? null,
           readOnly: isReadOnlyTicket(t),
@@ -1463,8 +1604,23 @@ export class Coordinator {
       pendingPublications: run.db.intents(),
     }
   }
+  async _validateDelivery(run) {
+    // A user can move the integration branch even after sign-off. Never
+    // present the old receipt as permission to merge a new branch head.
+    if (!run.haltError && run.db.allResolved()) await serial(run, async () => {
+      if (run.haltError || !run.db.allResolved() || run.db.meta().mode === 'cancelled') return
+      try {
+        this._checkLedger(run)
+        this._checkPolicy(run)
+        await this._trustedTip(run)
+      } catch (err) {
+        if (!err.ledger) this._holdQuietly(run, err)
+      }
+    })
+  }
   async status(q) {
     const run = await this._open(q)
+    await this._validateDelivery(run)
     this._wake(run)
     const now = Date.now()
     return { ...this._snapshot(run, now), timing: runTiming(run.db.events(), now), now }
@@ -1571,11 +1727,16 @@ export class Coordinator {
       this._checkLedger(run)
       this._checkPolicy(run)
       try {
+        const epoch = run.haltEpoch
+        await this._recoverDispatch(run, { resuming: true })
+        // A second failure from a still-active job requires its own recovery.
+        requireValue(epoch === run.haltEpoch, run.haltError)
         this._setMode(run, 'active')
+        run.haltError = ''
         await this._reconcile(run)
         await this._trustedTip(run)
+        requireValue(epoch === run.haltEpoch, run.haltError)
         rmSync(run.haltFile, { force: true })
-        run.haltError = ''
       } catch (err) {
         this._holdQuietly(run, err)
         throw err
@@ -1610,9 +1771,10 @@ export class Coordinator {
             cwd: t.path,
             runId: m.runId,
             ticketId: t.id,
-          })),
+          })) === true,
         'Cannot prove the old child stopped. Stop it and retry, or request isolated recovery to a NEW directory from the frozen base; old files are retained.',
       )
+      if (t.finalVerifier) this._rememberVerifierExit(run, t)
       // A stamped commit for the current attempt that is not the one already
       // tried (for example the captain's conflict merge) is submitted directly.
       let adopt
@@ -1624,12 +1786,13 @@ export class Coordinator {
           /* Unstamped work is a resume candidate, never a success receipt. */
         }
       }
-      if (adopt) {
+      const handoff = adopt && await this._recoverHandoff(run, t, adopt)
+      if (handoff) {
         requireValue(
-          run.db.move(t.id, t.lease, 'NEEDS_ATTENTION', 'SUBMITTED', {
-            sourceSha: adopt,
+          run.db.submitReceipt(t.id, t.lease, {
+            ...handoff, attempt: t.attempt, childId: t.childId, sourceSha: adopt,
             message: 'Recovered the original completion commit; integration checks remain required',
-          }),
+          }, { retry: true }),
           'Stale ticket',
         )
         await this._recordUndeclared(run, t, adopt)
@@ -1755,13 +1918,8 @@ export class Coordinator {
         const members = approvedMembers(run.db, approval)
         for (const t of tickets) {
           if (t.route) continue
-          const chosen = t.agent && members.get(t.agent)
-          if (!chosen) continue
-          const spec = t.agentSpec?.instructions ? { instructions: t.agentSpec.instructions } : {}
-          for (const field of ['provider', 'model', 'reasoningEffort'])
-            if (chosen.agentSpec?.[field]) spec[field] = chosen.agentSpec[field]
-          if (chosen.agentSpec?.fallbackModels?.length) spec.fallbackModels = chosen.agentSpec.fallbackModels
-          t.agentSpec = spec
+          const chosen = members.get(t.agent ?? '')
+          if (chosen) t.agentSpec = memberSpec(t.agentSpec, chosen)
         }
       }
       const checks = Object.freeze({ ...copyChecks({ tickets }, registry), ...run.checks })
@@ -1774,20 +1932,27 @@ export class Coordinator {
       // The ledger now holds this append; it is the new trusted state.
       const after = ledgerDigest(run.db)
       run.trust = { ...run.trust, plan: after.plan, approval: after.approval }
+      // The old scope can no longer earn a receipt. Release its lane/slot
+      // without ever assuming an unacknowledged launch has stopped.
+      if (run.integration?.final) run.integration.ctrl.abort()
+      for (const job of run.work.values()) {
+        if (job.row.finalVerifier && job.handle && !job.stopRequested) job.ctrl.abort()
+      }
     })
+    await this._validateDelivery(run)
     this._wake(run)
     return this._snapshot(run)
   }
 
   // Due once every ticket is integrated and the completion notice reached the captain.
   _cleanupDue(run, rows) {
-    if (!this.autoCleanup || !rows.length || !run.db.allResolved()) return false
-    if (!rows.some((t) => t.status === 'INTEGRATED' && !t.cleanup) || run.db.pendingNotifications().length) return false
+    if (!this.autoCleanup || !rows.length || run.haltError || !run.db.complete()) return false
+    if (!rows.some(needsCleanup) || run.db.pendingNotifications().length) return false
     const m = run.db.meta()
     const review = run.db.reviewStatus()
     if (m.manifest.reviewGate && review?.state !== 'approved') return false
     return run.db.events().some((e) => e.type === 'run_completed' &&
-      e.details?.landedSha === m.tipSha && (!review || e.details?.reviewKey === review.key))
+      e.details?.landedSha === m.tipSha && (!e.details.key || e.details.key === run.db.candidateKey()) && (!review || e.details?.reviewKey === review.key))
   }
 
   // Only the ledger's own path and branch of an INTEGRATED ticket in a run
@@ -1796,6 +1961,7 @@ export class Coordinator {
     const m = run.db.meta()
     const results = []
     for (const t of run.db.tickets()) {
+      if (t.finalVerifier) continue // Detached, released by the verified attempt.
       if (m.mode === 'cancelled') {
         results.push({ id: t.id, status: 'skipped', reason: 'run cancelled' })
         continue
@@ -2049,6 +2215,7 @@ export class Coordinator {
       this._checkLedger(run)
       this._checkPolicy(run)
       await this._trustedTip(run)
+      requireValue(!run.haltError, 'Resolve the run hold before reviewing')
       run.db.recordRunReview(candidateKey, verdict, findings)
     })
     this._wake(run)
@@ -2098,10 +2265,47 @@ export class Coordinator {
         }
       })
   }
+  // Check once before calling the transport and again immediately before
+  // the host enqueues the message (it may have awaited session I/O).
+  _noticeCurrent(run, event) {
+    return serial(run, async () => {
+      const m = run.db.meta(), d = event.details
+      if (this.stopping || run.haltError || m.mode !== 'active') return false
+      if (event.type === 'run_review_pending') {
+        const review = run.db.reviewStatus()
+        if (review?.state !== 'pending' || review.key !== d.key) return false
+      } else if (event.type === 'run_completed') {
+        if (d.landedSha !== m.tipSha || (d.key && d.key !== run.db.candidateKey()) ||
+            d.reviewKey !== run.db.reviewStatus()?.key || !run.db.complete()) return false
+      } else if (event.type === 'final_verify_running' || event.type === 'final_verify_bisecting') {
+        const job = run.integration
+        if (!job?.final || job.ctrl.signal.aborted || d.tipSha !== m.tipSha || d.key !== job.key ||
+            d.key !== run.db.candidateKey() || run.db.finalChecksSettled(m.tipSha) ||
+            (event.type === 'final_verify_bisecting') !== Boolean(job.bisecting)) return false
+      } else if (event.type === 'needs_attention') {
+        const ticket = run.db.get(event.ticketId)
+        if (ticket?.status !== 'NEEDS_ATTENTION' || ticket.attempt !== event.attempt ||
+            ticket.lease !== d.lease) return false
+      } else if (event.type === 'final_verifier_receipt') {
+        const ticket = run.db.get(event.ticketId)
+        if (d.key !== run.db.candidateKey() || ticket?.status !== 'NEEDS_ATTENTION' ||
+            ticket.lease !== d.lease || ticket.attempt !== d.attempt) return false
+      }
+      try {
+        this._checkLedger(run)
+        this._checkPolicy(run)
+        await this._trustedTip(run)
+        return !this.stopping && !run.haltError
+      } catch (err) {
+        if (!err.ledger) this._holdQuietly(run, err)
+        return false
+      }
+    })
+  }
+
   _drainOutbox(run) {
     if (run.notifier || !run.db.pendingNotifications().length) return
     run.notifier = (async () => {
-      const m = run.db.meta()
       let delivered = false
       for (const e of run.db.pendingNotifications()) {
         if (this.stopping) break
@@ -2115,12 +2319,24 @@ export class Coordinator {
             continue
           }
         }
+        const current = ['run_completed', 'run_review_pending', 'final_verifier_receipt',
+          'final_verify_running', 'final_verify_bisecting'].includes(e.type) ||
+          (e.type === 'needs_attention' && run.db.get(e.ticketId)?.finalVerifier)
+          ? () => this._noticeCurrent(run, e) : null
+        if (current && !await current()) {
+          if (this.stopping) break
+          // A paused candidate may still be valid after resume. Do not let
+          // its notification block the durable diagnostic that explains why.
+          if (!run.haltError && run.db.meta().mode !== 'paused') run.db.ackNotification(e.eventId)
+          continue
+        }
+        const m = run.db.meta()
         let review = ''
         if (e.type === 'run_completed' && this.reviewOnComplete && !m.manifest.reviewGate) {
           const first = run.db.events().find((x) => x.type === 'run_completed')
           review = reviewText(m, first?.id === e.eventId)
         }
-        if (!(await this.notify({ parentId: m.parentId, eventId: e.eventId, text: eventText(m, e, review) }))) break
+        if (!(await this.notify({ parentId: m.parentId, eventId: e.eventId, text: eventText(m, e, review), ...(current && { current }) }))) break
         run.db.ackNotification(e.eventId)
         delivered = true
       }
@@ -2166,33 +2382,43 @@ export class Coordinator {
     this._drainMailbox(run)
     this._drainOutbox(run)
     this._checkLedger(run)
-    const m = run.db.meta()
+    let m = run.db.meta()
     // An in-memory halt (for example after a failed ledger write) must not
     // keep advancing work. Housekeeping above still runs, as it does for a
     // held run whose mode is no longer active.
     if (m.mode !== 'active' || run.haltError) return
-    if (run.db.intents().length) await this._reconcile(run)
+    if (run.db.intents().length) {
+      await this._reconcile(run)
+      m = run.db.meta()
+    }
+    if (this.stopping || run.haltError) return
     const rows = run.db.tickets(),
       byId = new Map(rows.map((t) => [t.id, t]))
     // Restart, resume and a landed fix all reach this same test, so the final
     // check runs again for every integrated tip it has not passed at.
-    if (
-      endMode(m.manifest) &&
-      rows.length &&
-      run.db.allResolved() &&
-      !run.db.finalVerified(m.tipSha)
-    ) {
+    const productsReady = finalStage(m.manifest) && rows.length && run.db.productsResolved()
+    if (productsReady && !run.db.finalChecksSettled(m.tipSha)) {
       if (run.integration) return
       this._checkPolicy(run)
       const tip = await this._trustedTip(run)
+      if (this.stopping || run.haltError) return
+      const key = run.db.candidateKey()
+      if (!usedChecks(rows).length) {
+        // No subprocess, no checkout, and (notably) no "checks passed" event.
+        run.db.completeRun(tip, { checks: [], key })
+        this._wake(run)
+        return
+      }
       const phase = { stage: 'final', startedAt: Date.now(), checkTimeoutMs: this.checkTimeoutMs, failed: [] }
-      const job = { id: null, final: true, phase, ctrl: new AbortController() }
+      const job = { id: null, final: true, phase, key, ctrl: new AbortController() }
       run.integration = job
       job.promise = this._finalVerify(run, tip, job)
         .catch((err) => {
           // Cancel and shutdown stop the check; a held ledger already says why.
           if (job.ctrl.signal.aborted || this.stopping || err.ledger) return
-          return serial(run, () => this._hold(run, err))
+          return serial(run, () => {
+            if (run.db.candidateKey() === key && !run.haltError) this._hold(run, err)
+          })
         })
         .finally(() => {
           run.integration = null
@@ -2231,7 +2457,9 @@ export class Coordinator {
       ? queue[0]
       : rows.find((t) => t.status === 'SUBMITTED' && (!worker || resultOf(t)?.ok === true))
     const ready = rows.filter(
-      (t) => t.status === 'PENDING' && t.dependsOn.every((d) => byId.get(d)?.status === 'INTEGRATED'),
+      (t) => t.status === 'PENDING' && !run.work.has(t.id) && (t.finalVerifier
+        ? productsReady && !run.integration && run.db.finalChecksSettled(m.tipSha)
+        : t.dependsOn.every((d) => byId.get(d)?.status === 'INTEGRATED')),
     )
     if (!submitted && !ready.length && !unverified.length && !rejected.length) return
     this._checkPolicy(run)
@@ -2343,7 +2571,7 @@ export class Coordinator {
         .catch((err) => this._holdQuietly(run, err))
     }
     for (const old of ready) {
-      if (this.stopping || this._sessionActive(run.parentId) >= this.maxWorkers || run.work.size >= this._effectiveLimit(run)) break
+      if (this.stopping || run.haltError || this._sessionActive(run.parentId) >= this.maxWorkers || run.work.size >= this._effectiveLimit(run)) break
       // A full preset holds back only its own tickets in this session; later ready tickets may still start.
       if (this._presetFull(run.parentId, old.agent)) continue
       const wait = Math.max(old.retryAt ?? 0, run.capacityUntil, this._hostCapacityUntil(run.parentId))
@@ -2352,23 +2580,27 @@ export class Coordinator {
         continue
       }
       tip ??= await this._trustedTip(run)
-      const base = old.baseSha ?? tip
+      const base = old.finalVerifier ? tip : old.baseSha ?? tip
       for (const dep of old.dependsOn) {
+        if (old.finalVerifier && run.db.supersessions().has(dep)) continue
         requireValue(
           await git.isAncestor(m.repo, byId.get(dep).landedSha, base),
           'Frozen base misses accepted dependency ' + dep,
         )
       }
-      const readOnly = isReadOnlyTicket(old)
+      const isFinal = Boolean(old.finalVerifier)
+      const readOnly = !isFinal && isReadOnlyTicket(old)
       const isolatedSuffix = old.attempt > 0 && !old.path ? '-r' + (old.attempt + 1) : ''
       const key = keyOf(old.id) + isolatedSuffix,
         childId = randomUUID()
-      const claimPath = readOnly
-        ? join(run.root, 'probes', 'ro-' + keyOf(old.id) + (old.attempt > 0 ? '-a' + (old.attempt + 1) : ''))
-        : (old.path ?? join(run.root, 'tickets', key))
-      const claimBranch = readOnly ? null : (old.branch ?? 'ticket/' + m.runId + '/' + key)
+      const claimPath = isFinal
+        ? join(run.root, 'verifiers', childId)
+        : readOnly
+          ? join(run.root, 'probes', 'ro-' + keyOf(old.id) + (old.attempt > 0 ? '-a' + (old.attempt + 1) : ''))
+          : (old.path ?? join(run.root, 'tickets', key))
+      const claimBranch = isFinal || readOnly ? null : (old.branch ?? 'ticket/' + m.runId + '/' + key)
       const effectiveLimit = this._effectiveLimit(run)
-      if (this.stopping || this._sessionActive(run.parentId) >= this.maxWorkers || run.work.size >= effectiveLimit) break
+      if (this.stopping || run.haltError || this._sessionActive(run.parentId) >= this.maxWorkers || run.work.size >= effectiveLimit) break
       if (this._presetFull(run.parentId, old.agent)) continue
       const row = run.db.claim(old.id, {
         dispatchVersion: 1,
@@ -2382,11 +2614,14 @@ export class Coordinator {
       let interrupt
       const interrupted = new Promise((resolve) => { interrupt = () => resolve(workerStopped) })
       const job = { row, interrupt, interrupted, ctrl: new AbortController(), handle: null, quiet: false, phase: { stage: 'worktree' } }
+      if (row.finalVerifier) job.key = run.db.candidateKey()
       job.ctrl.signal.addEventListener('abort', interrupt, { once: true })
       run.work.set(row.id, job)
       this._incActive(run.parentId, row.agent)
       job.promise = this._execute(run, { ...row, message: old.message }, job)
         .catch((err) => this._failed(run, row, job, err))
+        // Halt before releasing capacity: a wake must not race an orphaned claim.
+        .catch((err) => this._holdQuietly(run, err))
         .finally(() => {
           this._decActive(run.parentId, row.agent)
           run.work.delete(row.id)
@@ -2401,8 +2636,10 @@ export class Coordinator {
 
   async _execute(run, row, job) {
     const m = run.db.meta()
-    const readOnly = isReadOnlyTicket(row)
+    const isFinal = Boolean(row.finalVerifier)
+    const readOnly = !isFinal && isReadOnlyTicket(row)
     const resume =
+      !isFinal &&
       !readOnly &&
       row.attempt > 1 &&
       ((await exists(row.path)) || (await git.localRefExists(m.repo, 'refs/heads/' + row.branch)))
@@ -2410,17 +2647,21 @@ export class Coordinator {
     let probeCreated = false
     let probeReleased = false
     try {
-      let head
-      if (readOnly) {
+      let head = row.baseSha
+      if (isFinal) {
+        await git.addProbe(m.repo, row.path, row.baseSha)
+        job.hasProbe = true
+      } else if (readOnly) {
         await git.addProbe(m.repo, row.path, row.baseSha)
         probeCreated = true
-        head = row.baseSha
       } else {
         await git.prepareWorktree(m.repo, row.path, row.branch, row.baseSha, { resume })
-        ;({ head } = await git.inspectWorktree(m.repo, row.path, row.branch, row.baseSha, { resume }))
+        head = (await git.inspectWorktree(m.repo, row.path, row.branch, row.baseSha, { resume })).head
       }
       const upstream = {}
+      const superseded = row.finalVerifier ? run.db.supersessions() : null
       for (const dep of row.dependsOn) {
+        if (superseded?.has(dep)) continue
         const parent = run.db.get(dep)
         requireValue(
           parent.status === 'INTEGRATED' && (await git.isAncestor(m.repo, parent.landedSha, head)),
@@ -2447,7 +2688,7 @@ export class Coordinator {
       const dispatch = dispatchIdentity(m.runId, row)
       requireValue(run.db.recordDispatch(row.id, dispatch, 'workspace_ready'), 'Stale dispatch before activation')
       job.phase = { stage: 'launch' }
-      const inbox = row.produces?.length ? await prepareArtifactInbox(dirname(run.file), row) : null
+      const inbox = !isFinal && row.produces?.length ? await prepareArtifactInbox(dirname(run.file), row) : null
       const allArtifacts = run.db.integratedArtifacts()
       const inputs = row.consumes?.length
         ? allArtifacts.filter((a) => row.dependsOn.includes(a.ticketId) && row.consumes.includes(a.name))
@@ -2472,13 +2713,19 @@ export class Coordinator {
           : ''
       job.ctrl.signal.throwIfAborted()
       requireValue(!run.db.budgetStatus(m.manifest.budget)?.overcommitted, 'Budget changed before launch; reconcile this reservation before retrying')
+      requireValue(!run.haltError, 'Run halted before launch')
+      if (row.finalVerifier) requireValue(job.key === run.db.candidateKey(), 'Candidate changed before verification')
       requireValue(run.db.recordDispatch(row.id, dispatch, 'launch_requested'), 'Stale dispatch before activation')
       launching = true
       const launchingTask = Promise.resolve().then(() => this.launch({
         parentId: m.parentId,
         childId: row.childId,
         cwd: row.path,
-        prompt: specPrompt(m, row, upstream, handoffs, evidence, diffContext),
+        ...(isFinal && { finalVerifier: true }),
+        prompt: isFinal
+          ? verifierPrompt(m, row, rows, handoffs, evidence,
+            join(m.repo.root, '.scratch', m.manifest.specId, 'acceptance', m.runId, row.id, String(row.attempt)))
+          : specPrompt(m, row, upstream, handoffs, evidence, diffContext),
         agentOptions: agentOptions(row),
         onUsage: (details) => !this.stopping && run.db.recordUsage(dispatch, details),
         onRoute: (details) => !this.stopping && run.db.recordModelRoute(row.id, {
@@ -2511,6 +2758,7 @@ export class Coordinator {
         // Keep its rejection observed throughout exact-handle cleanup.
         completion.catch(() => {})
         run.db.recordDispatch(row.id, dispatch, 'acknowledged', handle.messageId ?? null)
+        if (row.finalVerifier && job.key !== run.db.candidateKey()) job.ctrl.abort()
         job.phase = { stage: 'agent' }
         this._wake(run)
         if (job.ctrl.signal.aborted) await this._disposeWorker(run, row, job, handle)
@@ -2523,6 +2771,28 @@ export class Coordinator {
       }
       job.ctrl.signal.throwIfAborted()
       requireValue(result?.ok, 'Worker ended without success: ' + String(result?.detail ?? 'unknown'))
+      if (isFinal) {
+        // releaseProbe validates the detached HEAD, index and tracked content.
+        // It may retain ordinary local logs, but a changed tree is not evidence.
+        job.hasProbe = false
+        await git.releaseProbe(m.repo, row.path, row.baseSha).catch(err => {
+          this._releaseKept(run, 'probe', row.path, err)
+          if (err instanceof git.CheckIntegrityError) throw err
+        })
+        let accepted = false
+        await serial(run, async () => {
+          job.ctrl.signal.throwIfAborted()
+          this._checkLedger(run)
+          this._checkPolicy(run)
+          try { await this._trustedTip(run) }
+          catch (err) { this._holdQuietly(run, err); throw err }
+          job.ctrl.signal.throwIfAborted()
+          requireValue(!run.haltError && !this.stopping, 'Run held during verification')
+          accepted = run.db.submitVerification(dispatch, job.key, result)
+        })
+        if (accepted && run.db.get(row.id).status === 'INTEGRATED') this._writeback(run, row.id)
+        return
+      }
       if (readOnly) {
         const artifacts = row.produces?.length
           ? await collectArtifacts(dirname(run.file), row, result.detail, result.detailTruncated)
@@ -2537,7 +2807,7 @@ export class Coordinator {
           this._releaseKept(run, 'probe', row.path, err)
           throw new Error('Read-only checkout was modified or left local files: ' + message(err), { cause: err })
         }
-        const complete = !endMode(m.manifest) || run.db.finalVerified(m.tipSha)
+        const complete = !endMode(m.manifest) || run.db.finalChecksSettled(m.tipSha)
         requireValue(
           run.db.completeReadOnly(row.id, row.lease, {
             attempt: row.attempt,
@@ -2554,6 +2824,8 @@ export class Coordinator {
         run.db.recordCleanup(row.id, 'cleaned', null)
       } else {
         const sourceSha = await stampedSource(m, row)
+        if (row.produces?.length)
+          requireValue(run.db.stageHandoff(row, sourceSha, result), 'Stale worker handoff')
         const artifacts = await collectArtifacts(dirname(run.file), row, result.detail, result.detailTruncated)
         job.ctrl.signal.throwIfAborted()
         if (run.db.meta().mode === 'cancelled') throw new Error('Run cancelled')
@@ -2579,7 +2851,13 @@ export class Coordinator {
       if (readOnly && probeCreated && !probeReleased) {
         await git.releaseProbe(m.repo, row.path, row.baseSha).catch((err) => this._releaseKept(run, 'probe', row.path, err))
       }
-      if (job.quiet) run.safeChildren.add(row.childId)
+      if (job.quiet && job.hasProbe) {
+        await git.releaseProbe(m.repo, row.path, row.baseSha).catch((err) => this._releaseKept(run, 'probe', row.path, err))
+      }
+      if (job.quiet) {
+        run.safeChildren.add(row.childId)
+        if (!job.handle) this._rememberVerifierExit(run, row)
+      }
       if (job.stopRequested && job.quiet) this._stopEvidence(run, row, { confirmed: true })
     }
   }
@@ -2587,30 +2865,23 @@ export class Coordinator {
   /**
    * Who works an automatic fix ticket: the repair preset when the profile has
    * it, keeping the route the user chose for that preset in this run if any
-   * ticket already used it; otherwise the culprit's own preset, as before.
-   * @returns { agent, spec } or null for the default worker.
+   * ticket already used it; otherwise the approved default for the culprit's
+   * role (including the unnamed member), not its one-off ticket override.
    */
   _repairOwner(run, culprit) {
-    const fallback = culprit.agent ? { agent: culprit.agent, spec: culprit.agentSpec ?? {} } : null
-    if (!this.agents || !Object.hasOwn(this.agents, repairAgent)) return fallback
-    let spec
-    try {
-      spec = agentSpec(this.agents, repairAgent)
-    } catch {
-      // A malformed repair preset must not stop the repair; keep the old owner.
-      return fallback
-    }
-    // Use the approved debugger default, never a one-off ticket override.
-    const chosen = approvedMembers(run.db).get(repairAgent)
-    if (chosen) {
-      for (const field of ['provider', 'model', 'reasoningEffort']) {
-        if (chosen.agentSpec?.[field]) spec[field] = chosen.agentSpec[field]
-        else delete spec[field]
+    const members = approvedMembers(run.db)
+    if (this.agents && Object.hasOwn(this.agents, repairAgent)) {
+      let role
+      try {
+        role = agentSpec(this.agents, repairAgent)
+      } catch {
+        // A malformed repair preset must not stop the repair.
       }
-      if (chosen.agentSpec?.fallbackModels?.length) spec.fallbackModels = chosen.agentSpec.fallbackModels
-      else delete spec.fallbackModels
+      if (role) return { agent: repairAgent, spec: memberSpec(role, members.get(repairAgent)) }
     }
-    return { agent: repairAgent, spec }
+    const agent = culprit.agent ?? ''
+    const spec = memberSpec(culprit.agentSpec, members.get(agent))
+    return agent || Object.keys(spec).length ? { agent, spec } : null
   }
 
   // Compare a submitted commit's own changes with the files its ticket declared.
@@ -2636,6 +2907,8 @@ export class Coordinator {
       run.db.move(row.id, row.lease, 'RUNNING', job.quiet ? 'CANCELLED' : 'NEEDS_ATTENTION', patch)
       return
     }
+    if (row.finalVerifier && job.quiet &&
+        run.db.retireStaleVerification(dispatchIdentity(m.runId, row), job.key)) return
     if (!this.stopping && job.quiet && job.atCapacity) {
       const until = Date.now() + 1000
       run.capacityUntil = until
@@ -2649,10 +2922,16 @@ export class Coordinator {
     if (!this.stopping && job.quiet && transient.test(String(err.code) + ' ' + note)) {
       // A lost acknowledgement may follow an already committed worker result.
       let sourceSha
-      if (!isReadOnlyTicket(row)) {
+      if (!isReadOnlyTicket(row) && !row.finalVerifier) {
         try {
           sourceSha = await stampedSource(m, row)
         } catch {}
+        // A producer with a stamped commit needs the original registration
+        // and inbox checked by dag_retry, not a transport-only receipt.
+        if (sourceSha && row.produces?.length) {
+          run.db.move(row.id, row.lease, 'RUNNING', 'NEEDS_ATTENTION', patch)
+          return
+        }
       }
       if (
         sourceSha &&
@@ -2768,7 +3047,7 @@ export class Coordinator {
       }
       const runIds = await this._selectChecks(run, row.id, 'lane', checkIds, tip, candidate)
       const commands = runIds.flatMap((id) => run.checks[id].map((argv) => ({ id, argv })))
-      const options = { signal: job.ctrl.signal, timeoutMs: this.checkTimeoutMs }
+      const options = { signal: job.ctrl.signal, timeoutMs: this.checkTimeoutMs, repo: m.repo, sha: candidate, kind: 'candidate' }
       run.db.recordVerifyStart(row.id, runIds)
       for (const [index, { id, argv }] of commands.entries()) {
         job.phase = { stage: 'verify', checkId: id, index: index + 1, total: commands.length }
@@ -2782,9 +3061,9 @@ export class Coordinator {
         }
       }
       job.phase = { stage: 'publish' }
-      await git.assertCandidate(m.repo, candidatePath, candidate)
+      await git.assertCheckedTree(m.repo, candidatePath, candidate, 'candidate')
       await serial(run, async () => {
-        if (this.stopping || run.db.meta().mode !== 'active') return
+        if (this.stopping || run.haltError || run.db.meta().mode !== 'active') return
         const t = run.db.get(row.id)
         if (t.status !== 'SUBMITTED' || t.lease !== row.lease || t.sourceSha !== row.sourceSha) return
         this._checkLedger(run)
@@ -2799,12 +3078,13 @@ export class Coordinator {
           )
         }
         await git.assertMergeParents(m.repo, candidate, tip, row.sourceSha)
+        if (this.stopping || run.haltError) return
         requireValue(
           run.db.intent(row.id, row.lease, { oldTip: tip, sourceSha: row.sourceSha, candidateSha: candidate }),
           'Could not record publication intent',
         )
         try {
-          await git.publishCandidate(m.repo, m.ref, tip, candidate)
+          if (!await this._publish(run, m, tip, candidate)) return
           requireValue(
             run.db.finish(row.id, row.lease, candidate, { complete: !end }),
             'Ledger did not accept published candidate',
@@ -2831,15 +3111,29 @@ export class Coordinator {
     const path = join(run.root, 'probes', sha.slice(0, 12) + '-' + randomUUID().slice(0, 8))
     await git.addProbe(m.repo, path, sha)
     try {
-      return await this._checksIn(run, job, path, checkIds, stage, phase, ticketId)
+      return await this._checksIn(run, job, { path, sha, kind: 'probe' }, checkIds, stage, phase, ticketId)
     } finally {
       // A probe the checks left local files in stays for inspection, and the ledger says so.
-      await git.releaseProbe(m.repo, path, sha).catch((err) => this._releaseKept(run, 'probe', path, err))
+      await git.releaseProbe(m.repo, path, sha).catch((err) => {
+        this._releaseKept(run, 'probe', path, err)
+        // A late change to the tested revision is not merely a cleanup warning.
+        if (err instanceof git.CheckIntegrityError) throw err
+      })
     }
   }
 
   _runChecks(job, path, commands, options, onStart) {
-    return this.checkPool.run(() => git.runChecks(path, commands, options), {
+    return this.checkPool.run(async () => {
+      // A check ID can contain several commands. Do not let a later command
+      // pass against (or restore) a test copy modified by an earlier one.
+      for (const argv of commands) {
+        try {
+          await git.runChecks(path, [argv], options)
+        } finally {
+          if (!options.signal.aborted) await git.assertCheckedTree(options.repo, path, options.sha, options.kind)
+        }
+      }
+    }, {
       signal: options.signal,
       onQueue: () => { job.phase.queuedForCheck = true },
       onStart: () => {
@@ -2850,7 +3144,8 @@ export class Coordinator {
   }
 
   // Run checkIds in an existing checkout, one check_finished per ID; a failure is collected, an abort thrown.
-  async _checksIn(run, job, path, checkIds, stage, phase = {}, ticketId = null) {
+  async _checksIn(run, job, { path, sha, kind }, checkIds, stage, phase = {}, ticketId = null) {
+    const options = { signal: job.ctrl.signal, timeoutMs: this.checkTimeoutMs, repo: run.db.meta().repo, sha, kind }
     const failed = [],
       output = {}
     for (const [index, id] of checkIds.entries()) {
@@ -2863,13 +3158,13 @@ export class Coordinator {
       }
       let ok = false
       try {
-        await this._runChecks(job, path, run.checks[id], { signal: job.ctrl.signal, timeoutMs: this.checkTimeoutMs }, () => {
+        await this._runChecks(job, path, run.checks[id], options, () => {
           began = Date.now()
           if (stage === 'final' || stage === 'bisect') job.phase.startedAt = began
         })
         ok = true
       } catch (err) {
-        if (job.ctrl.signal.aborted) throw err
+        if (job.ctrl.signal.aborted || err instanceof git.CheckIntegrityError) throw err
         failed.push(id)
         if (stage === 'final') job.phase = { ...job.phase, failed: [...failed] }
         output[id] = message(err).slice(-3000)
@@ -2926,10 +3221,12 @@ export class Coordinator {
           checks: runIds,
         })
         for (const t of landing) run.db.recordVerifyStart(t.id, runIds)
-        const { failed, output } = await this._checksIn(run, job, path, runIds, 'train')
+        const trainChecks = (ids, phase) =>
+          this._checksIn(run, job, { path, sha: at, kind: 'candidate' }, ids, 'train', phase)
+        let { failed, output } = await trainChecks(runIds)
         if (!failed.length) {
           // As in the each lane: the checks must not have moved or dirtied the checkout they passed in.
-          await git.assertCandidate(m.repo, path, last)
+          await git.assertCheckedTree(m.repo, path, last, 'candidate')
           published = await this._publishTrain(run, job, tip, merges, landing)
           run.db.recordTrain('train_passed', 'Merge train passed at ' + last, {
             tipSha: tip,
@@ -2937,22 +3234,36 @@ export class Coordinator {
             tickets: published,
           })
         } else {
-          // First failing merge: M(hi). The tip passed before this train; Mn is known to fail.
-          let lo = -1,
-            hi = merges.length - 1
-          for (let step = 1; hi - lo > 1; step++) {
-            const mid = Math.floor((lo + hi) / 2)
-            const used = new Set(usedChecks([...landing.slice(0, mid + 1), ...integrated]))
-            const ids = failed.filter((id) => used.has(id))
-            let ok = true
-            if (ids.length) {
-              // Bisect in the train checkout itself: no further git worktree add.
-              at = await git.switchCandidate(m.repo, path, at, merges[mid].sha)
-              ok = !(await this._checksIn(run, job, path, ids, 'train', { bisect: true, step })).failed.length
+          // Bisection only locates a *possible* passing prefix. A check that
+          // passed on A+B may still fail on A alone, or have been filtered out.
+          let hi = merges.length - 1
+          let step = 0
+          while (hi > 0) {
+            let lo = -1
+            while (hi - lo > 1) {
+              const mid = Math.floor((lo + hi) / 2)
+              const used = new Set(usedChecks([...landing.slice(0, mid + 1), ...integrated]))
+              const ids = failed.filter((id) => used.has(id))
+              let ok = true
+              if (ids.length) {
+                at = await git.switchCandidate(m.repo, path, at, merges[mid].sha)
+                ok = !(await trainChecks(ids, { bisect: true, step: ++step })).failed.length
+              }
+              run.db.recordTrain('train_bisect_step', merges[mid].sha + (ok ? ' passes' : ' fails'), { sha: merges[mid].sha, ok, checks: ids })
+              if (ok) lo = mid
+              else hi = mid
             }
-            run.db.recordTrain('train_bisect_step', merges[mid].sha + (ok ? ' passes' : ' fails'), { sha: merges[mid].sha, ok, checks: ids })
-            if (ok) lo = mid
-            else hi = mid
+            if (hi === 0) break
+            // Certify this exact prefix in a fresh checkout, without outputs
+            // from later cars. A new failure narrows the search strictly.
+            const sha = merges[hi - 1].sha
+            const prefix = usedChecks([...landing.slice(0, hi), ...integrated])
+            const ids = await this._selectChecks(run, null, 'train', prefix, tip, sha)
+            const result = await this._probeChecks(run, job, sha, ids, 'train', { bisect: true, step: ++step })
+            if (!result.failed.length) break
+            failed = result.failed
+            output = result.output
+            hi--
           }
           const culprit = landing[hi]
           published = await this._publishTrain(run, job, tip, merges.slice(0, hi), landing.slice(0, hi))
@@ -3027,7 +3338,7 @@ export class Coordinator {
       const row = landing[i]
       job.phase = { stage: 'publish', index: i + 1, total: merges.length }
       const ok = await serial(run, async () => {
-        if (this.stopping || run.db.meta().mode !== 'active') return false
+        if (this.stopping || run.haltError || run.db.meta().mode !== 'active') return false
         const t = run.db.get(row.id)
         if (t.status !== 'SUBMITTED' || t.lease !== row.lease || t.sourceSha !== row.sourceSha) return false
         this._checkLedger(run)
@@ -3049,12 +3360,13 @@ export class Coordinator {
           return false
         }
         await git.assertMergeParents(m.repo, x.sha, prev, row.sourceSha)
+        if (this.stopping || run.haltError) return false
         requireValue(
           run.db.intent(row.id, row.lease, { oldTip: prev, sourceSha: row.sourceSha, candidateSha: x.sha }),
           'Could not record publication intent',
         )
         try {
-          await git.publishCandidate(m.repo, m.ref, prev, x.sha)
+          if (!await this._publish(run, m, prev, x.sha)) return false
           requireValue(run.db.finish(row.id, row.lease, x.sha), 'Ledger did not accept published candidate')
         } catch (err) {
           this._hold(run, err)
@@ -3136,14 +3448,22 @@ export class Coordinator {
    * captain. Past maxFinalRepairs, or when no merge can be blamed, the run is held.
    */
   async _finalVerify(run, tip, job) {
-    await serial(run, () => this._checkLedger(run))
     const { signal } = job.ctrl
-    if (this.stopping || signal.aborted) return
+    const live = () => !this.stopping && !signal.aborted && !run.haltError &&
+      run.integration === job && run.db.meta().mode === 'active' &&
+      run.db.candidateKey() === job.key && run.db.productsResolved()
+    const current = async () => {
+      if (!live()) return false
+      this._checkLedger(run)
+      this._checkPolicy(run)
+      requireValue((await this._trustedTip(run)) === tip, 'Integration tip moved during the final checks')
+      return live()
+    }
+    if (!await serial(run, current)) return
     const m = run.db.meta()
     const tickets = run.db.tickets()
     const checkIds = usedChecks(tickets)
     run.db.recordFinal('final_verify_started', 'Final checks started at ' + tip, { tipSha: tip, checks: checkIds })
-    const live = () => !this.stopping && !signal.aborted && run.integration === job
     let noticeTimer
     const clearNotice = () => {
       clearTimeout(noticeTimer)
@@ -3153,17 +3473,17 @@ export class Coordinator {
     let result
     try {
       const delay = this.finalVerifyNoticeDelayMs
-      if (delay > 0 && !run.db.hasFinalEvent('final_verify_running', tip)) {
+      if (delay > 0 && !run.db.hasFinalEvent('final_verify_running', tip, job.key)) {
         const notifyRunning = () => {
           serial(run, () => {
             if (noticeTimer === undefined || !live() || run.db.meta()?.mode !== 'active') return
-            if (run.db.hasFinalEvent('final_verify_running', tip)) return
+            if (run.db.hasFinalEvent('final_verify_running', tip, job.key)) return
             const { checkId = null, index = 0, total = checkIds.length, failed } = job.phase
             const current = checkId ? ': ' + checkId + ' (' + index + '/' + total + ')' : ''
             run.db.recordFinal(
               'final_verify_running',
-              'All tickets are integrated at ' + tip + '. Running final full verification' + current + '.',
-              { tipSha: tip, checks: checkIds, checkId, index, total, failed },
+              'All implementation tickets are integrated at ' + tip + '. Running final full verification' + current + '.',
+              { tipSha: tip, key: job.key, checks: checkIds, checkId, index, total, failed },
               { notify: true },
             )
             this._drainOutbox(run)
@@ -3187,35 +3507,40 @@ export class Coordinator {
     }
     const { failed, output } = result
     if (!failed.length) {
-      await serial(run, () => {
-        if (this.stopping || run.db.meta().mode !== 'active') return
-        this._checkLedger(run)
-        run.db.completeRun(tip, { checks: checkIds })
+      await serial(run, async () => {
+        if (await current()) run.db.completeRun(tip, { checks: checkIds, key: job.key })
       })
       return
     }
-    await serial(run, () => {
-      if (!live() || run.db.meta()?.mode !== 'active' || run.db.hasFinalEvent('final_verify_bisecting', tip)) return
+    const products = tickets.filter(t => !t.finalVerifier && t.status === 'INTEGRATED')
+    const owned = new Set(products.flatMap(t => t.verify))
+    // A command declared only by a verifier has no first owning merge.
+    // An empty midpoint is not evidence that the last merge caused it.
+    const unassigned = failed.filter(id => !owned.has(id))
+    if (!unassigned.length) await serial(run, async () => {
+      if (!await current()) return
+      job.bisecting = true
+      if (run.db.hasFinalEvent('final_verify_bisecting', tip, job.key)) return
       run.db.recordFinal(
         'final_verify_bisecting',
         'Final full verification failed at ' + tip + ': ' + failed.join(', ') + '. Automatically bisecting to locate the failing ticket.',
-        { tipSha: tip, failed },
+        { tipSha: tip, key: job.key, failed },
         { notify: true },
       )
       this._drainOutbox(run)
     })
     if (!live()) return
-    const culprit = await this._bisect(run, job, tip, failed, tickets)
+    const culprit = unassigned.length ? null : await this._bisect(run, job, tip, failed, products)
     await serial(run, async () => {
-      if (this.stopping || run.db.meta().mode !== 'active') return
-      this._checkLedger(run)
-      requireValue((await this._trustedTip(run)) === tip, 'Integration tip moved during the final checks')
+      if (!await current()) return
       const tails = failed.map((id) => id + ':\n' + output[id]).join('\n\n').slice(-3000)
-      const limit = maxFinalRepairsOf(m.manifest)
+      const limit = endMode(m.manifest) ? maxFinalRepairsOf(m.manifest) : 0
       const used = run.db.finalRepairs()
       const details = { tipSha: tip, failed, culprit: culprit?.id ?? null, culpritSha: culprit?.landedSha ?? null }
       if (!culprit || used >= limit) {
-        const why = !culprit
+        const why = unassigned.length
+          ? 'no implementation ticket owns these final checks: ' + unassigned.join(', ')
+          : !culprit
           ? 'no integrated merge could be blamed (the failure may be flaky or need several tickets together)'
           : 'the run already appended ' + used + ' automatic fix tickets (maxFinalRepairs ' + limit + ')'
         run.db.recordFinal('final_verify_failed', 'Final checks failed at ' + tip + '; ' + why, { ...details, repair: null })
@@ -3244,12 +3569,14 @@ export class Coordinator {
               'Output tail:\n' + tails,
             verify: [...new Set([...culprit.verify, ...failed])],
             acceptance: ['Checks ' + failed.join(', ') + ' pass on the integrated tip'],
-            ...(owner && { agent: owner.agent }),
+            ...(owner?.agent && { agent: owner.agent }),
           },
         ],
         run.checks,
-        owner ? { [owner.agent]: owner.spec } : {},
+        owner?.agent ? { [owner.agent]: owner.spec } : {},
       )
+      // The unnamed member has no preset ID for normalizeAppend to resolve.
+      if (owner && !owner.agent) fix[0].agentSpec = owner.spec
       run.db.appendRepair(fix[0], { policyHash: policyHash({ tickets: fix }, run.checks), details })
       // The ledger now holds this append; it is the new trusted state, as in add().
       const after = ledgerDigest(run.db)

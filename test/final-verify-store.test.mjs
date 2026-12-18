@@ -79,7 +79,10 @@ test('final progress preserves the plan, repair count and completion checks', (t
   assert.equal(db.finalRepairs(), 0)
   assert.equal(db.completeRun('start'), false)
   assert.equal(db.completeRun('tip'), true)
-  assert.equal(db.finalVerified('tip'), true)
+  assert.equal(db.finalVerified('tip'), false)
+  assert.equal(db.finalChecksSettled('tip'), true)
+  assert.equal(db.events().some(e => e.type === 'final_verified'), false)
+  assert.equal(db.events().filter(e => e.type === 'final_checks_unconfigured').length, 1)
   assert.deepEqual(db.pendingNotifications().map((e) => e.type), [
     'final_verify_running', 'final_verify_bisecting', 'run_completed',
   ])
