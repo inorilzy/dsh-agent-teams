@@ -1180,8 +1180,25 @@ export class RunStore {
     }
   }
 
+  #savepoint = 0
+
   #transaction(work) {
-    return sqliteTransaction(this.#db, work)
+    if (!this.#db.isTransaction) return sqliteTransaction(this.#db, work)
+    const name = 'sp_' + ++this.#savepoint
+    this.#db.exec('SAVEPOINT ' + name)
+    try {
+      const value = work()
+      this.#db.exec('RELEASE SAVEPOINT ' + name)
+      return value
+    } catch (error) {
+      try {
+        if (this.#db.isTransaction) {
+          this.#db.exec('ROLLBACK TO SAVEPOINT ' + name)
+          this.#db.exec('RELEASE SAVEPOINT ' + name)
+        }
+      } catch {}
+      throw error
+    }
   }
 
   #event(type, ticket, message, details = {}, notify = false) {
@@ -1957,9 +1974,10 @@ export class RunStore {
     })
   }
 
-  move(id, lease, from, to, patch = {}) {
+  move(id, lease, from, to, patch = {}, eventDetails = {}) {
     if (!MOVES[from]?.includes(to)) throw new TypeError('invalid ticket transition: ' + from + ' -> ' + to)
     const entries = Object.entries(record(patch, 'patch'))
+    const extra = eventDetails === undefined ? {} : record(eventDetails, 'eventDetails')
     for (const [field, value] of entries) {
       if (!EDITABLE.has(field)) throw new TypeError('unsupported ticket field: ' + field)
       if (value !== null && typeof value !== 'string') throw new TypeError('invalid value for ' + field)
@@ -1992,7 +2010,7 @@ export class RunStore {
         to.toLowerCase(),
         ticket,
         patch.message ?? id + ' ' + to,
-        { from, to, lease, ...patch },
+        { ...extra, from, to, lease, ...patch },
         RETRYABLE_STATUSES.has(to),
       )
       return true
@@ -2021,7 +2039,7 @@ export class RunStore {
     return pending ? JSON.parse(pending.report) : null
   }
 
-  #storeHandoff(ticket, run, sourceSha, { detail, detailTruncated, parsedOutcome = null, artifacts = [] }) {
+  #storeHandoff(ticket, run, sourceSha, { detail, detailTruncated, parsedOutcome, artifacts = [] }) {
     const { id, attempt, childId, lease } = ticket
     const report = normalizeWorkerReport(detail, detailTruncated, parsedOutcome)
     if (artifacts.length) {
@@ -2071,7 +2089,7 @@ export class RunStore {
   completeReadOnly(
     id,
     lease,
-    { attempt, childId, reviewedSha, message, detail, detailTruncated, parsedOutcome = null, artifacts = [], complete = true },
+    { attempt, childId, reviewedSha, message, detail, detailTruncated, parsedOutcome, artifacts = [], complete = true },
   ) {
     return this.#completeWithoutCommit(id, lease, {
       attempt,
@@ -2095,7 +2113,7 @@ export class RunStore {
   completeNoChanges(
     id,
     lease,
-    { attempt, childId, reviewedSha, message, detail, detailTruncated, parsedOutcome = null, artifacts = [], complete = true },
+    { attempt, childId, reviewedSha, message, detail, detailTruncated, parsedOutcome, artifacts = [], complete = true },
   ) {
     return this.#completeWithoutCommit(id, lease, {
       attempt,
@@ -2222,7 +2240,7 @@ export class RunStore {
       message,
       detail,
       detailTruncated = false,
-      parsedOutcome = null,
+      parsedOutcome,
     },
   ) {
     if (!RETRYABLE_STATUSES.has(status)) throw new TypeError('invalid worker outcome status: ' + status)
@@ -2245,13 +2263,20 @@ export class RunStore {
         return false
       }
       if (run.mode === 'cancelled' && status !== 'NEEDS_ATTENTION') return false
-      const changed = this.#db
-        .prepare("UPDATE tickets SET status=?, message=? WHERE id=? AND status='RUNNING' AND lease=?")
-        .run(status, message, id, lease)
-      if (changed.changes !== 1) return false
-      const updated = this.get(id)
+      const moved = this.move(
+        id,
+        lease,
+        'RUNNING',
+        status,
+        { message },
+        {
+          ...(effectiveOutcome && { outcome: effectiveOutcome }),
+          ...(effectiveReason && { reason: effectiveReason }),
+        },
+      )
+      if (!moved) return false
       if (report) {
-        this.#event('worker_report', updated, 'Worker final report recorded', {
+        this.#event('worker_report', this.get(id), 'Worker final report recorded', {
           ...report,
           ...(effectiveOutcome && { outcome: effectiveOutcome }),
           ...(effectiveReason && { reason: effectiveReason }),
@@ -2263,20 +2288,6 @@ export class RunStore {
           sourceSha: null,
         })
       }
-      this.#event(
-        status.toLowerCase(),
-        updated,
-        message,
-        {
-          from: 'RUNNING',
-          to: status,
-          lease,
-          message,
-          ...(effectiveOutcome && { outcome: effectiveOutcome }),
-          ...(effectiveReason && { reason: effectiveReason }),
-        },
-        true,
-      )
       return true
     })
   }
@@ -2296,7 +2307,7 @@ export class RunStore {
       detailTruncated = false,
       outcome = null,
       reason = null,
-      parsedOutcome = null,
+      parsedOutcome,
     },
   ) {
     const report = normalizeWorkerReport(detail, detailTruncated, parsedOutcome)

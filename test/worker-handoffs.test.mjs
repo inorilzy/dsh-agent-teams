@@ -285,3 +285,34 @@ test('parseWorkerOutcome marks explicit unrecognized non-empty values invalid wh
     assert.equal(parsed.rawOutcome, null)
   }
 })
+
+test('normalizeWorkerReport falls back to parseWorkerOutcome only when parsedOverride is undefined, never when null', () => {
+  const failedDetail = '## 总结\nDAG-Outcome: failed — 数据库迁移失败'
+  const omittedOverride = normalizeWorkerReport(failedDetail)
+  assert.equal(omittedOverride.outcome, 'failed')
+  assert.equal(omittedOverride.reason, '数据库迁移失败')
+
+  const undefinedOverride = normalizeWorkerReport('DAG-Outcome: bogus_token', false, undefined)
+  assert.equal(undefinedOverride.outcome, null)
+  assert.equal(undefinedOverride.invalidOutcome, 'bogus_token')
+
+  const nullOnMarker = normalizeWorkerReport(failedDetail, false, null)
+  assert.equal(nullOnMarker.outcome, null)
+  assert.equal('invalidOutcome' in nullOnMarker, false)
+  assert.equal('reason' in nullOnMarker, false)
+
+  const nullOnInvalid = normalizeWorkerReport('DAG-Outcome: bogus_token', false, null)
+  assert.equal(nullOnInvalid.outcome, null)
+  assert.equal('invalidOutcome' in nullOnInvalid, false)
+
+  const nullOnJson = normalizeWorkerReport(
+    JSON.stringify({ summary: 'Verifier style summary', outcome: 'failed', reason: 'explicit reason' }),
+    false,
+    null,
+  )
+  assert.equal(nullOnJson.outcome, null)
+  assert.equal('invalidOutcome' in nullOnJson, false)
+  assert.equal('reason' in nullOnJson, false)
+  assert.equal(nullOnJson.structured.summary, 'Verifier style summary')
+  assert.equal('outcome' in nullOnJson.structured, false)
+})

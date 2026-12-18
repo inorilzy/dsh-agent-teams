@@ -277,12 +277,12 @@ export function effectiveModelLabel(ticket, modelRoutes = null) {
 }
 
 /** Old workers may return plain text, malformed JSON, or no report at all. */
-export function normalizeWorkerReport(detail, alreadyTruncated = false, parsedOverride = null) {
+export function normalizeWorkerReport(detail, alreadyTruncated = false, parsedOverride) {
   if (typeof detail !== 'string' || !detail.length) return null
   const text = detail.slice(0, WORKER_REPORT_LIMIT).replace(/\u0000/g, '').trim()
   if (!text) return null
   const truncated = alreadyTruncated === true || detail.length > WORKER_REPORT_LIMIT
-  const parsed = parsedOverride ?? parseWorkerOutcome(detail)
+  const parsed = parsedOverride !== undefined ? parsedOverride : parseWorkerOutcome(detail)
   let structured = null
   try {
     const fenced = /^```(?:json)?\s*\n([\s\S]*?)\n```$/i.exec(text)
@@ -305,7 +305,7 @@ export function normalizeWorkerReport(detail, alreadyTruncated = false, parsedOv
       )
     ) {
       structured = { summary: summaryText.slice(0, 1200) }
-      if (parsed.outcome) structured.outcome = parsed.outcome
+      if (parsed?.outcome) structured.outcome = parsed.outcome
       if (typeof value.reason === 'string' && value.reason.trim())
         structured.reason = value.reason.trim().slice(0, 600)
       for (const key of listFields)
@@ -319,9 +319,9 @@ export function normalizeWorkerReport(detail, alreadyTruncated = false, parsedOv
     text,
     structured,
     truncated,
-    outcome: parsed.outcome ?? null,
-    ...(parsed.invalid && parsed.rawOutcome ? { invalidOutcome: parsed.rawOutcome } : {}),
-    ...(parsed.reason ? { reason: parsed.reason } : {}),
+    outcome: parsed?.outcome ?? null,
+    ...(parsed?.invalid && parsed?.rawOutcome ? { invalidOutcome: parsed.rawOutcome } : {}),
+    ...(parsed?.reason ? { reason: parsed.reason } : {}),
   }
 }
 
