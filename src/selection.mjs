@@ -2,6 +2,15 @@
 // which tickets declare overlapping files. Pure: no I/O, so the coordinator, the
 // dashboard, the simulation and the tests share one rule set.
 
+/** Ticket kinds that run strictly read-only without Git commits or merge-lane traffic. */
+export const READ_ONLY_KINDS = Object.freeze(new Set(['readonly', 'read-only', 'review', 'audit', 'explore']))
+
+/** Whether a ticket (or kind string) is read-only. */
+export function isReadOnlyTicket(ticket) {
+  const kind = typeof ticket === 'string' ? ticket : ticket?.kind
+  return typeof kind === 'string' && READ_ONLY_KINDS.has(kind)
+}
+
 /**
  * Compile a path glob into a matcher over '/'-separated repository paths:
  * (path) => boolean, true when the whole path matches. Supports ** (any
@@ -234,7 +243,12 @@ export function fileOverlaps(tickets) {
     return set
   }
   const open = tickets.filter(
-    (t) => Array.isArray(t.files) && t.files.length && t.status !== 'INTEGRATED' && t.status !== 'CANCELLED',
+    (t) =>
+      !isReadOnlyTicket(t) &&
+      Array.isArray(t.files) &&
+      t.files.length &&
+      t.status !== 'INTEGRATED' &&
+      t.status !== 'CANCELLED',
   )
   const out = []
   for (let i = 0; i < open.length; i++) {

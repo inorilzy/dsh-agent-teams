@@ -745,7 +745,7 @@ test('every snapshot mode carries the presets so the progress board can name mem
   const catalog = new RunCatalog(join(root, 'profile'))
   const { db, file } = addRun(root, 'repo', catalog, 1)
   const agents = { docs: { name: '文档员', description: '文档', instructions: 'Docs.', provider: 'acme', model: 'fast-1' } }
-  const docs = { id: 'docs', name: '文档员', description: '文档', provider: 'acme', model: 'fast-1', reasoningEffort: '' }
+  const docs = { id: 'docs', name: '文档员', description: '文档', provider: 'acme', model: 'fast-1', reasoningEffort: '', maxConcurrent: 0 }
   try {
     const cold = { maxWorkers: 16, runs: new Map(), agents }
     const active = catalog.read(cold, null).selected

@@ -74,7 +74,7 @@ test('Chrome: search and select models in the staged sidebar', {
   const trigger = ' .dtd-model-trigger'
   const input = ' .dtd-model-popup input'
   const option = ' .dtd-model-option'
-  const scope = '[aria-label="成员与模型"]'
+  const scope = '[aria-label="Agent 模板与执行实例"]'
   await page.waitForSelector(member + trigger)
   const title = (row) => page.$eval(row + trigger, (el) => el.title)
   const options = (row) => page.$$eval(row + option, (els) => els.map((el) => el.dataset.dagModelOption))
