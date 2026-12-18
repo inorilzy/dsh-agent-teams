@@ -528,6 +528,33 @@ export async function verifyNoChanges(repo, path, branch, baseSha) {
   return state.head
 }
 
+/**
+ * Fast-forward a retained ticket worktree from oldBaseSha to tipSha only when
+ * it exists on its assigned branch with no unfinished Git operation, is clean
+ * (including untracked files) at oldBaseSha, and oldBaseSha is an ancestor of
+ * tipSha. Dirty or already-committed worktrees stay untouched and return false.
+ */
+export async function fastForwardCleanWorktree(repo, path, branch, oldBaseSha, tipSha) {
+  const oldBase = oid(oldBaseSha)
+  const nextTip = oid(tipSha)
+  const wt = checkoutPath(path)
+  if (!(await exists(wt))) return false
+  const name = await ticketBranch(repo, branch)
+  const checked = await checkoutInfo(repo, wt)
+  const state = await workState(checked)
+  if (state.branch !== 'refs/heads/' + name || state.inProgress || !state.clean || state.head !== oldBase) {
+    return false
+  }
+  if (oldBase === nextTip) return true
+  if (!(await isAncestor(repo, oldBase, nextTip))) return false
+  try {
+    await git(checked, 'merge', '--ff-only', '--no-overwrite-ignore', nextTip)
+  } catch {
+    return false
+  }
+  return (await resolveRef(checked, 'HEAD')) === nextTip
+}
+
 /** Repository paths that differ between two commits. -z keeps unusual names unquoted; renames count as delete plus add. */
 export async function changedFiles(repo, fromSha, toSha) {
   const out = await git(repo, 'diff', '--name-only', '--no-renames', '-z', oid(fromSha), oid(toSha), '--')

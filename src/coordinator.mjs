@@ -26,6 +26,7 @@ import {
   OUTCOME_STATUS_MAP,
   parseWorkerOutcome,
   READ_ONLY_REPORT_ARTIFACT,
+  reconcileInferredKind,
   RETRYABLE_STATUSES,
   RunStore,
   trainSizeOf,
@@ -1618,6 +1619,7 @@ export class Coordinator {
           ...(finalVerifier && { finalVerifier: true }),
           title,
           kind: kind ?? null,
+          kindInferred: Boolean(t.kindInferred),
           readOnly: isReadOnlyTicket(t),
           status,
           waitReason,
@@ -2190,7 +2192,7 @@ export class Coordinator {
           )
           next.instanceLabel = c.instanceLabel.trim()
         }
-        return next
+        return reconcileInferredKind(baseTicket, next)
       }
       const baseTickets = plan.map((t) => {
         const c = baseChoicesById.get(t.id)
@@ -2246,7 +2248,7 @@ export class Coordinator {
       this._checkPolicy(run)
       const m = run.db.meta(), old = run.db.get(choice.id), next = run.db.get(choice.replacementId)
       requireValue(m.mode === 'active' && !run.haltError, 'Run is not active')
-      requireValue(old?.status === 'NEEDS_ATTENTION' && old.attempt === choice.attempt &&
+      requireValue(RETRYABLE_STATUSES.has(old?.status) && old.attempt === choice.attempt &&
         !run.work.has(old.id) && !run.integration, 'Ticket or run changed; refresh before replacing it')
       requireValue(next?.status === 'INTEGRATED' && next.landedSha === choice.replacementSha &&
         m.tipSha === choice.tipSha, 'Integrated candidate changed; refresh before replacing it')
@@ -2642,7 +2644,20 @@ export class Coordinator {
         continue
       }
       tip ??= await this._trustedTip(run)
-      const base = old.finalVerifier ? tip : old.baseSha ?? tip
+      const isFinal = Boolean(old.finalVerifier)
+      const readOnly = !isFinal && isReadOnlyTicket(old)
+      const effectiveLimit = this._effectiveLimit(run)
+      if (this.stopping || run.haltError || this._sessionActive(run.parentId) >= this.maxWorkers || run.work.size >= effectiveLimit) break
+      if (this._presetFull(run.parentId, old.agent)) continue
+      if (m.manifest.budget && run.db.budgetStatus(m.manifest.budget)?.blocked) break
+      let refreshBase = isFinal || readOnly || !old.path
+      let base = refreshBase ? tip : (old.baseSha ?? tip)
+      if (!refreshBase && old.attempt > 0 && old.path && old.branch && old.baseSha && old.baseSha !== tip) {
+        if (await git.fastForwardCleanWorktree(m.repo, old.path, old.branch, old.baseSha, tip)) {
+          base = tip
+          refreshBase = true
+        }
+      }
       for (const dep of old.dependsOn) {
         if (old.finalVerifier && run.db.supersessions().has(dep)) continue
         requireValue(
@@ -2650,8 +2665,6 @@ export class Coordinator {
           'Frozen base misses accepted dependency ' + dep,
         )
       }
-      const isFinal = Boolean(old.finalVerifier)
-      const readOnly = !isFinal && isReadOnlyTicket(old)
       const isolatedSuffix = old.attempt > 0 && !old.path ? '-r' + (old.attempt + 1) : ''
       const key = keyOf(old.id) + isolatedSuffix,
         childId = randomUUID()
@@ -2661,12 +2674,12 @@ export class Coordinator {
           ? join(run.root, 'probes', 'ro-' + keyOf(old.id) + (old.attempt > 0 ? '-a' + (old.attempt + 1) : ''))
           : (old.path ?? join(run.root, 'tickets', key))
       const claimBranch = isFinal || readOnly ? null : (old.branch ?? 'ticket/' + m.runId + '/' + key)
-      const effectiveLimit = this._effectiveLimit(run)
       if (this.stopping || run.haltError || this._sessionActive(run.parentId) >= this.maxWorkers || run.work.size >= effectiveLimit) break
       if (this._presetFull(run.parentId, old.agent)) continue
       const row = run.db.claim(old.id, {
         dispatchVersion: 1,
         baseSha: base,
+        refreshBase,
         childId,
         path: claimPath,
         branch: claimBranch,
@@ -2889,6 +2902,36 @@ export class Coordinator {
         return
       }
       if (readOnly) {
+        if (parsedOutcome.invalid) {
+          if (probeCreated && !probeReleased) {
+            probeReleased = true
+            await git
+              .releaseProbe(m.repo, row.path, row.baseSha)
+              .catch((err) => this._releaseKept(run, 'probe', row.path, err))
+          }
+          job.ctrl.signal.throwIfAborted()
+          if (run.db.meta().mode === 'cancelled') throw new Error('Run cancelled')
+          const rawLabel = JSON.stringify(String(parsedOutcome.rawOutcome ?? 'unknown').slice(0, 80))
+          requireValue(
+            run.db.recordOutcome(row.id, row.lease, {
+              attempt: row.attempt,
+              childId: row.childId,
+              status: 'NEEDS_ATTENTION',
+              outcome: null,
+              reason: parsedOutcome.reason,
+              message:
+                'Read-only worker declared unrecognized DAG-Outcome ' +
+                rawLabel +
+                ' (expected done, no_changes, failed, or blocked)' +
+                (parsedOutcome.reason ? ': ' + parsedOutcome.reason : ''),
+              detail: result.detail,
+              detailTruncated: result.detailTruncated,
+              parsedOutcome,
+            }),
+            'Stale worker outcome',
+          )
+          return
+        }
         const artifacts = row.produces?.length
           ? await collectArtifacts(dirname(run.file), row, result.detail, result.detailTruncated)
           : []
@@ -2942,6 +2985,7 @@ export class Coordinator {
             }),
             'Stale no-changes worker completion',
           )
+          if (run.db.get(row.id)?.status === 'INTEGRATED') this._writeback(run, row.id)
         } else {
           job.ctrl.signal.throwIfAborted()
           if (run.db.meta().mode === 'cancelled') throw new Error('Run cancelled')
@@ -2969,6 +3013,18 @@ export class Coordinator {
             const wrapped = new Error('Worker declared done without a valid completion commit: ' + message(err), {
               cause: err,
             })
+            wrapped.noAutoRetry = true
+            throw wrapped
+          }
+          if (parsedOutcome.invalid) {
+            const rawLabel = JSON.stringify(String(parsedOutcome.rawOutcome ?? 'unknown').slice(0, 80))
+            const wrapped = new Error(
+              'Worker declared unrecognized DAG-Outcome ' +
+                rawLabel +
+                ' (expected done, no_changes, failed, or blocked) without a valid completion commit: ' +
+                message(err),
+              { cause: err },
+            )
             wrapped.noAutoRetry = true
             throw wrapped
           }

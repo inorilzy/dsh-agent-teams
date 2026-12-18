@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { DatabaseSync } from 'node:sqlite'
-import { RunStore, normalizeAppend, normalizeManifest } from '../src/store.mjs'
+import { RunStore, allowsNoChangesCompletion, isVerifierTicket, normalizeAppend, normalizeManifest } from '../src/store.mjs'
 
 const checks = {
   unit: [['node', '--test']],
@@ -878,6 +878,157 @@ test('tickets appended to a staged run join the plan the user approves', (t) => 
     assert.equal(db.meta().mode, 'active')
     assert.deepEqual(db.get('B').agentSpec, { model: 'fast-1' })
     assert.equal(JSON.stringify(db.meta().manifest), JSON.stringify(spec))
+  } finally {
+    db.close()
+  }
+})
+
+test('isVerifierTicket strictly checks agent === "verifier" and blocks screenshot-instruction coding tickets from completeNoChanges', (t) => {
+  assert.equal(isVerifierTicket({ agent: 'verifier' }), true)
+  assert.equal(isVerifierTicket({ agent: 'verifier', finalVerifier: true }), true)
+  assert.equal(allowsNoChangesCompletion({ agent: 'verifier' }), true)
+  assert.equal(allowsNoChangesCompletion({ agent: 'verifier', finalVerifier: true }), false)
+
+  for (const agent of ['frontend', 'implementer', 'debugger', undefined]) {
+    const codingWithScreenshot = {
+      agent,
+      agentSpec: { instructions: 'Take a UI screenshot and inspect it with read_image before finishing.' },
+    }
+    assert.equal(isVerifierTicket(codingWithScreenshot), false)
+    assert.equal(allowsNoChangesCompletion(codingWithScreenshot), false)
+  }
+
+  const db = new RunStore(tempDb(t))
+  try {
+    const agents = {
+      frontend: { instructions: 'Capture a screenshot and verify layout with read_image.' },
+      verifier: { instructions: 'Run acceptance checks.' },
+    }
+    const spec = normalizeManifest(
+      {
+        spec_id: 'verifier-tight',
+        tickets: [
+          { id: 'ui', title: 'Build UI', agent: 'frontend' },
+          { id: 'acc', title: 'Verify UI', agent: 'verifier' },
+        ],
+      },
+      checks,
+      agents,
+    )
+    init(db, spec)
+    const ui = db.claim('ui', assignment('ui'))
+    assert.throws(
+      () =>
+        db.completeNoChanges('ui', ui.lease, {
+          attempt: ui.attempt,
+          childId: ui.childId,
+          reviewedSha: 'start',
+          message: 'No changes',
+          detail: 'DAG-Outcome: no_changes',
+        }),
+      /cannot complete with no_changes/,
+    )
+    const acc = db.claim('acc', assignment('acc'))
+    assert.equal(
+      db.completeNoChanges('acc', acc.lease, {
+        attempt: acc.attempt,
+        childId: acc.childId,
+        reviewedSha: 'start',
+        message: 'Acceptance passed',
+        detail: 'All good.\nDAG-Outcome: no_changes',
+      }),
+      true,
+    )
+    assert.equal(db.get('acc').status, 'INTEGRATED')
+  } finally {
+    db.close()
+  }
+})
+
+test('retry and claim refresh baseSha to run.tipSha for isolated, read-only, and refreshBase retries while preserving in-place compatibility', (t) => {
+  const db = new RunStore(tempDb(t))
+  try {
+    const agents = {
+      implementer: { instructions: 'Implement.' },
+      reviewer: { instructions: 'Review.' },
+    }
+    const spec = normalizeManifest(
+      {
+        spec_id: 'retry-base',
+        tickets: [
+          { id: 'ro', title: 'Auto review', agent: 'reviewer' },
+          { id: 'iso', title: 'Isolated code', agent: 'implementer' },
+          { id: 'inplace', title: 'In-place code', agent: 'implementer' },
+          { id: 'fix1', title: 'Fix 1', agent: 'implementer' },
+          { id: 'fix2', title: 'Fix 2', agent: 'implementer' },
+        ],
+      },
+      checks,
+      agents,
+    )
+    init(db, spec)
+
+    const ro1 = db.claim('ro', { baseSha: 'start', childId: 'c-ro-1', path: '/probe/ro-1', branch: null })
+    const iso1 = db.claim('iso', assignment('iso', 'start'))
+    const in1 = db.claim('inplace', assignment('inplace', 'start'))
+    assert.equal(
+      db.recordOutcome('ro', ro1.lease, {
+        attempt: 1,
+        childId: ro1.childId,
+        status: 'REJECTED',
+        outcome: 'failed',
+        message: 'Found bug',
+        detail: 'DAG-Outcome: failed',
+      }),
+      true,
+    )
+    assert.equal(
+      db.recordOutcome('iso', iso1.lease, {
+        attempt: 1,
+        childId: iso1.childId,
+        status: 'BLOCKED',
+        outcome: 'blocked',
+        message: 'Missing helper',
+        detail: 'DAG-Outcome: blocked',
+      }),
+      true,
+    )
+    assert.equal(db.move('inplace', in1.lease, 'RUNNING', 'NEEDS_ATTENTION', { message: 'stopped' }), true)
+
+    // Land fix1 so run.tipSha advances from 'start' -> 'tip-1'.
+    const f1 = db.claim('fix1', assignment('fix1', 'start'))
+    submit(db, f1, 'src-f1')
+    publish(db, f1, 'start', 'src-f1', 'tip-1')
+    assert.equal(db.meta().tipSha, 'tip-1')
+
+    // Read-only retry and isolated retry immediately refresh baseSha to 'tip-1'; in-place keeps 'start'.
+    assert.equal(db.retry('ro'), true)
+    assert.equal(db.get('ro').baseSha, 'tip-1')
+    assert.equal(db.retry('iso', { isolated: true }), true)
+    assert.equal(db.get('iso').baseSha, 'tip-1')
+    assert.equal(db.events().find((e) => e.type === 'isolated_retry_requested').details.baseSha, 'start')
+    assert.equal(db.retry('inplace'), true)
+    assert.equal(db.get('inplace').baseSha, 'start')
+
+    // Advance tipSha again ('tip-1' -> 'tip-2') while tickets sit in PENDING!
+    const f2 = db.claim('fix2', assignment('fix2', 'tip-1'))
+    submit(db, f2, 'src-f2')
+    publish(db, f2, 'tip-1', 'src-f2', 'tip-2')
+    assert.equal(db.meta().tipSha, 'tip-2')
+
+    // Read-only and isolated claims require the CURRENT run.tipSha ('tip-2'), rejecting stale 'start' and 'tip-1'.
+    assert.equal(db.claim('ro', { baseSha: 'tip-1', childId: 'c-ro-2', path: '/probe/ro-2', branch: null }), null)
+    const ro2 = db.claim('ro', { baseSha: 'tip-2', childId: 'c-ro-2', path: '/probe/ro-2', branch: null })
+    assert.equal(ro2?.baseSha, 'tip-2')
+
+    assert.equal(db.claim('iso', assignment('iso-r2', 'tip-1')), null)
+    const iso2 = db.claim('iso', assignment('iso-r2', 'tip-2'))
+    assert.equal(iso2?.baseSha, 'tip-2')
+
+    // In-place claim with refreshBase: true requires 'tip-2'.
+    assert.equal(db.claim('inplace', { ...assignment('inplace', 'tip-1'), refreshBase: true }), null)
+    const in2 = db.claim('inplace', { ...assignment('inplace', 'tip-2'), childId: 'c-in-2', refreshBase: true })
+    assert.equal(in2?.baseSha, 'tip-2')
   } finally {
     db.close()
   }
