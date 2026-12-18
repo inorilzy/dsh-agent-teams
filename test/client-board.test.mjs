@@ -3771,3 +3771,85 @@ test('legacy snapshots without outcomes still render: old reports, plain needs-a
   assert.match(text(find(root, (n) => n.props['data-dag-detail'] !== undefined)), /本次提交报告 · 第 1 次尝试[\s\S]*提交 abc123/)
   assert.match(text(find(root, (n) => n.props['data-dag-ticket'] === 'O')), /SOMETHING_OLD/)
 })
+
+// 04-plan-review-and-board-ui: dynamic read-only preview and REJECTED/BLOCKED supersession.
+function readOnlyPlan() {
+  const presets = ['reviewer', 'auditor', 'explorer', 'implementer'].map((id) =>
+    ({ id, name: id, description: '', provider: 'acme', model: 'deep-2', reasoningEffort: '' }))
+  const ticket = (id, agent, over = {}) => ({ id, title: id, status: 'PENDING', dependsOn: [], attempt: 0, agent,
+    route: { provider: 'acme', model: 'deep-2', reasoningEffort: '' }, ...over })
+  return { ...reviewRun(), presets, total: 5, counts: { PENDING: 5 }, tickets: [
+    ticket('R', 'reviewer'),
+    ticket('Q', 'auditor', { kind: 'audit', kindInferred: true, produces: ['report.md'] }),
+    ticket('X', 'explorer', { kind: 'explore' }),
+    ticket('I', 'implementer', { kind: 'review', kindInferred: false }),
+    ticket('F', 'reviewer', { files: ['src/a.mjs'] }),
+  ] }
+}
+function renderPlan(selected, owners = null, clones = []) {
+  const host = loadHost([{ runs: [selected], selected }, selected.key, '', null, owners, null, catalog, false, '', false,
+    new Set(), null, null, null, selected.revision, selected.tickets.map((t) => t.id), new Set(), new Map(), '', clones])
+  return host.renderSlot('sidebar.right.pane.tab', { sessionId: 'session-captain' })
+}
+const kindBadge = (pane, id) => {
+  const meta = find(find(pane, (n) => n.props['data-dag-ticket-route'] === id), (n) => n.props.className === 'dtd-ticket-meta')
+  const pill = find(meta, (n) => n.props['data-dag-kind'] !== undefined)
+  return pill && [pill.props['data-dag-kind'], text(pill)]
+}
+
+test('plan review previews inferred read-only kinds and follows owner changes; an explicit kind stays', () => {
+  const selected = readOnlyPlan()
+  const pane = renderPlan(selected)
+  assert.deepEqual(kindBadge(pane, 'R'), ['review', '审查'], 'an omitted kind is inferred from the reviewer owner')
+  assert.deepEqual(kindBadge(pane, 'Q'), ['audit', '审计'], 'kindInferred ignores the synthesized report.md')
+  assert.deepEqual(kindBadge(pane, 'X'), ['explore', '探索'])
+  assert.deepEqual(kindBadge(pane, 'I'), ['review', '审查'], 'an explicit kind on a coding preset is kept')
+  assert.equal(kindBadge(pane, 'F'), undefined, 'declared files keep a reviewer ticket in a worktree')
+
+  const moved = renderPlan(selected, { R: 'implementer', Q: 'explorer', X: 'implementer', I: 'auditor', F: 'auditor' })
+  assert.equal(kindBadge(moved, 'R'), undefined, 'moving an inferred ticket to a coding owner drops the badge')
+  assert.deepEqual(kindBadge(moved, 'Q'), ['explore', '探索'], 'an inferred kind follows the new owner')
+  assert.deepEqual(kindBadge(moved, 'X'), ['explore', '探索'], 'an explicit kind never follows the owner')
+  assert.deepEqual(kindBadge(moved, 'I'), ['review', '审查'])
+  assert.equal(kindBadge(moved, 'F'), undefined)
+  assert.equal(kindBadge(renderPlan(selected, { R: '' }), 'R'), undefined, 'the default member is not read-only')
+})
+
+test('the parallel-model notice follows the effective read-only kind of the selected owner', () => {
+  const selected = readOnlyPlan()
+  const clones = [{ id: 'R-m2', cloneOf: 'R', provider: 'acme', model: 'fast-1', reasoningEffort: '' }]
+  const notice = (pane) => text(find(pane, (n) => n.props['data-dag-clone-notice'] === 'R'))
+  assert.match(notice(renderPlan(selected, null, clones)), /^审查工单：各模型独立出具报告/)
+  assert.match(notice(renderPlan(selected, { R: 'implementer' }, clones)), /^这是会修改代码的工单/)
+  assert.match(notice(renderPlan(selected, { R: 'explorer' }, clones)), /^探索工单：/)
+})
+
+test('rejected and blocked leaf tickets can be superseded like execution errors; tickets with dependents cannot', () => {
+  const tip = 'c'.repeat(40)
+  const tickets = [
+    { id: 'A', title: '旧验收', status: 'REJECTED', dependsOn: [], attempt: 1 },
+    { id: 'B', title: '旧受阻', status: 'BLOCKED', dependsOn: [], attempt: 2 },
+    { id: 'N', title: '旧异常', status: 'NEEDS_ATTENTION', dependsOn: [], attempt: 1 },
+    { id: 'P', title: '有下游', status: 'BLOCKED', dependsOn: [], attempt: 1 },
+    { id: 'Z', title: '未开始', status: 'REJECTED', dependsOn: [], attempt: 0 },
+    { id: 'C', title: '复测', status: 'INTEGRATED', dependsOn: [], attempt: 1, landedSha: 'd'.repeat(40) },
+    { id: 'E', title: '等 P', status: 'PENDING', dependsOn: ['P'], attempt: 0 },
+  ]
+  const selected = { ...reviewRun(), mode: 'active', total: tickets.length, tickets, verifiedSha: tip,
+    counts: { REJECTED: 2, BLOCKED: 2, NEEDS_ATTENTION: 1, INTEGRATED: 1, PENDING: 1 } }
+  const card = find(renderCandidate(selected), (n) => n.props['data-dag-supersede'] !== undefined)
+  assert.ok(card, 'the supersede entry is shown')
+  assert.match(text(card), /用已集成工单替代旧失败工单/)
+  const oldSelect = find(card, (n) => n.props['aria-label'] === '旧失败工单')
+  const choices = findAll(oldSelect, (n) => n.type === 'option').map((n) => n.props.value).filter(Boolean)
+  assert.deepEqual(choices, ['A', 'B', 'N'])
+
+  const onlyRejected = { ...selected, tickets: [tickets[0], tickets[5]] }
+  const rejectedCard = find(renderCandidate(onlyRejected), (n) => n.props['data-dag-supersede'] !== undefined)
+  assert.ok(rejectedCard, 'a REJECTED leaf alone opens the entry')
+  const onlyBlocked = { ...selected, tickets: [tickets[1], tickets[5]] }
+  assert.ok(find(renderCandidate(onlyBlocked), (n) => n.props['data-dag-supersede'] !== undefined),
+    'a BLOCKED leaf alone opens the entry')
+  const withDependent = { ...selected, tickets: [tickets[3], tickets[5], tickets[6]] }
+  assert.equal(find(renderCandidate(withDependent), (n) => n.props['data-dag-supersede'] !== undefined), undefined)
+})
