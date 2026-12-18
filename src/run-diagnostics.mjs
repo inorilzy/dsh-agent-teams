@@ -153,7 +153,9 @@ export function diagnoseRun({
   }
 
   const waiting = pending.filter((r) => r.status === 'PENDING')
-  const roots = rows.filter((r) => r.status === 'NEEDS_ATTENTION' || r.status === 'CANCELLED').map((r) => {
+  const roots = rows
+    .filter((r) => ['NEEDS_ATTENTION', 'REJECTED', 'BLOCKED', 'CANCELLED'].includes(r.status))
+    .map((r) => {
     const seen = new Set([r.id]), queue = [r.id]
     while (queue.length) {
       const id = queue.shift()
@@ -183,7 +185,15 @@ export function diagnosticIdentity(diagnosis) {
 export function diagnosticNotice(diagnosis) {
   const roots = diagnosis.roots.slice(0, 8).map((r) => [
     r.id,
-    r.checkId ? 'check ' + r.checkId + ' did not pass' : r.status === 'CANCELLED' ? 'cancelled prerequisite' : '',
+    r.checkId
+      ? 'check ' + r.checkId + ' did not pass'
+      : r.status === 'REJECTED'
+        ? 'rejected (acceptance/verification failed)'
+        : r.status === 'BLOCKED'
+          ? 'blocked'
+          : r.status === 'CANCELLED'
+            ? 'cancelled prerequisite'
+            : '',
     r.affected?.length ? 'affects ' + r.affected.slice(0, 8).join(', ') : '',
   ].filter(Boolean).join(' — ')).join('; ')
   return (diagnosis.kind === 'blocked' ? 'This run cannot advance: ' : 'Possible run stall; no verified progress, not a confirmed deadlock: ') +
