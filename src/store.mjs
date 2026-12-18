@@ -4,7 +4,7 @@ import { resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { formatRoute, normalizeFallbackModels } from './agents.mjs'
 import { compileGlob, isReadOnlyTicket, READ_ONLY_KINDS } from './selection.mjs'
-import { decodeWorkerReport, normalizeWorkerReport } from './handoffs.mjs'
+import { decodeWorkerReport, normalizeWorkerReport, parseWorkerOutcome, WORKER_OUTCOMES } from './handoffs.mjs'
 import { readWorkerLifecycles } from './lifecycle.mjs'
 import { dispatchForTicket, dispatchPhases, latestDispatches } from './dispatch.mjs'
 import { TicketMailbox } from './mailbox.mjs'
@@ -14,11 +14,24 @@ import { normalizeContextInputs } from './context-inputs.mjs'
 import { estimate, normalizePrices, normalizeUsage, usageSummary } from './usage-ledger.mjs'
 import { normalizeReviewGate, reviewCandidate } from './review-gate.mjs'
 
-export { isReadOnlyTicket, READ_ONLY_KINDS }
+export { isReadOnlyTicket, READ_ONLY_KINDS, WORKER_OUTCOMES, parseWorkerOutcome }
 export const READ_ONLY_REPORT_ARTIFACT = 'report.md'
 export const READ_ONLY_REPORT_LIMIT = 64 * 1024
 const CODE_KINDS = Object.freeze(new Set(['code', 'coding', 'implementation', 'work']))
 const MAX_FANOUT_MODELS = 32
+
+/** Whether a ticket uses the verifier/acceptance role. */
+export function isVerifierTicket(ticket) {
+  return Boolean(
+    ticket?.agent === 'verifier' ||
+      /read_image|screenshot/i.test(ticket?.agentSpec?.instructions ?? ''),
+  )
+}
+
+/** Tickets permitted to complete without a Git commit when declaring `no_changes`. */
+export function allowsNoChangesCompletion(ticket) {
+  return isReadOnlyTicket(ticket) || isVerifierTicket(ticket)
+}
 
 // Only an explicit owner receipt resolves a cancelled leaf for completion.
 export function readSupersessions(db) {
@@ -120,15 +133,30 @@ export function readIntegrity(db) {
   }
 }
 
-const STATUSES = [
+export const STATUSES = Object.freeze([
   'PENDING',
   'RUNNING',
   'SUBMITTED',
   'PUBLISHING',
   'INTEGRATED',
+  'REJECTED',
+  'BLOCKED',
   'NEEDS_ATTENTION',
   'CANCELLED',
-]
+])
+export const RETRYABLE_STATUSES = Object.freeze(new Set(['NEEDS_ATTENTION', 'REJECTED', 'BLOCKED']))
+export const OUTCOME_STATUS_MAP = Object.freeze({ failed: 'REJECTED', blocked: 'BLOCKED' })
+export const STATUS_LABELS = Object.freeze({
+  PENDING: '待执行',
+  RUNNING: '执行中',
+  SUBMITTED: '已提交',
+  PUBLISHING: '合并中',
+  INTEGRATED: '已完成',
+  REJECTED: '验收未通过',
+  BLOCKED: '已受阻',
+  NEEDS_ATTENTION: '执行异常',
+  CANCELLED: '已取消',
+})
 const STATES_SQL = STATUSES.map((s) => "'" + s + "'").join(', ')
 // staged: created but waiting for the user's approval; nothing is dispatched.
 const MODES = new Set(['staged', 'active', 'paused', 'cancelled'])
@@ -137,10 +165,12 @@ const EDITABLE = new Set(['sourceSha', 'landedSha', 'message', 'childId', 'path'
 // are not available through the generic CAS.
 const MOVES = {
   PENDING: ['NEEDS_ATTENTION', 'CANCELLED'],
-  RUNNING: ['PENDING', 'SUBMITTED', 'NEEDS_ATTENTION', 'CANCELLED'],
+  RUNNING: ['PENDING', 'SUBMITTED', 'NEEDS_ATTENTION', 'REJECTED', 'BLOCKED', 'CANCELLED'],
   SUBMITTED: ['NEEDS_ATTENTION', 'CANCELLED'],
   PUBLISHING: ['SUBMITTED', 'NEEDS_ATTENTION'],
   NEEDS_ATTENTION: ['SUBMITTED', 'CANCELLED'],
+  REJECTED: ['CANCELLED'],
+  BLOCKED: ['CANCELLED'],
 }
 
 function record(value, field) {
@@ -364,7 +394,7 @@ function buildReadOnlyReportArtifact(detail) {
 
 function ticketProduces(ticket) {
   const list = ticket.produces ?? []
-  return isReadOnlyTicket(ticket) && !list.includes(READ_ONLY_REPORT_ARTIFACT)
+  return allowsNoChangesCompletion(ticket) && !list.includes(READ_ONLY_REPORT_ARTIFACT)
     ? [...list, READ_ONLY_REPORT_ARTIFACT]
     : list
 }
@@ -1019,9 +1049,38 @@ export class RunStore {
       if (!columns.has('cleanup'))
         this.#db.exec("ALTER TABLE tickets ADD COLUMN cleanup TEXT CHECK(cleanup IN ('cleaned', 'skipped'))")
       if (!columns.has('cleanupReason')) this.#db.exec('ALTER TABLE tickets ADD COLUMN cleanupReason TEXT')
+      // Ledgers from before explicit worker outcomes lack REJECTED/BLOCKED in the tickets CHECK constraint.
+      const ticketsSql =
+        this.#db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='tickets'").get()?.sql ?? ''
+      if (ticketsSql && (!ticketsSql.includes("'REJECTED'") || !ticketsSql.includes("'BLOCKED'"))) {
+        this.#migrateTicketsStatuses()
+      }
     } catch (error) {
       this.#db.close()
       throw error
+    }
+  }
+
+  #migrateTicketsStatuses() {
+    this.#db.exec('PRAGMA foreign_keys=OFF')
+    try {
+      this.#transaction(() => {
+        this.#db.exec(`
+          CREATE TABLE tickets_new (
+            id TEXT PRIMARY KEY, definition TEXT NOT NULL, position INTEGER NOT NULL UNIQUE,
+            status TEXT NOT NULL CHECK(status IN (${STATES_SQL})), attempt INTEGER NOT NULL DEFAULT 0,
+            lease TEXT, baseSha TEXT, sourceSha TEXT, landedSha TEXT, childId TEXT, path TEXT, branch TEXT, message TEXT,
+            retryAt INTEGER NOT NULL DEFAULT 0 CHECK(retryAt >= 0), autoRetries INTEGER NOT NULL DEFAULT 0 CHECK(autoRetries >= 0),
+            cleanup TEXT CHECK(cleanup IN ('cleaned', 'skipped')), cleanupReason TEXT
+          );
+          INSERT INTO tickets_new (id, definition, position, status, attempt, lease, baseSha, sourceSha, landedSha, childId, path, branch, message, retryAt, autoRetries, cleanup, cleanupReason)
+          SELECT id, definition, position, status, attempt, lease, baseSha, sourceSha, landedSha, childId, path, branch, message, retryAt, autoRetries, cleanup, cleanupReason FROM tickets;
+          DROP TABLE tickets;
+          ALTER TABLE tickets_new RENAME TO tickets;
+        `)
+      })
+    } finally {
+      this.#db.exec('PRAGMA foreign_keys=ON')
     }
   }
 
@@ -1768,17 +1827,21 @@ export class RunStore {
         ticket,
         patch.message ?? id + ' ' + to,
         { from, to, lease, ...patch },
-        to === 'NEEDS_ATTENTION',
+        RETRYABLE_STATUSES.has(to),
       )
       return true
     })
   }
 
   /** The caller must verify the Git completion receipt before entering this transaction. */
-  submitReceipt(id, lease, { attempt, childId, sourceSha, message, detail, detailTruncated, artifacts = [] }) {
+  submitReceipt(
+    id,
+    lease,
+    { attempt, childId, sourceSha, message, detail, detailTruncated, parsedOutcome = null, artifacts = [] },
+  ) {
     text(sourceSha, 'submitted sourceSha')
     text(message, 'submission message')
-    const report = normalizeWorkerReport(detail, detailTruncated)
+    const report = normalizeWorkerReport(detail, detailTruncated, parsedOutcome)
     return this.#transaction(() => {
       const ticket = this.get(id), run = this.meta()
       if (!ticket || run?.mode === 'cancelled' || ticket.status !== 'RUNNING' ||
@@ -1814,12 +1877,55 @@ export class RunStore {
   completeReadOnly(
     id,
     lease,
-    { attempt, childId, reviewedSha, message, detail, detailTruncated, artifacts = [], complete = true },
+    { attempt, childId, reviewedSha, message, detail, detailTruncated, parsedOutcome = null, artifacts = [], complete = true },
+  ) {
+    return this.#completeWithoutCommit(id, lease, {
+      attempt,
+      childId,
+      reviewedSha,
+      message,
+      detail,
+      detailTruncated,
+      parsedOutcome,
+      artifacts,
+      complete,
+      requireReadOnly: true,
+    })
+  }
+
+  /**
+   * Complete a read-only or verifier/acceptance ticket that explicitly declared
+   * `no_changes` (RUNNING -> INTEGRATED) without advancing run.tipSha. Persists
+   * `report.md` and the bounded worker report bound to `reviewedSha`.
+   */
+  completeNoChanges(
+    id,
+    lease,
+    { attempt, childId, reviewedSha, message, detail, detailTruncated, parsedOutcome = null, artifacts = [], complete = true },
+  ) {
+    return this.#completeWithoutCommit(id, lease, {
+      attempt,
+      childId,
+      reviewedSha,
+      message,
+      detail,
+      detailTruncated,
+      parsedOutcome,
+      artifacts,
+      complete,
+      requireReadOnly: false,
+    })
+  }
+
+  #completeWithoutCommit(
+    id,
+    lease,
+    { attempt, childId, reviewedSha, message, detail, detailTruncated, parsedOutcome, artifacts = [], complete = true, requireReadOnly },
   ) {
     text(reviewedSha, 'reviewedSha')
     text(message, 'completion message')
     if (!Array.isArray(artifacts)) throw new TypeError('artifacts must be an array')
-    const report = normalizeWorkerReport(detail, detailTruncated)
+    const report = normalizeWorkerReport(detail, detailTruncated, parsedOutcome)
     const builtInReport = artifacts.some((a) => a?.name === READ_ONLY_REPORT_ARTIFACT)
       ? null
       : buildReadOnlyReportArtifact(detail)
@@ -1828,7 +1934,11 @@ export class RunStore {
       const ticket = this.get(id),
         run = this.meta()
       if (!ticket) return false
-      if (!isReadOnlyTicket(ticket)) throw new TypeError(id + ' is not a read-only ticket')
+      if (requireReadOnly) {
+        if (!isReadOnlyTicket(ticket)) throw new TypeError(id + ' is not a read-only ticket')
+      } else if (!allowsNoChangesCompletion(ticket)) {
+        throw new TypeError(id + ' cannot complete with no_changes')
+      }
       if (
         run?.mode === 'cancelled' ||
         ticket.status !== 'RUNNING' ||
@@ -1882,15 +1992,144 @@ export class RunStore {
           sourceSha: reviewedSha,
         })
       }
-      this.#event('integrated', updated, id + ' completed (read-only)', {
-        lease,
-        landedSha: reviewedSha,
-        reviewedSha,
-        readOnly: true,
-      })
+      const readOnly = isReadOnlyTicket(ticket)
+      this.#event(
+        'integrated',
+        updated,
+        readOnly ? id + ' completed (read-only)' : id + ' completed (no_changes)',
+        {
+          lease,
+          landedSha: reviewedSha,
+          reviewedSha,
+          ...(readOnly ? { readOnly: true } : { noChanges: true }),
+          ...(report?.outcome && { outcome: report.outcome }),
+        },
+      )
       if (complete && run.mode !== 'cancelled' && this.allResolved()) {
         this.#announceRunResult(run.tipSha, false)
       }
+      return true
+    })
+  }
+
+  /**
+   * Atomically settle a RUNNING attempt into REJECTED, BLOCKED, or NEEDS_ATTENTION,
+   * persisting any worker report (with sourceSha: null) and emitting a captain notice.
+   */
+  recordOutcome(
+    id,
+    lease,
+    {
+      attempt,
+      childId,
+      status,
+      outcome = null,
+      reason = null,
+      message,
+      detail,
+      detailTruncated = false,
+      parsedOutcome = null,
+    },
+  ) {
+    if (!RETRYABLE_STATUSES.has(status)) throw new TypeError('invalid worker outcome status: ' + status)
+    text(message, 'outcome message')
+    const report = normalizeWorkerReport(detail, detailTruncated, parsedOutcome)
+    const effectiveOutcome = outcome ?? report?.outcome ?? null
+    const effectiveReason = (typeof reason === 'string' && reason.trim()) ? reason.trim().slice(0, 600) : (report?.reason ?? null)
+    return this.#transaction(() => {
+      const ticket = this.get(id),
+        run = this.meta()
+      if (
+        !ticket ||
+        !run ||
+        ticket.status !== 'RUNNING' ||
+        ticket.lease !== lease ||
+        !lease ||
+        ticket.attempt !== attempt ||
+        ticket.childId !== childId
+      ) {
+        return false
+      }
+      if (run.mode === 'cancelled' && status !== 'NEEDS_ATTENTION') return false
+      const changed = this.#db
+        .prepare("UPDATE tickets SET status=?, message=? WHERE id=? AND status='RUNNING' AND lease=?")
+        .run(status, message, id, lease)
+      if (changed.changes !== 1) return false
+      const updated = this.get(id)
+      if (report) {
+        this.#event('worker_report', updated, 'Worker final report recorded', {
+          ...report,
+          ...(effectiveOutcome && { outcome: effectiveOutcome }),
+          ...(effectiveReason && { reason: effectiveReason }),
+          runId: run.runId,
+          ticketId: id,
+          attempt,
+          childId,
+          lease,
+          sourceSha: null,
+        })
+      }
+      this.#event(
+        status.toLowerCase(),
+        updated,
+        message,
+        {
+          from: 'RUNNING',
+          to: status,
+          lease,
+          message,
+          ...(effectiveOutcome && { outcome: effectiveOutcome }),
+          ...(effectiveReason && { reason: effectiveReason }),
+        },
+        true,
+      )
+      return true
+    })
+  }
+
+  /**
+   * Persist a worker report for an attempt whose ticket row was already transitioned
+   * (e.g., stopped via stopWorker, deferred on transient retry, or cancelled).
+   */
+  recordWorkerReport(
+    id,
+    {
+      attempt,
+      childId,
+      lease = null,
+      sourceSha = null,
+      detail,
+      detailTruncated = false,
+      outcome = null,
+      reason = null,
+      parsedOutcome = null,
+    },
+  ) {
+    const report = normalizeWorkerReport(detail, detailTruncated, parsedOutcome)
+    if (!report) return false
+    const effectiveOutcome = outcome ?? report.outcome ?? null
+    const effectiveReason = (typeof reason === 'string' && reason.trim()) ? reason.trim().slice(0, 600) : (report.reason ?? null)
+    return this.#transaction(() => {
+      const ticket = this.get(id),
+        run = this.meta()
+      if (!ticket || !run || ticket.attempt !== attempt || ticket.childId !== childId) return false
+      const dup = this.#db
+        .prepare(
+          "SELECT 1 FROM events WHERE type='worker_report' AND ticketId=? AND attempt=? AND json_extract(details,'$.childId')=? LIMIT 1",
+        )
+        .get(id, attempt, childId)
+      if (dup) return false
+      this.#event('worker_report', ticket, 'Worker final report recorded', {
+        ...report,
+        ...(effectiveOutcome && { outcome: effectiveOutcome }),
+        ...(effectiveReason && { reason: effectiveReason }),
+        runId: run.runId,
+        ticketId: id,
+        attempt,
+        childId,
+        ...(lease !== null && { lease }),
+        sourceSha,
+      })
       return true
     })
   }
@@ -2309,7 +2548,7 @@ export class RunStore {
     return this.#transaction(() => {
       if (this.meta()?.mode === 'cancelled') return false
       const ticket = this.get(id)
-      if (!ticket || ticket.status !== 'NEEDS_ATTENTION' || this.#hasIntent(id)) return false
+      if (!ticket || !RETRYABLE_STATUSES.has(ticket.status) || this.#hasIntent(id)) return false
       if (isolated) {
         const reserve = this.#db.prepare('INSERT OR IGNORE INTO retired_resources(kind,value) VALUES (?,?)')
         for (const [kind, value] of resourceKeys(ticket)) reserve.run(kind, value)

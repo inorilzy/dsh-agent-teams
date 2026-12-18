@@ -4,10 +4,190 @@ import { isReadOnlyTicket } from './selection.mjs'
 
 export const WORKER_REPORT_LIMIT = 4096
 export const HANDOFF_CONTEXT_LIMIT = 12000
+export const WORKER_OUTCOMES = Object.freeze(['done', 'blocked', 'failed', 'no_changes'])
+const OUTCOME_SET = new Set(WORKER_OUTCOMES)
+const REPORT_VIEW_STATUSES = new Set([
+  'SUBMITTED',
+  'PUBLISHING',
+  'INTEGRATED',
+  'NEEDS_ATTENTION',
+  'REJECTED',
+  'BLOCKED',
+  'CANCELLED',
+])
 const historyLimit = 2
 const contextReportLimit = 16
 const contextTextLimit = 1400
 const listFields = ['changes', 'tests', 'risks', 'nextSteps']
+const reportJsonKeys = new Set(['outcome', 'reason', 'summary', 'artifacts', ...listFields])
+
+function compactReason(value, limit = 280) {
+  if (typeof value !== 'string') return null
+  const clean = value.replace(/\u0000/g, '').replace(/\s+/g, ' ').trim()
+  return clean ? clean.slice(0, limit) : null
+}
+
+function classifyOutcome(raw) {
+  if (typeof raw !== 'string') {
+    const fallback = raw === undefined || raw === null ? '' : String(raw).trim()
+    return { outcome: null, rawOutcome: fallback || String(raw), invalid: true }
+  }
+  const trimmed = raw.trim()
+  const lower = trimmed.toLowerCase()
+  if (OUTCOME_SET.has(lower)) return { outcome: lower, rawOutcome: trimmed, invalid: false }
+  return { outcome: null, rawOutcome: trimmed, invalid: true }
+}
+
+function matchOutcomeLine(line) {
+  let s = line.trim()
+  if (!s) return null
+  s = s.replace(/^(?:>\s*)+/, '').replace(/^[-*+]\s+/, '').trim()
+  if (/^`[^`]+`$/.test(s)) s = s.slice(1, -1).trim()
+  if (/^(\*\*|__)([\s\S]+)\1$/.test(s)) s = s.slice(2, -2).trim()
+  const match =
+    /^(?:`|\*\*|__)?DAG-Outcome(?:`|\*\*|__)?\s*[:：]\s*(?:`|\*\*|__)?([A-Za-z0-9_-]+)(?:`|\*\*|__)?(?:\s*(?:[—–:：|]|-\s|\()\s*(.+?)\)?)?\s*$/i.exec(
+      s,
+    )
+  if (!match) return null
+  return { rawToken: match[1], inlineReason: compactReason(match[2] ?? '') }
+}
+
+function isReportLikeObject(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false
+  if (typeof obj.summary === 'string' && obj.summary.trim()) return true
+  if (typeof obj.reason === 'string' && obj.reason.trim()) return true
+  if (listFields.some((key) => Array.isArray(obj[key]))) return true
+  const keys = Object.keys(obj)
+  return keys.length > 0 && keys.every((key) => reportJsonKeys.has(key))
+}
+
+function extractPlainSummary(text) {
+  const lines = text.split(/\r?\n/)
+  let fence = null
+  let fallbackHeading = null
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim()
+    const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed)
+    if (fenceMatch) {
+      const marker = fenceMatch[1]
+      if (!fence) fence = { char: marker[0], len: marker.length }
+      else if (marker[0] === fence.char && marker.length >= fence.len && trimmed === marker) fence = null
+      continue
+    }
+    if (fence || !trimmed) continue
+    if (matchOutcomeLine(trimmed)) continue
+    if (/^\|?(?:\s*:?-{3,}:?\s*\|)+\s*$/.test(trimmed)) continue
+    if (/^#{1,6}\s+/.test(trimmed)) {
+      if (!fallbackHeading) fallbackHeading = compactReason(trimmed.replace(/^#{1,6}\s+/, ''))
+      continue
+    }
+    const candidate = compactReason(trimmed.replace(/^[-*+]\s+/, '').replace(/^>\s*/, ''))
+    if (candidate) return candidate
+  }
+  return fallbackHeading
+}
+
+/**
+ * Extract the explicit worker outcome declaration (`done` | `blocked` | `failed` | `no_changes`)
+ * from either a structured JSON report (`outcome` field) or a standalone `DAG-Outcome:` line.
+ * Tolerates custom Markdown summaries (Chinese text, headings, tables) and skips code fences.
+ * Missing or invalid values return `outcome: null` so legacy compatibility applies.
+ */
+export function parseWorkerOutcome(detail) {
+  if (typeof detail !== 'string' || !detail.length) {
+    return { outcome: null, rawOutcome: null, source: null, invalid: false, reason: null }
+  }
+  const text = detail.replace(/\u0000/g, '').trim()
+  if (!text) return { outcome: null, rawOutcome: null, source: null, invalid: false, reason: null }
+
+  // 1. Whole-report JSON or single fenced JSON block.
+  try {
+    const fenced = /^```(?:json)?\s*\n([\s\S]*?)\n```$/i.exec(text)
+    const candidate = fenced ? fenced[1] : text
+    if (candidate.trimStart().startsWith('{')) {
+      const value = JSON.parse(candidate)
+      if (value && typeof value === 'object' && !Array.isArray(value)) {
+        const reason = compactReason(value.reason) ?? compactReason(value.summary)
+        if (Object.hasOwn(value, 'outcome') && value.outcome !== undefined && value.outcome !== null) {
+          return { ...classifyOutcome(value.outcome), source: 'json', reason }
+        }
+        return { outcome: null, rawOutcome: null, source: null, invalid: false, reason }
+      }
+    }
+  } catch {
+    // Fall through to line/block scanning.
+  }
+
+  // 2. Standalone `DAG-Outcome:` line outside fenced code blocks (take the last match),
+  //    plus fallback capture of a trailing report-like JSON fenced block.
+  const lines = text.split(/\r?\n/)
+  let fence = null
+  let blockLang = ''
+  let blockLines = []
+  let lastMarker = null
+  let lastJsonBlock = null
+
+  for (const line of lines) {
+    const trimmed = line.trim()
+    const fenceMatch = /^(`{3,}|~{3,})(.*)$/.exec(trimmed)
+    if (fenceMatch) {
+      const marker = fenceMatch[1]
+      if (!fence) {
+        fence = { char: marker[0], len: marker.length }
+        blockLang = fenceMatch[2].trim().toLowerCase()
+        blockLines = []
+      } else if (marker[0] === fence.char && marker.length >= fence.len && fenceMatch[2].trim() === '') {
+        if (!blockLang || blockLang === 'json') {
+          try {
+            const parsed = JSON.parse(blockLines.join('\n'))
+            if (
+              isReportLikeObject(parsed) &&
+              Object.hasOwn(parsed, 'outcome') &&
+              parsed.outcome !== undefined &&
+              parsed.outcome !== null
+            ) {
+              lastJsonBlock = {
+                ...classifyOutcome(parsed.outcome),
+                source: 'json-block',
+                reason: compactReason(parsed.reason) ?? compactReason(parsed.summary),
+              }
+            }
+          } catch {
+            // Non-JSON code block: ignore.
+          }
+        }
+        fence = null
+        blockLang = ''
+        blockLines = []
+      } else {
+        blockLines.push(line)
+      }
+      continue
+    }
+    if (fence) {
+      blockLines.push(line)
+      continue
+    }
+    const matched = matchOutcomeLine(line)
+    if (matched) lastMarker = matched
+  }
+
+  const plainReason = extractPlainSummary(text)
+  if (lastMarker) {
+    return {
+      ...classifyOutcome(lastMarker.rawToken),
+      source: 'marker',
+      reason: lastMarker.inlineReason ?? plainReason,
+    }
+  }
+  if (lastJsonBlock) {
+    return {
+      ...lastJsonBlock,
+      reason: lastJsonBlock.reason ?? plainReason,
+    }
+  }
+  return { outcome: null, rawOutcome: null, source: null, invalid: false, reason: plainReason }
+}
 
 /** Resolve the effective model label for a ticket (actual runtime route over approved/frozen route). */
 export function effectiveModelLabel(ticket, modelRoutes = null) {
@@ -20,43 +200,97 @@ export function effectiveModelLabel(ticket, modelRoutes = null) {
 }
 
 /** Old workers may return plain text, malformed JSON, or no report at all. */
-export function normalizeWorkerReport(detail, alreadyTruncated = false) {
+export function normalizeWorkerReport(detail, alreadyTruncated = false, parsedOverride = null) {
   if (typeof detail !== 'string' || !detail.length) return null
   const text = detail.slice(0, WORKER_REPORT_LIMIT).replace(/\u0000/g, '').trim()
   if (!text) return null
   const truncated = alreadyTruncated === true || detail.length > WORKER_REPORT_LIMIT
+  const parsed = parsedOverride ?? parseWorkerOutcome(detail)
   let structured = null
   try {
     const fenced = /^```(?:json)?\s*\n([\s\S]*?)\n```$/i.exec(text)
     const value = JSON.parse(fenced ? fenced[1] : text)
-    if (value && typeof value === 'object' && !Array.isArray(value) &&
-        typeof value.summary === 'string' && value.summary.trim() &&
-        listFields.every((key) => value[key] === undefined ||
-          (Array.isArray(value[key]) && value[key].every((item) => typeof item === 'string')))) {
-      structured = { summary: value.summary.slice(0, 1200) }
+    const summaryText =
+      typeof value?.summary === 'string' && value.summary.trim()
+        ? value.summary
+        : typeof value?.reason === 'string' && value.reason.trim()
+          ? value.reason
+          : null
+    if (
+      value &&
+      typeof value === 'object' &&
+      !Array.isArray(value) &&
+      summaryText &&
+      listFields.every(
+        (key) =>
+          value[key] === undefined ||
+          (Array.isArray(value[key]) && value[key].every((item) => typeof item === 'string')),
+      )
+    ) {
+      structured = { summary: summaryText.slice(0, 1200) }
+      if (parsed.outcome) structured.outcome = parsed.outcome
+      if (typeof value.reason === 'string' && value.reason.trim())
+        structured.reason = value.reason.trim().slice(0, 600)
       for (const key of listFields)
         structured[key] = (value[key] ?? []).slice(0, 8).map((item) => item.slice(0, 320))
     }
   } catch {
     // Preserve the bounded original text; formatting never prevents submission.
   }
-  return { version: 1, text, structured, truncated }
+  return {
+    version: 1,
+    text,
+    structured,
+    truncated,
+    outcome: parsed.outcome ?? null,
+    ...(parsed.invalid && parsed.rawOutcome ? { invalidOutcome: parsed.rawOutcome } : {}),
+    ...(parsed.reason ? { reason: parsed.reason } : {}),
+  }
 }
 
 /** A malformed diagnostic is skipped without hiding the rest of a run. */
 export function decodeWorkerReport(event) {
   try {
     const value = JSON.parse(event.details)
-    if (value?.version !== 1 || value.ticketId !== event.ticketId || value.attempt !== event.attempt ||
-        !Number.isSafeInteger(value.attempt) || value.attempt < 1 ||
-        !['runId', 'ticketId', 'childId', 'sourceSha'].every((key) =>
-          typeof value[key] === 'string' && value[key].length > 0 && value[key].length <= 256)) return null
-    if (value.lease !== undefined &&
-        (typeof value.lease !== 'string' || !value.lease.length || value.lease.length > 256)) return null
+    const validSourceSha =
+      value.sourceSha === null ||
+      (typeof value.sourceSha === 'string' && value.sourceSha.length > 0 && value.sourceSha.length <= 256)
+    if (
+      value?.version !== 1 ||
+      value.ticketId !== event.ticketId ||
+      value.attempt !== event.attempt ||
+      !Number.isSafeInteger(value.attempt) ||
+      value.attempt < 1 ||
+      !['runId', 'ticketId', 'childId'].every(
+        (key) => typeof value[key] === 'string' && value[key].length > 0 && value[key].length <= 256,
+      ) ||
+      !validSourceSha
+    ) {
+      return null
+    }
+    if (
+      value.lease !== undefined &&
+      (typeof value.lease !== 'string' || !value.lease.length || value.lease.length > 256)
+    ) {
+      return null
+    }
     const report = normalizeWorkerReport(value.text, value.truncated)
     if (!report) return null
+    const savedOutcome =
+      typeof value.outcome === 'string' && OUTCOME_SET.has(value.outcome) ? value.outcome : null
+    const savedInvalid =
+      typeof value.invalidOutcome === 'string' && value.invalidOutcome.trim()
+        ? value.invalidOutcome.trim().slice(0, 80)
+        : null
+    const savedReason = compactReason(value.reason)
+    const outcome = savedOutcome ?? report.outcome ?? null
+    const reason = savedReason ?? report.reason ?? null
+    const invalidOutcome = outcome ? null : (savedInvalid ?? report.invalidOutcome ?? null)
     return {
       ...report,
+      outcome,
+      ...(invalidOutcome ? { invalidOutcome } : {}),
+      ...(reason ? { reason } : {}),
       runId: value.runId,
       ticketId: value.ticketId,
       attempt: value.attempt,
@@ -70,13 +304,23 @@ export function decodeWorkerReport(event) {
   }
 }
 
-/** Only the exact accepted submission may carry a current report. */
+/** Only the exact accepted or settled attempt may carry a current report. */
 export function workerReportView(reports = [], row, runId) {
   const own = reports.filter((r) => r.runId === runId && r.ticketId === row.id)
-  const current = own.find((r) =>
-    ['SUBMITTED', 'PUBLISHING', 'INTEGRATED', 'NEEDS_ATTENTION'].includes(row.status) &&
-    r.attempt === row.attempt && r.childId === row.childId && r.sourceSha === row.sourceSha) ?? null
-  return { workerReport: current, previousWorkerReports: own.filter((r) => r !== current).slice(0, historyLimit) }
+  const rowSha = row.sourceSha ?? null
+  const current =
+    own.find(
+      (r) =>
+        REPORT_VIEW_STATUSES.has(row.status) &&
+        r.attempt === row.attempt &&
+        r.childId === row.childId &&
+        (r.sourceSha ?? null) === rowSha,
+    ) ?? null
+  return {
+    workerOutcome: current?.outcome ?? null,
+    workerReport: current,
+    previousWorkerReports: own.filter((r) => r !== current).slice(0, historyLimit),
+  }
 }
 
 /** Bound the whole context, including provenance, rather than each report alone. */

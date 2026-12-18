@@ -28,6 +28,8 @@ const SETTLES_TICKET = new Set([
   'submitted',
   'publishing',
   'integrated',
+  'rejected',
+  'blocked',
   'needs_attention',
   'worker_stop_requested',
   'cancelled',
@@ -163,6 +165,8 @@ export function runTiming(events, now) {
         t.submittedAt = at
         break
       case 'needs_attention':
+      case 'rejected':
+      case 'blocked':
       case 'worker_stop_requested':
         inAttention.add(t)
         break

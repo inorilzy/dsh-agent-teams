@@ -111,6 +111,7 @@ test('a successful model report cannot substitute for the stamped Git completion
   const failed = await until(async () => { const s = await f.co.status(f.query); return s.tickets[0].status === 'NEEDS_ATTENTION' && s })
   assert.equal(failed.complete, false)
   assert.equal(failed.tickets[0].sourceSha, null)
-  assert.equal(failed.tickets[0].workerReport, null)
+  assert.equal(failed.tickets[0].workerReport.sourceSha, null)
+  assert.match(failed.tickets[0].workerReport.text, /Work is complete and all tests pass/)
   assert.deepEqual(failed.tickets[0].previousWorkerReports, [])
 })

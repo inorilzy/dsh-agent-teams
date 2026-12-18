@@ -511,6 +511,14 @@ export async function verifySource(repo, path, branch, baseSha) {
   return state.head
 }
 
+/** Verify a no_changes worker left its worktree clean at the exact frozen base without new commits. */
+export async function verifyNoChanges(repo, path, branch, baseSha) {
+  const state = await inspectWorktree(repo, path, branch, baseSha, { resume: true })
+  verify(state.clean, 'Ticket declared no_changes but left uncommitted changes in the worktree')
+  verify(state.head === oid(baseSha), 'Ticket declared no_changes but created new commits on the ticket branch')
+  return state.head
+}
+
 /** Repository paths that differ between two commits. -z keeps unusual names unquoted; renames count as delete plus add. */
 export async function changedFiles(repo, fromSha, toSha) {
   const out = await git(repo, 'diff', '--name-only', '--no-renames', '-z', oid(fromSha), oid(toSha), '--')
