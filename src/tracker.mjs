@@ -216,9 +216,15 @@ export function mergeImportedManifest(imported, overrides = {}) {
       ...(nextDeps !== undefined ? { depends_on: nextDeps } : {}),
       ...(ov.verify !== undefined ? { verify: ov.verify } : {}),
       ...(ov.agent !== undefined ? { agent: ov.agent } : {}),
+      ...(ov.kind !== undefined ? { kind: ov.kind } : {}),
+      ...(ov.route !== undefined ? { route: ov.route } : {}),
+      ...(ov.models !== undefined ? { models: ov.models } : {}),
       ...(ov.files !== undefined ? { files: ov.files } : {}),
+      ...(ov.produces !== undefined ? { produces: ov.produces } : {}),
+      ...(ov.consumes !== undefined ? { consumes: ov.consumes } : {}),
       ...(ov.finalVerifier !== undefined ? { finalVerifier: ov.finalVerifier } : {}),
       ...(ov.final_verifier !== undefined ? { final_verifier: ov.final_verifier } : {}),
+      ...(ov.contextInputs !== undefined ? { contextInputs: ov.contextInputs } : {}),
       ...(ov.context_inputs !== undefined ? { context_inputs: ov.context_inputs } : {}),
     }
   })

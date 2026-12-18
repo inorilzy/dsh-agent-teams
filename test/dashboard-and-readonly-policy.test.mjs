@@ -532,7 +532,18 @@ test('tools/pre-execute reads readOnly from children/<childId>.json and enforces
   const codeChild = makeChildAgent(writableId, 'dsh-agent-teams/r-ro/CODE#1')
   const preExecute = h.events.get('tools/pre-execute')
 
-  const allowedTools = ['read', 'read_image', 'glob', 'grep', 'dag_ask', 'dag_reply', 'dag_mailbox', 'dag_artifact']
+  const allowedTools = [
+    'read',
+    'read_image',
+    'glob',
+    'grep',
+    'web_search',
+    'web_fetch',
+    'dag_ask',
+    'dag_reply',
+    'dag_mailbox',
+    'dag_artifact',
+  ]
   for (const name of allowedTools) {
     const res = await preExecute({ agent: roChild, name }, async () => ({ kind: 'allow' }))
     assert.equal(res.kind, 'allow', 'read-only worker should allow ' + name)
@@ -548,7 +559,28 @@ test('tools/pre-execute reads readOnly from children/<childId>.json and enforces
     assert.equal(res.kind, 'deny', 'read-only worker must deny ' + name)
     assert.equal(nextCalled, false)
     assert.match(res.reason, /Read-only DAG workers cannot modify files or execute shell commands/)
+    assert.match(res.reason, /web_search, web_fetch/)
   }
+
+  // Pre-DAG investigation subagent also allows web_search and web_fetch while blocking write/shell tools.
+  const presetSubagent = h.tools.get('dag_preset_subagent')
+  const invStart = await presetSubagent.execute(
+    { preset: 'explorer', description: 'Lookup external docs', prompt: 'Search official docs' },
+    { agent: h.root, signal: new AbortController().signal },
+  )
+  const invAgent = {
+    id: invStart.subagentId,
+    session: { header: { id: invStart.subagentId, origin: 'subagent', parentSession: 'root', delegationDepth: 1, cwd: repoDir } },
+  }
+  for (const name of ['read', 'read_image', 'glob', 'grep', 'web_search', 'web_fetch']) {
+    const res = await preExecute({ agent: invAgent, name }, async () => ({ kind: 'allow' }))
+    assert.equal(res.kind, 'allow', 'pre-DAG investigator should allow ' + name)
+  }
+  for (const name of ['write', 'edit', 'pwsh', 'bash', 'dag_run']) {
+    const res = await preExecute({ agent: invAgent, name }, async () => ({ kind: 'allow' }))
+    assert.equal(res.kind, 'deny', 'pre-DAG investigator must deny ' + name)
+  }
+  h.activations.at(-1).handle.resolve({ stopReason: 'completed', output: [] })
 
   // Writable DAG worker is still allowed to edit files and run shell commands, but cannot spawn subagents.
   for (const name of ['write', 'edit', 'pwsh', 'bash']) {
@@ -709,6 +741,10 @@ test('captain prompts and dag_run/dag_add descriptions reflect per-session isola
     assert.match(sys, /models:\s*\[\{/)
     assert.match(sys, /\+ 添加并行模型/)
     assert.match(sys, /downstream synthesis ticket/i)
+    assert.match(sys, /"reviewer",\s*"auditor",\s*or\s*"explorer"\s*without files,\s*produces,\s*or\s*verify/i)
+    assert.match(sys, /kind:\s*"code"/i)
+    assert.match(sys, /web_search,\s*web_fetch/)
+    assert.match(sys, /produces,\s*consumes,\s*context_inputs/)
 
     const runDesc = h.tools.get('dag_run').description
     assert.match(runDesc, /independently per top-level session/i)
@@ -716,12 +752,19 @@ test('captain prompts and dag_run/dag_add descriptions reflect per-session isola
     assert.match(runDesc, /"review".*"audit".*"explore".*"readonly"/i)
     assert.match(runDesc, /models:/)
     assert.match(runDesc, /report\.md/)
+    assert.match(runDesc, /produces,\s*consumes,\s*context_inputs/)
+    assert.match(runDesc, /"reviewer",\s*"auditor",\s*or\s*"explorer".*default to read-only automatically/i)
+    assert.match(runDesc, /web_search and web_fetch/i)
 
     const addDesc = h.tools.get('dag_add').description
     assert.match(addDesc, /kind/i)
     assert.match(addDesc, /models/i)
     assert.match(addDesc, /report\.md/)
     assert.match(addDesc, /top-level session/i)
+    assert.match(addDesc, /web_search and web_fetch/i)
+
+    const presetDesc = h.tools.get('dag_preset_subagent').description
+    assert.match(presetDesc, /web_search,\s*web_fetch/)
 
     const step = h.events.get('agent/pre-step')
     const userMsg = { id: 'u1', source: { kind: 'user' }, content: [{ type: 'text', text: '/dag 多模型审查代码' }] }
@@ -735,6 +778,9 @@ test('captain prompts and dag_run/dag_add descriptions reflect per-session isola
     assert.match(directive, /per top-level session/i)
     assert.match(directive, /\+ 添加并行模型/)
     assert.match(directive, /synthesis ticket/i)
+    assert.match(directive, /"reviewer"\|"auditor"\|"explorer"/)
+    assert.match(directive, /web_search\/web_fetch/)
+    assert.match(directive, /produces,\s*consumes,\s*context_inputs/)
   } finally {
     await h.close()
   }
