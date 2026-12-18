@@ -83,11 +83,11 @@ window.__ModuleLoader__.load({
         name: '验收员',
         description: '验收员（建议普通模型）：运行真实宿主、浏览器和 SDK 验收，如实记录结果',
         instructions:
-          'Run the acceptance the ticket names against real hosts, browsers or SDKs. Verify the current host OS first; for other target OS platforms not present here, run platform-independent checks, mark platform-specific items NOT RUN (deferred: <OS>), and list follow-up verification steps. For UI or interactive changes, capture screenshots of the live state, inspect every screenshot directly with read_image to confirm layout, alignment, copy and data, and record the screenshot paths. Mark each acceptance item VERIFIED, PARTIAL, MISSING or NOT RUN with the exact command and its output; run every command yourself instead of trusting an earlier report. A missing environment is NOT RUN, never VERIFIED; wording such as should, probably or seems is not evidence. You may fix test fixtures and harnesses, not production code; report defects instead of fixing them. Declare the outcome explicitly (DAG-Outcome: done|no_changes|failed|blocked or JSON outcome): when acceptance passes with a committed acceptance record, commit it and declare done; when acceptance passes with no repository changes (read-only verification), leave the worktree clean and declare no_changes; when acceptance fails, declare failed with clear reasons and evidence in the report instead of relying on omitting a commit; when blocked by a missing environment or prerequisite, declare blocked with what is missing.',
+          'Run the acceptance the ticket names against real hosts, browsers or SDKs. Verify the current host OS first; for other target OS platforms not present here, run platform-independent checks, mark platform-specific items NOT RUN (deferred: <OS>), and list follow-up verification steps. For UI or interactive changes, capture screenshots of the live state, inspect every screenshot directly with read_image to confirm layout, alignment, copy and data, and record the screenshot paths. Record the actual operations and results for each required item; never claim an unexecuted check passed or rely on an earlier report. A missing environment is NOT RUN. Report defects instead of fixing them. For independent final verification, leave the candidate unchanged, do not commit code or evidence, and return the required JSON receipt exactly as specified in the final verification task. Only for ordinary Git tickets, follow the ticket completion protocol and declare the outcome explicitly (DAG-Outcome: done|no_changes|failed|blocked or JSON outcome): when acceptance passes with a committed acceptance record, commit it and declare done; when acceptance passes with no repository changes (read-only verification), leave the worktree clean and declare no_changes; when acceptance fails, declare failed with clear reasons and evidence in the report instead of relying on omitting a commit; when blocked by a missing environment or prerequisite, declare blocked with what is missing.',
         provider: '',
         model: '',
         reasoningEffort: '',
-        maxConcurrent: 1,
+        maxConcurrent: 0,
       },
       explorer: {
         name: '探索',
@@ -180,7 +180,7 @@ window.__ModuleLoader__.load({
 [data-tone=work]>.dtd-dot,.dtd-bar [data-dag-segment=work],.dtd-dot[data-tone=work] {background:var(--dtd-work)}
 [data-tone=wait]>.dtd-dot,.dtd-dot[data-tone=wait] {background:var(--dtd-wait)}
 .dtd-progress [data-tone=wait]>.dtd-dot,.dtd-progress .dtd-dot[data-tone=wait],.dtd-bar [data-dag-segment=wait] {background:var(--dtd-pending)}
-[data-tone=done]>.dtd-dot,.dtd-bar [data-dag-segment=done],.dtd-dot[data-tone=done] {background:var(--dtd-done)}
+[data-tone=done]>.dtd-dot,.dtd-bar [data-dag-segment=done],.dtd-dot[data-tone=done],.dtd-bar [data-dag-segment=verified],.dtd-dot[data-tone=verified] {background:var(--dtd-done)}
 .dtd-bar [data-dag-segment=superseded],.dtd-dot[data-tone=superseded] {background:var(--dtd-pending)}
 [data-tone=blocked]>.dtd-dot,.dtd-bar [data-dag-segment=blocked],.dtd-dot[data-tone=blocked] {background:var(--dtd-blocked)}
 [data-tone=rejected]>.dtd-dot,.dtd-bar [data-dag-segment=rejected],.dtd-dot[data-tone=rejected] {background:var(--dtd-rejected)}
@@ -1613,12 +1613,29 @@ window.__ModuleLoader__.load({
       }
     }
 
+    function replacementFor(supersessions, id) {
+      return supersessions && Object.hasOwn(supersessions, id) ? supersessions[id] : null
+    }
+
+    function verificationReceipt(run, ticket) {
+      const final = run.finalVerification
+      if (!ticket.finalVerifier || !final?.tipSha || final.tipSha !== run.verifiedSha) return null
+      return final.receipts?.find((r) =>
+        r.ticketId === ticket.id && r.attempt === ticket.attempt && r.candidateSha === final.tipSha)
+    }
+
     function ticketView(ticket, byId, mode, run) {
-      const missing = ticket.dependsOn.filter((id) => byId.get(id)?.status !== 'INTEGRATED')
-      const readOnly = readOnlyKind(ticket)
+      const missing = ticket.dependsOn.filter((id) =>
+        byId.get(id)?.status !== 'INTEGRATED' && !(ticket.finalVerifier && replacementFor(run.supersessions, id)))
+      const readOnly = !ticket.finalVerifier && readOnlyKind(ticket)
       let [label, tone] = readOnly && ticket.status === 'INTEGRATED' ? ['已完成', 'done'] : states[ticket.status] ?? [ticket.status, 'neutral']
       let glyph = ticket.status === 'CANCELLED' ? 'cancelled' : tone
-      if (run.supersessions?.[ticket.id]) label = '已由后续工单替代'
+      if (replacementFor(run.supersessions, ticket.id)) [label, tone, glyph] = ['已由后续工单替代', 'superseded', 'superseded']
+      const receipt = verificationReceipt(run, ticket)
+      if (ticket.finalVerifier && ticket.status === 'INTEGRATED') {
+        if (receipt?.verdict === 'PASS') label = '验收完成'
+        else [label, tone, glyph] = ['待验证', 'wait', 'wait']
+      }
       if (isSafetyHalted(run) && ['PENDING', 'RUNNING', 'SUBMITTED', 'PUBLISHING'].includes(ticket.status))
         return { label: ticket.status === 'PENDING' ? '停止派工' : '待核对状态', tone: 'wait', glyph: 'wait', missing, readOnly }
       const wait = mode === 'staged' ? null : liveWait(ticket, run)
@@ -1667,16 +1684,20 @@ window.__ModuleLoader__.load({
       } else if (ticket.status === 'RUNNING' && life?.softTimeoutAt) {
         stage = (stage ? stage + ' · ' : '') + '已超过提醒阈值'
       }
-      return { label, tone, glyph, stage, missing, worker, readOnly, wait: ticket.status === 'PENDING' ? wait : null, outcome: ticketOutcome(ticket) }
+      return { label, tone, glyph, stage, missing, worker, readOnly, receipt, wait: ticket.status === 'PENDING' ? wait : null, outcome: ticketOutcome(ticket) }
     }
 
-    const isSafetyHalted = (run) => run.mode === 'active' && !run.complete && run.halted === true
+    const isSafetyHalted = (run) => run.mode === 'active' && run.halted === true
     const isHaltUnsaved = (run) => isSafetyHalted(run) && run.diagnostic?.includes('ledger write failed:')
 
     function runMode(run) {
       if (run.available === false) return '记录不可读取'
-      if (run.complete) return '已完成'
       if (isSafetyHalted(run)) return isHaltUnsaved(run) ? '已停住 · 状态未保存' : '已停住'
+      if (run.deliveryUnconfirmed) return '待核对交付版本'
+      if (run.complete) return run.attached === false ? '已完成（历史记录）' : '已完成'
+      if (verificationBlocked(run)) return run.finalVerification.state === 'failed' ? '最终验收失败' : '待验证'
+      if (run.mode === 'active' && run.runReview?.state === 'pending') return '等待人工签收'
+      if (run.mode === 'active' && run.finalVerification?.state === 'running') return '最终验收中'
       if (run.mode === 'active' && failedStatuses.some((s) => run.counts?.[s] > 0)) return '运行中 · 有待处理工单'
       if (run.mode === 'active' && run.finalPhase) return run.finalPhase.stage === 'bisect' ? '二分定位中' : '最终验收中'
       return modes[run.mode] ?? run.mode
@@ -1822,7 +1843,7 @@ window.__ModuleLoader__.load({
             ['工单分支', ticket.branch],
             ['基线提交', ticket.baseSha],
             ['成果提交', ticket.sourceSha],
-            ['已集成提交', ticket.landedSha],
+            [ticket.finalVerifier ? '验收版本' : '已集成提交', ticket.landedSha],
           ]
       ).concat(ticketTiming(timing, id)).filter(([, value]) => value)
       return h(
@@ -1907,12 +1928,12 @@ window.__ModuleLoader__.load({
           setBusy(false)
         }
       }
-      const blocked = busy || run.attached === false || run.mode !== 'active'
+      const blocked = busy || run.attached === false || run.mode !== 'active' || run.halted === true
       return h('section', { className: 'dtd-section', 'data-dag-final-review': '' },
-        h('h3', null, 'Final acceptance review'),
-        h('p', null, review.state === 'pending' ? 'Checks finished. Owner review is required.'
-          : review.state === 'approved' ? 'Accepted by the owner.'
-          : 'Changes requested. Submit fixes as new tickets.'),
+        h('h3', null, '人工签收'),
+        h('p', null, review.state === 'pending' ? '请核对以下版本和需求后签收。'
+          : review.state === 'approved' ? '已人工签收。'
+          : '已要求修改，请追加修复工单。'),
         h('p', null, 'Commit ', h('code', { title: review.commit }, review.commit.slice(0,12)),
           ' · Requirements ', h('code', { title: review.specHash }, review.specHash.slice(0,12))),
         review.state === 'pending' ?
@@ -1955,17 +1976,22 @@ window.__ModuleLoader__.load({
       const memberIds = [...new Set([...presets.map((p) => p.id), ...run.tickets.map((t) => t.agent ?? '')])]
       const memberOf = (t) => ({ name: memberName(t.agent, presets), color: memberColor(memberIds, t.agent ?? '') })
       const counts = run.counts
-      const complete = counts.INTEGRATED ?? 0
       const superseded = countSuperseded(run)
-      const resolved = complete + superseded
+      const finished = rows.filter(({ ticket: t }) => t.finalVerifier && t.status === 'INTEGRATED')
+      const verified = finished.filter(({ view }) => view.receipt?.verdict === 'PASS').length
+      const integrated = (counts.INTEGRATED ?? 0) - finished.length
+      const resolved = integrated + verified + superseded
       const count = (s) => counts[s] ?? 0
       const attention = failedStatuses.reduce((sum, s) => sum + count(s), 0)
       const halted = isSafetyHalted(run)
       const finalStage = run.mode === 'active' && !run.complete && !halted ? run.finalPhase?.stage : null
-      const badgeTone = halted ? 'warn' : attention > 0 ? 'blocked' : finalStage === 'bisect' ? 'warn' : finalStage === 'final' ? 'work' : 'neutral'
+      const waiting = verificationBlocked(run) && run.finalVerification.state === 'not_run'
+      const badgeTone = halted || waiting ? 'warn' : attention > 0 ? 'blocked'
+        : finalStage === 'bisect' ? 'warn' : finalStage === 'final' ? 'work' : 'neutral'
       const awaitingFinal = run.tickets.length > 0 && resolved === run.tickets.length && !run.complete && !halted && Boolean(run.finalPhase)
       const groups = [
-        ['done', '已集成', complete],
+        ['done', '已集成', integrated],
+        ...(verified ? [['verified', '已验收', verified]] : []),
         ['work', '进行中', rows.filter((r) => r.view.tone === 'work').length],
         ['wait', '等待', rows.filter((r) => r.view.tone === 'wait').length],
         ['rejected', '验收未通过', count('REJECTED')],
@@ -2111,7 +2137,7 @@ window.__ModuleLoader__.load({
             className: 'dtd-sr',
             max: run.total || 1,
             value: resolved,
-            'aria-label': superseded ? '已处理工单' : '已集成工单',
+            'aria-label': superseded || verified ? '已处理工单' : '已集成工单',
           }),
           h(
             'div',
@@ -2140,12 +2166,16 @@ window.__ModuleLoader__.load({
             h('p', { className: 'dtd-awaiting-final', 'data-dag-awaiting-final': '' }, superseded ? '工单已收齐，等待最终验收通过后完成' : '工单已全部集成，等待最终验收通过后完成'),
           h('p', { className: 'dtd-hint', 'data-dag-integration': '' }, integrationText(run.integration)),
           run.finalPhase && h(FinalPhaseBanner, { phase: run.finalPhase, serverNow: run.now, receivedAt: run.receivedAt }),
-          run.complete &&
+          run.complete && !halted &&
             run.integrationRef &&
             h(
               'p',
               { className: 'dtd-hint', 'data-dag-branch': '' },
-              '集成分支：' + run.integrationRef.replace(/^refs\/heads\//, '') + '（合并回工作分支后生效）',
+              '集成分支：' + run.integrationRef.replace(/^refs\/heads\//, ''),
+              run.attached !== false && /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(run.verifiedSha) &&
+                h('code', { style: { display: 'block' } }, 'git merge --ff-only ' + run.verifiedSha),
+              run.finalVerification?.state === 'skipped' &&
+                h('span', null, '独立验收已跳过：' + run.finalVerification.reason),
             ),
           run.trainPhase &&
             h('p', { className: 'dtd-hint', 'data-dag-train': run.trainPhase.bisect ? 'bisect' : run.trainPhase.stage, role: 'status' }, trainText(run.trainPhase)),
@@ -2439,7 +2469,7 @@ window.__ModuleLoader__.load({
             }),
           ),
         ),
-        h(TicketDetail, { ...focus, tickets, open, member: ownerOf(focus.ticket), supersession: supersessions?.[focus.ticket.id] }),
+        h(TicketDetail, { ...focus, tickets, open, member: ownerOf(focus.ticket), supersession: replacementFor(supersessions, focus.ticket.id) }),
       )
     }
 
@@ -2453,6 +2483,7 @@ window.__ModuleLoader__.load({
       rejected: 'M8 1.5a6.5 6.5 0 1 0 0 13a6.5 6.5 0 1 0 0-13M5.7 5.7l4.6 4.6M10.3 5.7l-4.6 4.6',
       held: 'M8 1.5a6.5 6.5 0 1 0 0 13a6.5 6.5 0 1 0 0-13M4.8 8h6.4',
       cancelled: 'M4 4l8 8M12 4l-8 8',
+      superseded: 'M2 8h11M9 4l4 4-4 4',
     }
     function StatusIcon({ tone, glyph = tone }) {
       if (tone === 'work') {
@@ -2485,7 +2516,8 @@ window.__ModuleLoader__.load({
     // Animate only observed work. An integrated ticket can still be cleaning up.
     // Without a live phase, preserve terminal states without inventing activity.
     function stepStates(ticket) {
-      const order = Object.keys(stages)
+      // Verification receipts are stored outside the product history.
+      const order = ticket.finalVerifier ? ['worktree', 'launch', 'agent', 'receipt'] : Object.keys(stages)
       const live = ['RUNNING', 'SUBMITTED', 'PUBLISHING'].includes(ticket.status)
       // A merge-train car is at the verify step while its train checks.
       const phase = ticket.livePhase?.stage
@@ -2559,7 +2591,7 @@ window.__ModuleLoader__.load({
       const upstream = ticket.dependsOn.length
         ? '上游 ' +
           ticket.dependsOn.join('、') +
-          (view.missing.length ? ' · 等待 ' + view.missing.join('、') : ' · 均已集成')
+          (view.missing.length ? ' · 等待 ' + view.missing.join('、') : ticket.finalVerifier ? ' · 均已处理' : ' · 均已集成')
         : '无上游工单'
       return h(
         'section',
@@ -2573,6 +2605,10 @@ window.__ModuleLoader__.load({
         ),
         h('p', null, upstream),
         supersession && h('p', null, '替代工单：' + supersession.replacementId + ' · ' + supersession.reason),
+        view.receipt && h('details', { 'data-dag-receipt': ticket.id },
+          h('summary', null, '验收依据 · ', h('code', { title: view.receipt.candidateSha }, view.receipt.candidateSha.slice(0, 12))),
+          ...view.receipt.results.map((item, index) =>
+            h('p', { key: index }, item.status + ' · ' + item.criterion + '：' + item.evidence))),
         h(DispatchEvidence, { ticket }),
         ticket.agent &&
           h('p', { className: 'dtd-hint' }, memberTag(member), ' · ' +
@@ -2902,6 +2938,31 @@ window.__ModuleLoader__.load({
         )
         .join(' ')
 
+    // Preset limits are shared across model overrides. Editing an owner or
+    // the run limit must immediately update the estimate shown for approval.
+    function planSummary(run, owners, workers, checkRows) {
+      const verifiers = run.tickets.filter((t) => t.finalVerifier)
+      const counts = new Map()
+      for (const t of verifiers) counts.set(owners[t.id], (counts.get(owners[t.id]) ?? 0) + 1)
+      let slots = 0
+      for (const [id, n] of counts) {
+        const cap = run.presets?.find((p) => p.id === id)?.maxConcurrent
+        slots += cap > 0 ? Math.min(n, cap) : n
+      }
+      const limit = Math.min(slots, run.hostMaxWorkers ?? 32, Math.max(1, Math.floor(Number(workers)) || 1))
+      const checkIds = new Set(run.tickets.flatMap((t) => t.verify ?? []))
+      const active = checkRows.filter((row) => row.users.length)
+      const commands = active.reduce((n, row) => n + row.commands.length, 0)
+      const checks = checkIds.size > active.length ? '自动检查 ' + checkIds.size + ' 项（命令待核对）'
+        : commands ? '自动命令 ' + commands + ' 条' : '自动命令 0 条（未配置）'
+      const decision = run.finalVerification
+      const acceptance = decision?.state === 'skipped' ? '跳过独立验收：' + decision.reason
+        : verifiers.length ? '最终验收 ' + verifiers.length + ' 人（最多并发 ' + limit + '）'
+        : '未安排独立验收'
+      return '实现 ' + (run.tickets.length - verifiers.length) + ' 票 → ' + acceptance + '｜' +
+        checks + '｜' + (run.reviewGate || run.runReview ? '需人工签收' : '无需人工签收')
+    }
+
     // A staged run waits for the user. Members are the presets that own tasks:
     // each member supplies defaults; work orders may override them independently. Approve starts dispatch; discard cancels the plan.
     function PlanReview({ run, refresh }) {
@@ -3047,7 +3108,7 @@ window.__ModuleLoader__.load({
         own: ownChecks.has(id),
         users: run.tickets.filter((t) => (t.verify ?? []).includes(id)).map((t) => t.id),
       }))
-      const unchecked = run.tickets.filter((t) => !(t.verify ?? []).length).map((t) => t.id)
+      const unchecked = run.tickets.filter((t) => !t.finalVerifier && !(t.verify ?? []).length).map((t) => t.id)
       const changed = owners !== null || routes !== null || ticketRoutes.size > 0 || clones.length > 0
       // A poll replaced the plan under review. Name the ticket difference when
       // it is cheap to compute; a change from preset or check edits has none.
@@ -3198,6 +3259,7 @@ window.__ModuleLoader__.load({
             memberIds.length + ' 名成员 · ' + run.tickets.length + ' 项任务 · ' + edges + ' 条依赖' +
               (parallelCount ? ' · ' + parallelCount + ' 个并行模型实例' : ''),
           ),
+          h('p', { 'data-dag-plan-summary': '' }, planSummary(run, currentOwners, run.maxWorkers ?? run.hostMaxWorkers ?? 16, checkRows)),
           h('p', { className: 'dtd-hint', 'data-dag-integration': '' }, integrationText(run.integration)),
         ),
         planChanged &&
@@ -3489,7 +3551,9 @@ window.__ModuleLoader__.load({
                 'p',
                 { className: 'dtd-hint', 'data-dag-unchecked': true },
                 unchecked.join('、') +
-                  ' 没有本票专属验收命令；候选仍会执行已集成工单的累计回归检查，通过后干净合并即集成。',
+                  (checkRows.some((row) => row.users.length)
+                    ? ' 没有本票专属验收命令；累计回归检查按集成模式与实际引用执行。'
+                    : ' 没有本票专属验收命令。'),
               )
             : null,
         ),
@@ -3889,9 +3953,9 @@ window.__ModuleLoader__.load({
       )
     }
 
-    const countSuperseded = (run) => Object.keys(run.supersessions ?? {}).length
-    const eligibleSupersessions = (tickets) => tickets.filter((t) => t.status === 'NEEDS_ATTENTION' && t.attempt > 0 &&
-      !tickets.some((child) => child.dependsOn.includes(t.id)))
+    const countSuperseded = (run) => run.counts?.SUPERSEDED ?? Object.keys(run.supersessions ?? {}).length
+    const eligibleSupersessions = (tickets) => tickets.filter((t) => !t.finalVerifier && t.status === 'NEEDS_ATTENTION' && t.attempt > 0 &&
+      !tickets.some((child) => !child.finalVerifier && child.dependsOn.includes(t.id)))
 
     function SupersedeTicket({ run, refresh, eligible }) {
       const [id, setId] = useState('')
@@ -3903,7 +3967,7 @@ window.__ModuleLoader__.load({
       const tickets = run.tickets
       const old = eligible.find((t) => t.id === id)
       const replacements = old ? tickets.slice(tickets.indexOf(old) + 1).filter((t) =>
-        t.status === 'INTEGRATED' && t.landedSha && (old.verify ?? []).every((c) => t.verify?.includes(c))) : []
+        !t.finalVerifier && t.status === 'INTEGRATED' && t.landedSha && (old.verify ?? []).every((c) => t.verify?.includes(c))) : []
       const replacement = replacements.find((t) => t.id === replacementId)
       async function submit() {
         if (!old || !replacement || !reason.trim() || inFlight.current) return
@@ -3951,6 +4015,33 @@ window.__ModuleLoader__.load({
       )
     }
 
+    // A single blocked verifier is not a whole-run failure while a peer is
+    // still working or a repair is queued. Never replay a previous candidate.
+    function verificationBlocked(run) {
+      const final = run.finalVerification
+      return run.mode === 'active' && !run.complete && !run.halted && !run.finalPhase &&
+        ['not_run', 'failed'].includes(final?.state) && final.tipSha && final.tipSha === run.verifiedSha &&
+        run.tickets.every((t) => t.status === 'INTEGRATED' || replacementFor(run.supersessions, t.id) ||
+          (t.finalVerifier && t.status === 'NEEDS_ATTENTION'))
+    }
+
+    function VerificationBlock({ run, openTicket }) {
+      const final = run.finalVerification
+      const failed = final.state === 'failed'
+      const blocked = run.tickets.filter((t) => t.finalVerifier && t.status === 'NEEDS_ATTENTION')
+      const receipt = blocked.map((t) => verificationReceipt(run, t))
+        .find((r) => r?.verdict === (failed ? 'FAIL' : 'NOT_RUN'))
+      const issue = receipt?.results.find((r) => r.status === receipt.verdict)
+      const reason = issue ? issue.criterion + '：' + issue.evidence : final.reason || '未收到有效验收依据'
+      const id = receipt?.ticketId ?? blocked[0]?.id
+      return h('div', { className: 'dtd-run-check-alert', 'data-dag-verification-block': final.state, role: 'status' },
+        h('span', null, h('strong', null, failed ? '最终验收失败' : '待验证'), ' · ',
+          h('code', { title: final.tipSha }, final.tipSha.slice(0, 12)), ' · ',
+          reason.length > 160 ? reason.slice(0, 160) + '…' : reason,
+          failed ? '。请让队长用 dag_add 追加修复工单。' : '。补齐条件后请让队长用 dag_retry 重试。'),
+        id && button('定位工单', () => openTicket(id), { 'aria-label': '定位工单 ' + id }))
+    }
+
     function RunWorkspace({ run, openChild, refresh }) {
       const [jump, setJump] = useState(null)
       const progress = useRef(null)
@@ -3966,7 +4057,8 @@ window.__ModuleLoader__.load({
       const eligible = run.mode === 'active' && run.attached !== false && run.verifiedSha
         ? eligibleSupersessions(run.tickets) : []
       return h('div', null,
-        h(RunDiagnosisCard, { diagnosis: run.runDiagnosis, tickets: run.tickets, openTicket, run }),
+        verificationBlocked(run) ? h(VerificationBlock, { run, openTicket })
+          : h(RunDiagnosisCard, { diagnosis: run.runDiagnosis, tickets: run.tickets, openTicket, run }),
         h('div', { ref: progress },
           h(RunProgress, { key: jump?.seq ?? 0, run, openChild, initialTicket: jump?.id, openTicket })),
         eligible.length > 0 && h(SupersedeTicket, { run, refresh, eligible,

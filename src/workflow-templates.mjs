@@ -1,9 +1,9 @@
-// Workflow templates expand to ordinary Git tickets. No runtime or state transition is added.
+import { prepareFinalPlan } from './final-plan.mjs'
 const phases = {
   design: ['设计', 'Inspect the existing behavior, settle requirements, interfaces and implementation boundaries. Do not implement the feature.', 'Record decisions, affected paths, and testable acceptance criteria.'],
   implement: ['实现', 'Read the integrated design record before changing code. Implement the feature and targeted tests; do not silently change the design.', 'Deliver the behavior and tests specified in the design.'],
   acceptance: ['验收', 'Exercise the implemented behavior against the design criteria and run the relevant checks. Do not fix production code in this stage.', 'Record commands, results and any environment gaps. Do not declare acceptance if a required check is missing or fails.'],
-  review: ['审查', 'Independently review the feature diff against the design and acceptance evidence. Do not change production code.', 'Record reviewed scope, findings and disposition. Report blocking findings instead of marking the ticket complete.'],
+  review: ['审查', 'Independently review the feature diff against the design and acceptance criteria. Do not change production code.', 'Record reviewed scope, findings and disposition. Report blocking findings instead of marking the ticket complete.'],
   reproduce: ['复现', 'Reproduce the bug on the unmodified baseline. Do not fix it or commit a failing test to the normal test suite.', 'Record the exact steps or command, expected and actual behavior, and a failing trace. If it cannot be reproduced, report a blocker.'],
   fix: ['修复', 'Use the reproduction record to identify the cause. Make the smallest fix and add a regression test that would fail on the baseline.', 'Deliver the root-cause fix and a passing regression test.'],
   regression: ['回归', 'Rerun the reproduction and the relevant regression tests on the fixed version. Do not repair production code in this stage.', 'Record proof that the reproduction no longer fails and that existing relevant behavior still passes.'],
@@ -12,7 +12,7 @@ const phases = {
   full: ['全量验证', 'Run the full applicable test suite and compare behavior against the original baseline. Do not repair production code in this stage.', 'Record coverage, exact commands and observed results. Report a blocker if the full applicable suite cannot pass or cannot run.'],
 }
 const workflows = {
-  feature: ['design', 'implement', 'acceptance', 'review'],
+  feature: ['design', 'implement', 'review', 'acceptance'],
   fix: ['reproduce', 'fix', 'regression'],
   refactor: ['baseline', 'batch', 'full'],
 }
@@ -33,7 +33,7 @@ export function parseTemplateCommand(command) {
   return { template, goal: goal.trim() }
 }
 
-export function draftWorkflow({ template, spec_id: specId, goal: rawGoal, batches }) {
+export function draftWorkflow({ template, spec_id: specId, goal: rawGoal, batches }, agents = {}) {
   if (typeof template !== 'string' || !Object.hasOwn(workflows, template))
     throw new TypeError('Unknown workflow template; use ' + templateNames)
   if (typeof specId !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,79}$/u.test(specId) ||
@@ -57,9 +57,15 @@ export function draftWorkflow({ template, spec_id: specId, goal: rawGoal, batche
     : [{ id, phase: id }])
   const tickets = ids.map(({ id, phase, scope, number }, i) => {
     const [label, instructions, criterion] = phases[phase]
+    // The final stage submits a receipt, never another product commit.
+    // Review writes a record, so do not assign it the read-only reviewer.
+    const finalVerifier = i === ids.length - 1
+    const agent = { implement: 'implementer', batch: 'implementer', fix: 'debugger' }[phase]
     const record = records + id + '.md'
     return {
       id,
+      ...(agent && Object.hasOwn(agents, agent) ? { agent } : {}),
+      ...(finalVerifier ? { finalVerifier } : {}),
       title: number ? label + ' ' + number : label,
       depends_on: i > 0 ? [ids[i - 1].id] : [],
       prompt: [
@@ -67,13 +73,15 @@ export function draftWorkflow({ template, spec_id: specId, goal: rawGoal, batche
         scope ? 'Batch scope: ' + scope : '',
         'Overall goal (context; do not take over other stages): ' + goal,
         i > 0 ? 'Read preceding stage records in ' + records + ' from your checkout.' : '',
-        'Commit a concise stage record at ' + record + '. Never include credentials or sensitive raw output.',
-        'If a required condition fails, report the blocker to the captain and do not produce a DAG-Complete receipt. Do not create a repair loop yourself.',
+        finalVerifier
+          ? 'Return only the structured verification receipt; do not edit files or commit evidence.'
+          : 'Commit a concise stage record at ' + record + '. Never include credentials or sensitive raw output.',
+        finalVerifier ? '' : 'If a required condition fails, report the blocker to the captain and do not produce a DAG-Complete receipt. Do not create a repair loop yourself.',
       ].filter(Boolean).join('\n\n'),
-      acceptance: [criterion, 'Commit the stage record at ' + record + '.'],
-      ...(['design', 'acceptance', 'review', 'reproduce', 'regression', 'full'].includes(phase)
+      acceptance: finalVerifier ? [criterion] : [criterion, 'Commit the stage record at ' + record + '.'],
+      ...(['design', 'review', 'reproduce'].includes(phase)
         ? { files: [record] } : {}),
     }
   })
-  return { spec_id: specId, tickets }
+  return prepareFinalPlan({ spec_id: specId, tickets }, agents)
 }
