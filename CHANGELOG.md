@@ -2,7 +2,7 @@
 
 版本号以 `package.json` 为准。条目整理自 Git 提交记录。
 
-## Unreleased
+## 0.23.0
 
 - **独立终验**（#84）：普通清单、模板与导入都默认在计划末尾安排独立验收，不自动给每张票增加命令。多个验收员分别检查同一最终 SHA，只交逐项证据，不提交报告；失败、未执行和明确跳过都不标为通过。追加或修复改变候选或计划后，旧结果失效。用户签收仍是独立步骤；修复导入终验票完成后的 GitHub issue 回写。
 - **验收与发布一致性**（#84）：显式自动命令在最终候选上执行；未配置命令不再记为通过，检查修改受控文件时不能发布为已验。合并列车二分后的前缀须复验，重连也不会补发已过时的完成通知。看板仅在整轮被验收挡住时提示原因，已替代的旧票与已集成分开计数。
@@ -12,6 +12,8 @@
 - **`worker-outcome` 显式结果协议与全路径报告持久化**：普通与只读 worker 支持通过 `DAG-Outcome: done|no_changes|failed|blocked` 或结构化 JSON `outcome` 显式声明结果（兼容 Markdown 加粗/斜体/列表/引用/反引号与占位示例行过滤；显式填写非法值时 fail-closed 转入 `NEEDS_ATTENTION` 并保留报告与原始值诊断）；新增独立的 `REJECTED`（验收未通过）与 `BLOCKED`（已受阻）状态并自动迁移历史账本；只读工单与非终验 `verifier` 工单支持 `no_changes` 无提交完成并落盘 `report.md`（导入的 `verifier` 无提交完成同步触发 GitHub issue 回写），所有结束路径均持久化最终报告并在 `dag_status`、看板与队长通知中直接呈现原因摘要与本工单分支 `git commit` 预授权说明。
 - **只读预设自动推导、联网白名单与导入覆盖补齐**：`reviewer`、`auditor`、`explorer` 工单省略 `kind` 且未声明 `files`、`produces`、`verify`、`finalVerifier` 时自动按只读（`review`/`audit`/`explore`）运行（需提交改动时声明 `files` 或 `kind: "code"`），执行前计划审查改派负责人及批准（含 `cloneOf` 并行克隆）时实时切换并重算只读徽章、并行提示与隐式 `report.md`；只读工单与预研子智能体白名单放行 `web_search`、`web_fetch`（只读工单共 10 项）；`import_from` 逐票覆盖完整透传 `kind`、`route`、`models`、`produces`、`consumes` 与 `context_inputs`/`contextInputs`。
 - **失败/受阻工单替代与重试基线刷新闭环**：看板「用已集成工单替代旧失败工单」（`supersede`）扩展覆盖 `REJECTED`、`BLOCKED` 与 `NEEDS_ATTENTION` 三类叶子工单；`dag_retry` 对只读/独立终验探针、`isolated: true` 隔离重试及干净无提交的保留 worktree 自动快进并刷新 `baseSha` 至最新集成分支顶端（保留脏或已提交 worktree 的原基线）；`no_changes` 无提交验收完成严格收紧至 `agent: "verifier"`。
+- **完成后自动交付与看板一键操作**（#85）：新增完成后交付策略（`onCompleteDelivery`：`manual` / `pr` / `merge-ff`）与 PR/MR 托管平台设置（`prProvider`：`auto` / `github` / `gitlab`）；支持安全快进合并回基准分支（成功后清理本地 `integration/<runId>`），工作区有未提交改动或分支分叉时自动降级推送并创建 Draft PR / MR（GitHub 通过 `gh pr create --draft`，GitLab 及自建私服通过纯 `git push --push-option=merge_request.*`）；支持执行前计划审查单轮覆盖、SQLite 持久化与看板交付卡片及一键合并 / 创建 Draft PR 操作。
+- **预设 Agent 模型选择器支持模糊搜索**（#87）：预设 Agent 设置页的主「模型」与全部「备选模型（Fallback）」选择器复用 `SearchableModelSelect`，升级为支持 NFKC 规范化、大小写不敏感的多词有序子序列模糊搜索与相关度排序（空查询保持目录顺序）；修复设置页点击弹窗内部误关闭及触发器与推理强度对齐、窄屏溢出问题，同步更新使用手册与 Web 验收测试。
 
 ## 0.22.10
 
