@@ -3,8 +3,9 @@ import { existsSync, mkdirSync, statSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { routeKey } from './agents.mjs'
-import { fileOverlaps } from './selection.mjs'
-import { approvedRouteOf, effectiveWorkerLimit, END_MODES, integrationOf, latestModelRoutes, latestUndeclared, latestWorkerReports, latestWorkerResults, planRevision, readIntegrity, readSupersessions, readWorkerLimit } from './store.mjs'
+import { classifyTicketWait } from './run-diagnostics.mjs'
+import { fileOverlaps, isReadOnlyTicket } from './selection.mjs'
+import { approvedRouteOf, DELIVERY_MODES, effectiveWorkerLimit, END_MODES, integrationOf, latestModelRoutes, latestUndeclared, latestWorkerReports, latestWorkerResults, planRevision, readDeliveryConfig, readDeliveryState, readIntegrity, readSupersessions, readWorkerLimit } from './store.mjs'
 import { runTiming } from './timing.mjs'
 import { workerReportView } from './handoffs.mjs'
 import { publicWorkerLifecycle, readWorkerLifecycles } from './lifecycle.mjs'
@@ -13,6 +14,7 @@ import { mailboxSummaries, readMailbox } from './mailbox.mjs'
 
 import { specSnapshotSummary } from './spec-snapshot.mjs'
 import { reviewCandidate } from './review-gate.mjs'
+import { readFinalChecks, readFinalVerification } from './final-verification.mjs'
 
 const route = '/api/agent-teams.dashboard'
 const noStore = { 'cache-control': 'no-store' }
@@ -62,6 +64,30 @@ function effectiveMaxWorkers(data, globalLimit) {
   return effectiveWorkerLimit(raw, globalLimit)
 }
 
+function presetsView(agents) {
+  return Object.entries(agents ?? {}).map(([id, p]) => ({
+    id,
+    name: p?.name ?? '',
+    description: p?.description ?? '',
+    provider: p?.provider ?? '',
+    model: p?.model ?? '',
+    reasoningEffort: p?.reasoningEffort ?? '',
+    maxConcurrent: Number.isInteger(p?.maxConcurrent) && p.maxConcurrent > 0 ? p.maxConcurrent : 0,
+    ...(Array.isArray(p?.fallbackModels) && p.fallbackModels.length && { fallbackModels: p.fallbackModels }),
+  }))
+}
+
+function isSafeId(value) {
+  return (
+    typeof value === 'string' &&
+    /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}$/.test(value) &&
+    !value.includes('..') &&
+    !value.endsWith('.') &&
+    !value.toLowerCase().endsWith('.lock') &&
+    !/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:[.]|$)/i.test(value)
+  )
+}
+
 function displayDiagnostic(value) {
   if (!value) return null
   return String(value)
@@ -70,6 +96,21 @@ function displayDiagnostic(value) {
     .replace(/(\bbearer\s+)[\w.+/=~-]+/gi, '$1[redacted]')
     .replace(/(\b(?:api[_-]?key|access[_-]?token|authorization)\s*[=:]\s*)[^,\s]+/gi, '$1[redacted]')
     .slice(-2200)
+}
+
+// Keep the owner view focused on the current candidate's results. Never
+// forward dispatch identities, ledger keys or arbitrary worker payloads.
+function verificationView(final) {
+  const { state, tipSha, ids, reason, receipts } = final
+  return {
+    state, tipSha, ids, reason: displayDiagnostic(reason),
+    receipts: (receipts ?? []).filter((r) => r.candidateSha === tipSha).map((r) => ({
+      ticketId: r.ticketId, attempt: r.attempt, candidateSha: r.candidateSha, verdict: r.verdict,
+      results: r.results.map(({ criterion, status, evidence }) => ({
+        criterion: displayDiagnostic(criterion), status, evidence: displayDiagnostic(evidence),
+      })),
+    })),
+  }
 }
 
 // Only the coordinator can enroll a ledger. The browser supplies an opaque key,
@@ -314,7 +355,7 @@ export class RunCatalog {
         attached,
         available: data.available ?? true,
         mode: data.mode,
-        complete: data.complete,
+        complete: Boolean(data.complete && !data.halted && !data.diagnostic),
         counts: data.counts,
         // The indexed total reflects dag_run, not tickets later added by dag_add.
         total: Object.values(data.counts ?? {}).reduce((sum, count) => sum + count, 0) || entry.total,
@@ -333,28 +374,43 @@ export class RunCatalog {
       if (detail)
         selected = {
           ...summaryRow,
+          baseRef: data.baseRef ?? null,
+          ...(data.hasChanges !== undefined && { hasChanges: Boolean(data.hasChanges) }),
+          ...(data.deliveryConfig && { deliveryConfig: data.deliveryConfig }),
+          ...(data.delivery !== undefined && { delivery: data.delivery }),
           ...(cursor ? { eventCursor: cursor } : {}),
           verificationActivity,
           livePhaseRevision: coordinator.livePhaseRevision?.(file) ?? null,
           ...(data.cleanupPending ? { cleanupPending: true } : {}),
+          ...(data.deliveryPending ? { deliveryPending: true } : {}),
+          ...(data.delivering ? { delivering: data.delivering } : {}),
+          reviewGate: Boolean(data.reviewGate || data.runReview),
           ...(data.runReview ? { runReview: data.runReview } : {}),
+          ...(data.finalVerification ? { finalVerification: verificationView(data.finalVerification) } : {}),
+          ...(data.supersessions ? { supersessions: Object.fromEntries(Object.entries(data.supersessions)
+            .map(([id, row]) => [id, { replacementId: row.replacementId, reason: displayDiagnostic(row.reason) }])) } : {}),
+          hostMaxWorkers: coordinator.maxWorkers,
           ...(data.runDiagnosis ? { runDiagnosis: data.runDiagnosis } : {}),
           ...(data.specSnapshot ? { specSnapshot: data.specSnapshot } : {}),
           ...(data.budget ? { budget: data.budget } : {}),
           ...(data.checkPool ? { checkPool: data.checkPool } : {}),
+          ...(data.concurrency ? { concurrency: data.concurrency } : {}),
           ...(data.usage ? { usage: data.usage } : {}),
           captain: route?.model ? { provider: route.provider ?? '', model: route.model } : null,
           // The plan review offers the current presets; approval resolves them on the host.
           // Every other mode only reads them to name each ticket's frozen agent.
-          presets: Object.entries(coordinator.agents ?? {}).map(([id, p]) => ({
-            id,
-            name: p?.name ?? '',
-            description: p?.description ?? '',
-            provider: p?.provider ?? '',
-            model: p?.model ?? '',
-            reasoningEffort: p?.reasoningEffort ?? '',
-            ...(Array.isArray(p?.fallbackModels) && p.fallbackModels.length && { fallbackModels: p.fallbackModels }),
-          })),
+          presets: Array.isArray(data.presets)
+            ? data.presets.map((p) => ({
+                id: p.id,
+                name: p?.name ?? '',
+                description: p?.description ?? '',
+                provider: p?.provider ?? '',
+                model: p?.model ?? '',
+                reasoningEffort: p?.reasoningEffort ?? '',
+                maxConcurrent: Number.isInteger(p?.maxConcurrent) && p.maxConcurrent > 0 ? p.maxConcurrent : 0,
+                ...(Array.isArray(p?.fallbackModels) && p.fallbackModels.length && { fallbackModels: p.fallbackModels }),
+              }))
+            : presetsView(coordinator.agents),
           // Every approved or reviewable command; the plan review shows them for approval.
           checks: data.checks ?? {},
           planChecks: data.planChecks ?? [],
@@ -371,9 +427,14 @@ export class RunCatalog {
           now,
           tickets: data.tickets.map((t) => ({
             id: t.id,
+            ...(t.finalVerifier && { finalVerifier: true }),
             blocker: ticketBlocker(t, data),
+            waitReason: t.waitReason ?? null,
             ...(t.contextInputAudit ? { contextInputAudit: t.contextInputAudit } : {}),
             title: t.title,
+            kind: t.kind ?? null,
+            kindInferred: Boolean(t.kindInferred),
+            readOnly: t.readOnly ?? isReadOnlyTicket(t),
             status: t.status,
             agent: t.agent ?? null,
             model: t.model ?? null,
@@ -381,6 +442,8 @@ export class RunCatalog {
             approvedRoute: t.approvedRoute ?? t.route ?? null,
             effectiveRoute: t.effectiveRoute ?? null,
             routeHistory: t.routeHistory ?? [],
+            fanoutFrom: t.fanoutFrom ?? null,
+            instanceLabel: t.instanceLabel ?? null,
             dependsOn: t.dependsOn,
             verify: t.verify ?? [],
             files: t.files ?? [],
@@ -400,6 +463,7 @@ export class RunCatalog {
             dispatch: t.dispatch ?? null,
             // Worker modes: the latest worker-side check result of this ticket.
             workerVerify: t.workerVerify ?? null,
+            workerOutcome: t.workerOutcome ?? t.workerReport?.outcome ?? null,
             workerReport: t.workerReport ?? null,
             previousWorkerReports: t.previousWorkerReports ?? [],
             workerLifecycle: t.workerLifecycle ?? null,
@@ -416,7 +480,7 @@ export class RunCatalog {
 }
 
 // Read one ledger. `detail` also loads each ticket row; otherwise only the run
-// row and status counts are read. Exported so the history benchmark can measure
+// summary and the evidence needed to decide completion are read. Exported so the history benchmark can measure
 // the pre-cache cost without duplicating the queries.
 export function readLedger(file, entry, detail, globalLimit, agents = {}, now = Date.now()) {
   const db = new DatabaseSync(file, { readOnly: true })
@@ -424,7 +488,9 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
     db.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; BEGIN')
     const run = db
       .prepare(
-        `SELECT mode,diagnostic,ref AS integrationRef,tipSha AS verifiedSha,
+        `SELECT mode,diagnostic,ref AS integrationRef,baseSha,tipSha AS verifiedSha,
+        json_extract(manifest, '$.baseRef') AS baseRef,
+        json_extract(manifest, '$.delivery') AS deliveryJson,
         json_extract(manifest, '$.maxWorkers') AS maxWorkers,
         json_extract(manifest, '$.integration.mode') AS integrationMode, CASE WHEN json_type(manifest,'$.reviewGate') IS NOT NULL THEN manifest END AS manifestJson, policyHash FROM run
         WHERE singleton=1 AND runId=? AND parentId=?`,
@@ -443,19 +509,24 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
       counts.SUPERSEDED = supersessions.size
       counts.CANCELLED -= supersessions.size
     }
-    // An end-mode run completes only once the final full check passed at its tip, as in Coordinator#_snapshot.
-    const { integrationMode, manifestJson, policyHash, ...fields } = run
-    const finalPending =
-      END_MODES.has(integrationMode) &&
-      !db
-        .prepare("SELECT 1 FROM events WHERE type='final_verified' AND json_extract(details,'$.tipSha')=? LIMIT 1")
-        .get(run.verifiedSha)
-    const ready = run.mode !== 'cancelled' && total > 0 && (counts.INTEGRATED ?? 0) + supersessions.size === total && !finalPending
+    // Use the writer's current-candidate rules; a historical verification or a Git receipt alone is insufficient.
+    const { integrationMode, manifestJson, policyHash, baseSha, deliveryJson, ...fields } = run
+    const deliveryConfig = readDeliveryConfig(db, deliveryJson ? JSON.parse(deliveryJson) : undefined)
+    const delivery = readDeliveryState(db, run.verifiedSha)
+    const finalVerification = readFinalVerification(db)
+    const needsChecks = END_MODES.has(integrationMode) || Boolean(finalVerification)
+    const ready = run.mode !== 'cancelled' && !run.diagnostic && total > 0 &&
+      (counts.INTEGRATED ?? 0) + supersessions.size === total &&
+      (!finalVerification || ['passed', 'skipped'].includes(finalVerification.state)) &&
+      (!needsChecks || readFinalChecks(db, run.verifiedSha))
     const runReview = manifestJson ? reviewCandidate(db, { runId: entry.runId, mode: run.mode,
       tipSha: run.verifiedSha, manifest: JSON.parse(manifestJson), policyHash }, ready) : null
     const rawMaxWorkers = readWorkerLimit(db, run.maxWorkers)
     const result = {
       ...fields,
+      hasChanges: Boolean(run.verifiedSha && baseSha && run.verifiedSha !== baseSha),
+      deliveryConfig,
+      delivery,
       ...(runReview ? { runReview } : {}),
       maxWorkers: effectiveWorkerLimit(rawMaxWorkers, globalLimit),
       // Kept raw so a later host-limit change re-applies without reopening the ledger.
@@ -474,6 +545,7 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
       // returns, so the append list and plan revision cannot drift from the writer.
       const integrity = readIntegrity(db)
       if (supersessions.size) result.supersessions = Object.fromEntries(supersessions)
+      if (finalVerification) result.finalVerification = finalVerification
       result.integration = integrationOf(JSON.parse(integrity.run.manifest))
       const appended = new Map(integrity.appended.map((r) => [r.ticketId, r.createdAt]))
       const workerResults = latestWorkerResults(db)
@@ -489,8 +561,12 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
       result.tickets = db
         .prepare(
           `SELECT id,json_extract(definition,'$.title') AS title,
+        json_extract(definition,'$.kind') AS kind,
+        json_extract(definition,'$.kindInferred') AS kindInferred,
+        json_extract(definition,'$.fanoutFrom') AS fanoutFrom,
+        json_extract(definition,'$.instanceLabel') AS instanceLabel,
         json_extract(definition,'$.dependsOn') AS deps,json_extract(definition,'$.verify') AS checkIds,
-        json_extract(definition,'$.files') AS declared,
+        json_extract(definition,'$.files') AS declared, json_extract(definition,'$.finalVerifier') AS verifier,
         status,attempt,baseSha,sourceSha,landedSha,
         path,branch,childId,message,autoRetries,retryAt,${cleanup},json_extract(definition,'$.agent') AS agent,
         json_extract(definition,'$.agentSpec.provider') AS provider,
@@ -498,8 +574,14 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
         json_extract(definition,'$.agentSpec') AS frozenRoute FROM tickets ORDER BY position`,
         )
         .all()
-        .map(({ deps, checkIds, declared, provider, modelId, frozenRoute, ...row }) => ({
+        .map(({ deps, checkIds, declared, provider, modelId, frozenRoute, verifier, ...row }) => ({
           ...row,
+          kind: row.kind ?? null,
+          kindInferred: Boolean(row.kindInferred),
+          readOnly: isReadOnlyTicket(row),
+          fanoutFrom: row.fanoutFrom ?? null,
+          instanceLabel: row.instanceLabel ?? null,
+          ...(verifier && { finalVerifier: true }),
           ...workerReportView(reports.get(row.id), row, entry.runId),
           dependsOn: JSON.parse(deps),
           verify: checkIds ? JSON.parse(checkIds) : [],
@@ -519,6 +601,13 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
           appended: appended.has(row.id),
           appendedAt: appended.get(row.id) ?? null,
         }))
+      // Cold/unattached reads compute only static wait reasons (staged, paused,
+      // unmet dependencies, retry cooldown) and omit live concurrency occupancy.
+      const byId = new Map(result.tickets.map((t) => [t.id, t]))
+      for (const t of result.tickets) {
+        t.waitReason = classifyTicketWait(t, { mode: run.mode, byId, now })
+      }
+      result.presets = presetsView(agents)
       // The same rule as Coordinator#_snapshot, from the same ticket fields.
       // A warning that fails to compute shows as none instead of hiding the run.
       try {
@@ -713,8 +802,11 @@ class ChoiceError extends Error {
 
 // Each choice names known text fields; a chosen model must be listed in the
 // model catalog, and its reasoning effort among that model's efforts.
-async function checkChoices(choices, getLlm) {
+async function checkChoices(choices, getLlm, { isTickets = false } = {}) {
   let models
+  const seenIds = new Set()
+  const cloneIds = new Set()
+  const cloneSources = []
   for (const c of choices) {
     if (c === null || typeof c !== 'object' || Array.isArray(c)) throw new ChoiceError('Each choice must be an object')
     for (const field of ['id', 'agent', 'provider', 'model', 'reasoningEffort']) {
@@ -722,10 +814,34 @@ async function checkChoices(choices, getLlm) {
       if (typeof value !== 'string') throw new ChoiceError(field + ' must be text')
       if (value.length > fieldLimit) throw new ChoiceError(field + ' is longer than ' + fieldLimit + ' characters')
     }
+    if (isTickets) {
+      if (!isSafeId(c.id)) throw new ChoiceError('id is not a safe ticket ID: ' + String(c.id ?? ''))
+      const lowerId = c.id.toLowerCase()
+      if (seenIds.has(lowerId)) throw new ChoiceError('Duplicate ticket ID in approval: ' + c.id)
+      seenIds.add(lowerId)
+      if (c.cloneOf !== undefined) {
+        if (typeof c.cloneOf !== 'string') throw new ChoiceError('cloneOf must be text')
+        if (c.cloneOf.length > fieldLimit) throw new ChoiceError('cloneOf is longer than ' + fieldLimit + ' characters')
+        if (!isSafeId(c.cloneOf)) throw new ChoiceError('cloneOf is not a safe ticket ID: ' + c.cloneOf)
+        if (c.cloneOf.toLowerCase() === lowerId) throw new ChoiceError(c.id + ': cloneOf cannot reference itself')
+        cloneIds.add(lowerId)
+        cloneSources.push({ id: c.id, cloneOf: c.cloneOf })
+      }
+      if (c.instanceLabel !== undefined) {
+        if (typeof c.instanceLabel !== 'string' || !c.instanceLabel.trim())
+          throw new ChoiceError('instanceLabel must be non-empty text')
+        if (c.instanceLabel.length > fieldLimit)
+          throw new ChoiceError('instanceLabel is longer than ' + fieldLimit + ' characters')
+      }
+    }
     const provider = (c.provider ?? '').trim(),
       model = (c.model ?? '').trim(),
       effort = (c.reasoningEffort ?? '').trim()
-    if (!model) continue
+    if (!model) {
+      if (provider || effort)
+        throw new ChoiceError((c.id || c.agent || 'choice') + ' sets a provider or reasoning effort without a model')
+      continue
+    }
     models ??= await modelCatalog(getLlm?.(), { maxAgeMs: validateMaxAgeMs })
     const listed = models.providers.filter((p) => !provider || p.id === provider)
     const found = listed.flatMap((p) => p.models).find((m) => m.id === model)
@@ -738,6 +854,11 @@ async function checkChoices(choices, getLlm) {
     }
     if (effort && !found.efforts.some((e) => e.id === effort))
       throw new ChoiceError('Model ' + model + ' does not support reasoning effort ' + effort)
+  }
+  for (const { id, cloneOf } of cloneSources) {
+    if (cloneIds.has(cloneOf.toLowerCase())) {
+      throw new ChoiceError(id + ': cloneOf cannot reference another clone: ' + cloneOf)
+    }
   }
 }
 
@@ -900,8 +1021,9 @@ export function mountApproval(ctx, catalog, coordinator, getLlm = () => undefine
       } catch {
         return new Response('Invalid approval request', { status: 400, headers: noStore })
       }
-      const { key, action, choices, memberDefaults, maxWorkers, revision, candidateKey, findings } = body ?? {}
+      const { key, action, choices, memberDefaults, maxWorkers, deliveryMode, revision, candidateKey, findings } = body ?? {}
       const supersede = action === 'supersede'
+      const deliver = action === 'deliver_merge' || action === 'deliver_pr'
       const { id, attempt, replacementId, replacementSha, tipSha, reason } = body ?? {}
       const validId = (value) => typeof value === 'string' && /^[A-Za-z0-9_.-]{1,80}$/.test(value)
       const validSha = (value) => typeof value === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value)
@@ -909,13 +1031,15 @@ export function mountApproval(ctx, catalog, coordinator, getLlm = () => undefine
       if (
         typeof key !== 'string' ||
         !/^[0-9a-f]{64}$/.test(key) ||
-        (!review && !supersede && !['approve', 'discard'].includes(action)) ||
+        (!review && !supersede && !deliver && !['approve', 'discard'].includes(action)) ||
+        (deliver && !validSha(tipSha)) ||
         (supersede && (!validId(id) || !validId(replacementId) || id === replacementId ||
           !Number.isSafeInteger(attempt) || attempt < 1 || !validSha(replacementSha) || !validSha(tipSha) ||
           typeof reason !== 'string' || !reason.trim() || reason.length > 2000)) ||
         (review && (typeof candidateKey !== 'string' || !/^[0-9a-f]{64}$/.test(candidateKey) ||
           typeof findings !== 'string' || findings.length > 2000)) ||
         (action === 'approve' && (!Array.isArray(choices) || (memberDefaults !== undefined && !Array.isArray(memberDefaults)))) ||
+        (deliveryMode !== undefined && !DELIVERY_MODES.includes(deliveryMode)) ||
         (maxWorkers !== undefined && (!Number.isInteger(maxWorkers) || maxWorkers < 1 || maxWorkers > 32)) ||
         // An old client sends no revision; the coordinator answers with a
         // refresh/upgrade diagnostic. A non-string or oversized one is malformed.
@@ -932,7 +1056,8 @@ export function mountApproval(ctx, catalog, coordinator, getLlm = () => undefine
       }
       if (action === 'approve') {
         try {
-          await checkChoices(memberDefaults ? [...choices, ...memberDefaults] : choices, getLlm)
+          await checkChoices(choices, getLlm, { isTickets: true })
+          if (memberDefaults) await checkChoices(memberDefaults, getLlm)
         } catch (error) {
           if (error instanceof ChoiceError) return refuse(error.status, error.message)
           // Not a refusal of the user's choices: the model catalog or host broke.
@@ -945,14 +1070,17 @@ export function mountApproval(ctx, catalog, coordinator, getLlm = () => undefine
           action === 'approve'
             ? await coordinator.approve(entry.file, choices, {
                 ...(maxWorkers !== undefined && { maxWorkers }),
+                ...(deliveryMode !== undefined && { deliveryMode }),
                 ...(memberDefaults !== undefined && { memberDefaults }),
                 ...(revision !== undefined && { revision }),
               })
-            : review
-              ? await coordinator.review(entry.file, candidateKey, action === 'review_approve' ? 'approved' : 'changes_requested', findings)
-              : supersede
-                ? await coordinator.supersede(entry.file, { id, attempt, replacementId, replacementSha, tipSha, reason })
-                : await coordinator.discard(entry.file)
+            : deliver
+              ? await coordinator.deliver(entry.file, action === 'deliver_merge' ? 'merge-ff' : 'pr', { tipSha })
+              : review
+                ? await coordinator.review(entry.file, candidateKey, action === 'review_approve' ? 'approved' : 'changes_requested', findings)
+                : supersede
+                  ? await coordinator.supersede(entry.file, { id, attempt, replacementId, replacementSha, tipSha, reason })
+                  : await coordinator.discard(entry.file)
         return Response.json(snapshot, { headers: noStore })
       } catch (error) {
         const message = displayDiagnostic(error?.message) || 'Approval failed'
@@ -974,7 +1102,8 @@ function ticketBlocker(ticket, run) {
   if (run.mode === 'paused') return 'run-paused'
   if (ticket.livePhase?.queuedForCheck) return 'check-capacity'
   if (ticket.status === 'PENDING') {
-    if ((ticket.dependsOn ?? []).some(id => run.tickets.find(t => t.id === id)?.status !== 'INTEGRATED'))
+    if ((ticket.dependsOn ?? []).some(id => !(ticket.finalVerifier && run.supersessions && Object.hasOwn(run.supersessions, id)) &&
+      run.tickets.find(t => t.id === id)?.status !== 'INTEGRATED'))
       return 'dependencies'
     if (run.budget?.blocked) return 'budget'
   }
@@ -993,7 +1122,7 @@ const activitySha = (value) => typeof value === 'string' && /^[0-9a-f]{7,64}$/.t
 function readVerificationActivity(db) {
   const rows = db.prepare(`
     SELECT id, type, ticketId, attempt, createdAt, details FROM events
-    WHERE type IN ('check_finished','submitted','final_verify_failed','final_verified')
+    WHERE type IN ('check_finished','submitted','final_verify_failed','final_verified','final_checks_unconfigured')
     ORDER BY rowid DESC LIMIT 40
   `).all().reverse()
   const failed = new Set()
@@ -1023,8 +1152,9 @@ function readVerificationActivity(db) {
       const repairTicket = activityId(evidence.repair)
       if (repairTicket) repairs.add(repairTicket)
       result.push({ ...row, kind: 'final_failed', repairTicket, sha: activitySha(evidence.tipSha) })
-    } else if (type === 'final_verified') {
-      result.push({ ...row, kind: 'final_passed', sha: activitySha(evidence.tipSha) })
+    } else if (type === 'final_verified' || type === 'final_checks_unconfigured') {
+      const checked = type === 'final_verified' && Array.isArray(evidence.checks) && evidence.checks.length > 0
+      result.push({ ...row, kind: checked ? 'final_passed' : 'final_unconfigured', sha: activitySha(evidence.tipSha) })
     }
   }
   return result.reverse()
@@ -1087,6 +1217,20 @@ export function mountDashboard(ctx, catalog, coordinator, captainOf) {
             { headers: noStore })
         }
         const view = catalog.read(coordinator, key, parent, captainOf)
+        const selected = view?.selected
+        // A signed receipt remains historical evidence for its SHA even
+        // after someone moves the branch. Never offer a stale merge action.
+        if (selected?.attached && selected.complete) {
+          const entry = catalog.entries(parent).find(row => row.key === selected.key)
+          if (!entry || await coordinator.deliveryCurrent?.(entry.file, selected.verifiedSha) !== true) {
+            const warning = {
+              complete: false, deliveryUnconfirmed: true,
+              diagnostic: '无法确认当前集成分支仍是已验收的提交。请先用 dag_status 核对版本，不要合并。',
+            }
+            Object.assign(selected, warning)
+            for (const row of view.runs) if (row.key === selected.key) Object.assign(row, warning)
+          }
+        }
         return view
           ? Response.json(view, { headers: noStore })
           : new Response('Unknown run', { status: 404, headers: noStore })

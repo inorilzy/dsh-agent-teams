@@ -17,6 +17,7 @@ import {
   verifySource,
   buildCandidate,
   assertCandidate,
+  assertCheckedTree,
   assertMergeParents,
   readCommitMessage,
   publishCandidate,
@@ -1014,3 +1015,16 @@ for (const mode of ['timeout', 'cancel']) {
     assert.equal(alive(grandchild), false, 'grandchild ' + grandchild + ' survived the ' + mode)
   })
 }
+
+test('checked probe integrity includes the index, detached HEAD and exact revision', async (t) => {
+  const { repo, base, root } = await fixture(t)
+  const probe = await addProbe(repo, join(root, 'probe'), base)
+  await writeFile(join(probe, 'report.txt'), 'untracked report')
+  assert.equal(await assertCheckedTree(repo, probe, base), base)
+  await g(probe, 'add', 'report.txt')
+  await assert.rejects(assertCheckedTree(repo, probe, base), /index or tracked files changed/)
+  await g(probe, 'commit', '-qm', 'report')
+  await assert.rejects(assertCheckedTree(repo, probe, base), /HEAD, index or tracked files changed/)
+  await g(probe, 'switch', '-c', 'unexpected', base)
+  await assert.rejects(assertCheckedTree(repo, probe, base), /HEAD, index or tracked files changed/)
+})

@@ -107,10 +107,17 @@ function gitProgram(env) {
   return found
 }
 
-async function git(repo, ...args) {
+function git(repo, ...args) {
+  return runGit(repo, args)
+}
+
+async function runGitOutput(repo, args, beforeStart) {
   if (typeof repo === 'object' && repo?.commonDir) await checkIdentity(repo)
   const env = envForCheckout()
-  const { stdout } = await exec(await gitProgram(env), args, {
+  const program = await gitProgram(env)
+  // No await between the coordinator's last admission check and starting Git.
+  beforeStart?.()
+  const { stdout, stderr } = await exec(program, args, {
     cwd: rootOf(repo),
     env,
     encoding: 'utf8',
@@ -118,7 +125,11 @@ async function git(repo, ...args) {
     windowsHide: true,
     maxBuffer: maxOutput,
   })
-  return stdout.replace(/\r?\n$/, '')
+  return { stdout: stdout.replace(/\r?\n$/, ''), stderr: stderr.replace(/\r?\n$/, '') }
+}
+
+async function runGit(repo, args, beforeStart) {
+  return (await runGitOutput(repo, args, beforeStart)).stdout
 }
 
 async function exists(path) {
@@ -419,11 +430,13 @@ async function checkoutInfo(repo, path) {
   return wt
 }
 
-async function workState(wt) {
+async function workState(wt, { trackedOnly = false } = {}) {
   const [head, branch, changes, admin] = await Promise.all([
     git(wt, 'rev-parse', '--verify', 'HEAD^{commit}'),
     optionalGit(wt, 'symbolic-ref', '--quiet', 'HEAD'),
-    git(wt, 'status', '--porcelain=v1', '--untracked-files=all', '-z'),
+    trackedOnly
+      ? git(wt, 'status', '--porcelain=v1', '--untracked-files=no', '--ignore-submodules=untracked', '-z')
+      : git(wt, 'status', '--porcelain=v1', '--untracked-files=all', '-z'),
     git(wt, 'rev-parse', '--absolute-git-dir'),
   ])
   const markers = [
@@ -511,6 +524,41 @@ export async function verifySource(repo, path, branch, baseSha) {
   return state.head
 }
 
+/** Verify a no_changes worker left its worktree clean at the exact frozen base without new commits. */
+export async function verifyNoChanges(repo, path, branch, baseSha) {
+  const state = await inspectWorktree(repo, path, branch, baseSha, { resume: true })
+  verify(state.clean, 'Ticket declared no_changes but left uncommitted changes in the worktree')
+  verify(state.head === oid(baseSha), 'Ticket declared no_changes but created new commits on the ticket branch')
+  return state.head
+}
+
+/**
+ * Fast-forward a retained ticket worktree from oldBaseSha to tipSha only when
+ * it exists on its assigned branch with no unfinished Git operation, is clean
+ * (including untracked files) at oldBaseSha, and oldBaseSha is an ancestor of
+ * tipSha. Dirty or already-committed worktrees stay untouched and return false.
+ */
+export async function fastForwardCleanWorktree(repo, path, branch, oldBaseSha, tipSha) {
+  const oldBase = oid(oldBaseSha)
+  const nextTip = oid(tipSha)
+  const wt = checkoutPath(path)
+  if (!(await exists(wt))) return false
+  const name = await ticketBranch(repo, branch)
+  const checked = await checkoutInfo(repo, wt)
+  const state = await workState(checked)
+  if (state.branch !== 'refs/heads/' + name || state.inProgress || !state.clean || state.head !== oldBase) {
+    return false
+  }
+  if (oldBase === nextTip) return true
+  if (!(await isAncestor(repo, oldBase, nextTip))) return false
+  try {
+    await git(checked, 'merge', '--ff-only', '--no-overwrite-ignore', nextTip)
+  } catch {
+    return false
+  }
+  return (await resolveRef(checked, 'HEAD')) === nextTip
+}
+
 /** Repository paths that differ between two commits. -z keeps unusual names unquoted; renames count as delete plus add. */
 export async function changedFiles(repo, fromSha, toSha) {
   const out = await git(repo, 'diff', '--name-only', '--no-renames', '-z', oid(fromSha), oid(toSha), '--')
@@ -563,6 +611,28 @@ export async function assertMergeParents(repo, candidateSha, oldTip, sourceSha) 
     parents.length === 2 && parents[0] === oid(oldTip) && parents[1] === oid(sourceSha),
     'Candidate is not the expected two-parent merge',
   )
+}
+
+// A modified test copy is not a failing test on the submitted revision. Stop
+// immediately, without attributing the result to a ticket or opening a repair.
+export class CheckIntegrityError extends Error {}
+
+export async function assertCheckedTree(repo, path, expectedSha, kind = 'probe') {
+  try {
+    verify(kind === 'probe' || kind === 'candidate', 'Expected a probe or candidate')
+    const wt = await checkoutInfo(repo, path)
+    await candidateOwner(wt, false, kind)
+    // Untracked test output is a cleanup concern. Staged output, even a new
+    // file, changes the index and must invalidate this result.
+    const state = await workState(wt, { trackedOnly: true })
+    verify(
+      state.branch === null && state.head === oid(expectedSha) && state.clean && !state.inProgress,
+      'HEAD, index or tracked files changed, or an operation is pending',
+    )
+    return state.head
+  } catch (cause) {
+    throw new CheckIntegrityError('Cannot verify ' + kind + ' at ' + expectedSha + ': ' + cause.message, { cause })
+  }
 }
 
 /** Re-check the isolated checkout after tests and before recording a green candidate. */
@@ -730,10 +800,10 @@ export async function buildTrain(repo, path, oldTip, sources) {
  */
 export async function switchCandidate(repo, path, fromSha, toSha) {
   const wt = checkoutPath(path)
-  await assertCandidate(repo, wt, fromSha)
+  await assertCheckedTree(repo, wt, fromSha, 'candidate')
   const to = await resolveRef(repo, oid(toSha))
   if (to !== fromSha) await git(wt, 'switch', '--detach', '--no-overwrite-ignore', to)
-  return assertCandidate(repo, wt, to)
+  return assertCheckedTree(repo, wt, to, 'candidate')
 }
 
 /**
@@ -805,7 +875,7 @@ export async function addProbe(repo, path, sha) {
 /** Remove only a clean probe this plugin created, at the expected commit. Never forces; keeps local files like releaseCandidate. */
 export async function releaseProbe(repo, path, sha) {
   const wt = checkoutPath(path)
-  await assertProbe(repo, wt, oid(sha))
+  await assertCheckedTree(repo, wt, sha)
   const reason = await localFilesReason(wt)
   verify(!reason, 'Probe retained: ' + reason)
   await git(repo, 'worktree', 'remove', '--', wt)
@@ -818,14 +888,14 @@ export async function firstParentCommits(repo, baseSha, tipSha) {
 }
 
 /** Compare-and-swap the unoccupied integration ref. All external writers must obey the same ownership convention. */
-export async function publishCandidate(repo, ref, oldTip, candidateSha) {
+export async function publishCandidate(repo, ref, oldTip, candidateSha, beforePublish) {
   await checkedRef(repo, ref, targetPattern)
   const old = oid(oldTip)
   const candidate = oid(candidateSha)
   const parents = await parentsOf(repo, candidate)
   verify(parents.length === 2 && parents[0] === old, 'Cannot publish a candidate built on a different tip')
   await requireUnoccupied(repo, ref)
-  await git(repo, 'update-ref', '-m', 'dsh-agent-teams: publish', ref, candidate, old)
+  await runGit(repo, ['update-ref', '-m', 'dsh-agent-teams: publish', ref, candidate, old], beforePublish)
   // From this instant the target keeps the candidate reachable. Ref housekeeping
   // must not turn a successful CAS into a failed publication for the caller.
   try {
@@ -876,6 +946,151 @@ async function baseBranch(repo, baseRef) {
   if (typeof baseRef !== 'string' || !baseRef || oidPattern.test(baseRef)) return null
   if (baseRef === 'HEAD') return optionalGit(repo, 'symbolic-ref', '--quiet', 'HEAD')
   return 'refs/heads/' + baseRef.replace(/^refs\/heads\//, '')
+}
+
+export { baseBranch as resolveBaseBranchRef }
+
+const remoteNamePattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/
+
+/** Read the configured URL for a Git remote (or null if unset). */
+export async function remoteUrl(repo, remote = 'origin') {
+  verify(typeof remote === 'string' && remoteNamePattern.test(remote), 'Invalid Git remote name: ' + remote)
+  return optionalGit(repo, 'remote', 'get-url', remote)
+}
+
+/** Read a remote's default branch name from refs/remotes/<remote>/HEAD, or null if unknown. */
+export async function remoteDefaultBranch(repo, remote = 'origin') {
+  verify(typeof remote === 'string' && remoteNamePattern.test(remote), 'Invalid Git remote name: ' + remote)
+  const short = await optionalGit(repo, 'symbolic-ref', '--quiet', '--short', 'refs/remotes/' + remote + '/HEAD')
+  if (!short) return null
+  return short.startsWith(remote + '/') ? short.slice(remote.length + 1) : short
+}
+
+/**
+ * Push a verified integration branch ref to a remote, with optional Git push options
+ * (e.g. GitLab merge_request.* options). Returns both stdout and stderr so remote
+ * banners (such as GitLab MR links) can be parsed.
+ */
+export async function pushBranch(repo, { remote = 'origin', ref, pushOptions = [] }) {
+  verify(typeof remote === 'string' && remoteNamePattern.test(remote), 'Invalid Git remote name: ' + remote)
+  await checkedRef(repo, ref, targetPattern)
+  verify(Array.isArray(pushOptions), 'pushOptions must be an array')
+  const args = ['push', '-u']
+  for (const opt of pushOptions) {
+    verify(
+      typeof opt === 'string' && opt.length > 0 && !/[\r\n\0]/.test(opt),
+      'Invalid Git push option',
+    )
+    args.push('--push-option=' + opt)
+  }
+  args.push('--', remote, ref + ':' + ref)
+  return runGitOutput(repo, args)
+}
+
+/**
+ * Safely fast-forward baseRef to expectedSha (the verified tip of targetRef).
+ * Never force-merges or overwrites dirty tracked changes. When baseRef is checked
+ * out in a worktree, runs `git merge --ff-only` inside that worktree only if tracked
+ * files are clean and no Git operation is in progress; when baseRef is not checked
+ * out anywhere, atomically fast-forwards the ref with CAS `update-ref`.
+ * When deleteTarget is true, atomically removes targetRef after verifying ancestry.
+ */
+export async function fastForwardToBase(repo, { targetRef, baseRef, expectedSha, deleteTarget = true }) {
+  await checkedRef(repo, targetRef, targetPattern)
+  const tip = oid(expectedSha)
+  if (!(await localRefExists(repo, targetRef))) {
+    return { ok: false, fallbackEligible: false, reason: '集成分支不存在：' + targetRef.replace(/^refs\/heads\//, '') }
+  }
+  const actual = await resolveRef(repo, targetRef)
+  if (actual !== tip) {
+    return {
+      ok: false,
+      fallbackEligible: false,
+      reason: '集成分支指向已变化（期望 ' + tip.slice(0, 12) + '，实际 ' + actual.slice(0, 12) + '）',
+    }
+  }
+  const baseBranchRef = await baseBranch(repo, baseRef)
+  if (!baseBranchRef) {
+    return { ok: false, fallbackEligible: true, reason: '基线 ' + baseRef + ' 不是本地分支，无法快进合并' }
+  }
+  const targetBranch = baseBranchRef.replace(/^refs\/heads\//, '')
+  if (!(await localRefExists(repo, baseBranchRef))) {
+    return { ok: false, fallbackEligible: true, reason: '目标本地分支 ' + targetBranch + ' 不存在' }
+  }
+  const baseTip = await resolveRef(repo, baseBranchRef)
+  const alreadyMerged = baseTip === tip || (await isAncestor(repo, tip, baseTip))
+  const worktrees = parseWorktreeList(await git(repo, 'worktree', 'list', '--porcelain', '-z'))
+  if (!alreadyMerged) {
+    if (!(await isAncestor(repo, baseTip, tip))) {
+      return {
+        ok: false,
+        fallbackEligible: true,
+        reason: '目标分支 ' + targetBranch + ' 已有新提交，无法快进合并（non-ff）',
+      }
+    }
+    const checkedOut = worktrees.find((w) => w.branch === baseBranchRef)
+    if (checkedOut) {
+      const state = await workState(checkedOut.path, { trackedOnly: true })
+      if (state.inProgress) {
+        return { ok: false, fallbackEligible: true, reason: '工作区存在未完成的 Git 操作，无法快进合并' }
+      }
+      if (!state.clean) {
+        return { ok: false, fallbackEligible: true, reason: '工作区存在未提交改动，无法快进合并' }
+      }
+      if (state.head !== baseTip) {
+        return { ok: false, fallbackEligible: true, reason: '工作区 HEAD 与目标分支不一致，无法快进合并' }
+      }
+      try {
+        await git(checkedOut.path, 'merge', '--ff-only', tip)
+      } catch (err) {
+        const detail = String(err?.stderr || err?.stdout || err?.message || '').trim().replace(/\s+/g, ' ').slice(0, 240)
+        return { ok: false, fallbackEligible: true, reason: '快进合并失败：' + (detail || '工作区存在冲突文件') }
+      }
+    } else {
+      try {
+        await git(
+          repo,
+          'update-ref',
+          '--create-reflog',
+          '-m',
+          'dsh-agent-teams: fast-forward merge ' + targetRef,
+          baseBranchRef,
+          tip,
+          baseTip,
+        )
+      } catch (err) {
+        const detail = String(err?.stderr || err?.message || '').trim().replace(/\s+/g, ' ').slice(0, 240)
+        return { ok: false, fallbackEligible: true, reason: '目标分支 ' + targetBranch + ' 更新失败：' + detail }
+      }
+    }
+  }
+  const afterTip = await resolveRef(repo, baseBranchRef)
+  verify(await isAncestor(repo, tip, afterTip), 'Fast-forward merge verification failed for ' + targetBranch)
+
+  let branchDeleted = false
+  let branchDeleteSkippedReason = null
+  if (deleteTarget) {
+    const freshWorktrees = parseWorktreeList(await git(repo, 'worktree', 'list', '--porcelain', '-z'))
+    if (freshWorktrees.some((w) => w.branch === targetRef)) {
+      branchDeleteSkippedReason = '集成分支正在其他工作树中检出，已保留'
+    } else {
+      try {
+        await git(repo, 'update-ref', '-d', targetRef, tip)
+        branchDeleted = true
+      } catch (err) {
+        branchDeleteSkippedReason = '清理集成分支失败：' + String(err?.stderr || err?.message || '').trim().slice(0, 200)
+      }
+    }
+  }
+  return {
+    ok: true,
+    targetBranch,
+    targetRef,
+    tipSha: tip,
+    alreadyMerged,
+    branchDeleted,
+    ...(branchDeleteSkippedReason ? { branchDeleteSkippedReason } : {}),
+  }
 }
 
 // Ignored output that installs, builds and test runs recreate. Workers build in
@@ -1119,10 +1334,11 @@ async function localFilesReason(wt) {
  * branch -d against the integration branch as its upstream, then git worktree
  * prune. Repeating it is harmless.
  */
-export async function cleanupWorktree(repo, { path, branch, target, baseRef, root }) {
+export async function cleanupWorktree(repo, { path, branch, target, baseRef, root, mergedInto = null }) {
   await checkedRef(repo, target, targetPattern)
   const ref = 'refs/heads/' + String(branch ?? '').replace(/^refs\/heads\//, '')
-  const protectedRefs = [target, await baseBranch(repo, baseRef)].filter(Boolean)
+  const baseBranchRef = await baseBranch(repo, baseRef)
+  const protectedRefs = [target, baseBranchRef].filter(Boolean)
   verify(!protectedRefs.includes(ref), 'Refusing to delete protected branch: ' + ref)
   const name = await ticketBranch(repo, branch)
   const wt = checkoutPath(path)
@@ -1146,16 +1362,22 @@ export async function cleanupWorktree(repo, { path, branch, target, baseRef, roo
     await git(repo, 'worktree', 'prune')
     return { status: 'cleaned' }
   }
-  if (hasBranch && !(await isAncestor(repo, await resolveRef(repo, ref), await resolveRef(repo, target))))
-    return { status: 'skipped', reason: 'ticket branch is not merged into ' + target }
+  const hasTarget = await localRefExists(repo, target)
+  const ancestorRef = hasTarget
+    ? target
+    : mergedInto && (await localRefExists(repo, mergedInto))
+      ? mergedInto
+      : target
+  if (hasBranch && !(await isAncestor(repo, await resolveRef(repo, ref), await resolveRef(repo, ancestorRef))))
+    return { status: 'skipped', reason: 'ticket branch is not merged into ' + ancestorRef }
   if (own) {
     const reason = await localFilesReason(wt)
     if (reason) return { status: 'skipped', reason }
     await git(repo, 'worktree', 'remove', '--', wt)
   }
   if (hasBranch) {
-    // -d checks a branch against its upstream; the integration branch is the one it merged into.
-    await git(repo, 'branch', '--set-upstream-to=' + target.replace(/^refs\/heads\//, ''), name)
+    // -d checks a branch against its upstream; the integration branch (or merged base branch) is the one it merged into.
+    await git(repo, 'branch', '--set-upstream-to=' + ancestorRef.replace(/^refs\/heads\//, ''), name)
     await git(repo, 'branch', '-d', name)
   }
   await git(repo, 'worktree', 'prune')
@@ -1168,7 +1390,7 @@ export async function cleanupWorktree(repo, { path, branch, target, baseRef, roo
  * still reachable from some ref, and no local files (localFilesReason). The
  * answer is { status: 'removed' } or { status: 'skipped', reason }.
  */
-async function sweepCheckout(repo, wt, kind, registered) {
+async function sweepCheckout(repo, wt, kind, registered, expectedSha) {
   const st = await exists(wt)
   if (!st) return { status: 'removed' }
   if (st.isSymbolicLink() || !st.isDirectory()) return { status: 'skipped', reason: 'not a real directory' }
@@ -1183,6 +1405,7 @@ async function sweepCheckout(repo, wt, kind, registered) {
     await candidateOwner(wt, false, kind)
     const state = await workState(wt)
     if (state.branch !== null) return { status: 'skipped', reason: 'checkout is on a branch: ' + wt }
+    if (expectedSha && state.head !== expectedSha) return { status: 'skipped', reason: 'verifier HEAD moved: ' + wt }
     if (state.inProgress) return { status: 'skipped', reason: 'unfinished Git operation: ' + wt }
     if (!state.clean) return { status: 'skipped', reason: 'worktree has uncommitted local files: ' + wt }
     const refs = await git(repo, 'for-each-ref', '--count=1', '--format=%(refname)', '--contains', state.head, 'refs/')
@@ -1197,22 +1420,27 @@ async function sweepCheckout(repo, wt, kind, registered) {
 }
 
 /**
- * Remove probe and candidate checkouts left under a run's probes/ and
- * candidates/ directories (an interrupted process, or a release that was
- * refused while ignored files were there). Checkouts that are not plugin-owned,
+ * Remove leftover probes, candidates, and confirmed-retired verifiers. A detached
+ * verifier additionally requires a lease-bound exit record (its frozen SHA).
+ * These directories may be left after an interrupted process or a release that was
+ * refused while ignored files were there. Checkouts that are not plugin-owned,
  * hold local files or credentials, or could lose a commit stay. The caller must
  * make sure no probe or candidate of that run is in use. Never forces.
  * @returns [{ kind, path, status: 'removed' | 'skipped', reason? }]
  */
-export async function sweepCheckouts(repo, runRoot) {
+export async function sweepCheckouts(repo, runRoot, { retiredVerifiers = new Map() } = {}) {
   verify(typeof runRoot === 'string' && isAbsolute(runRoot), 'The run worktree root must be absolute')
   const results = []
   const rootKey = await pathKey(runRoot)
   const registered = new Set((await worktreeList(repo)).map((w) => w.key))
-  for (const [dir, kind] of [['probes', 'probe'], ['candidates', 'candidate']]) {
+  for (const [dir, kind] of [['probes', 'probe'], ['candidates', 'candidate'], ['verifiers', 'verifier']]) {
     const parent = join(runRoot, dir)
     let names
     try {
+      if (kind === 'verifier' && (await exists(parent))?.isSymbolicLink()) {
+        results.push({ kind, path: parent, status: 'skipped', reason: 'not a real verifier directory' })
+        continue
+      }
       names = await readdir(parent)
     } catch (err) {
       if (err.code === 'ENOENT' || err.code === 'ENOTDIR') continue
@@ -1222,7 +1450,11 @@ export async function sweepCheckouts(repo, runRoot) {
       const wt = join(parent, name)
       if (!inside(rootKey, await pathKey(wt)))
         results.push({ kind, path: wt, status: 'skipped', reason: 'outside the run worktree root' })
-      else results.push({ kind, path: wt, ...(await sweepCheckout(repo, wt, kind, registered)) })
+      else if (kind === 'verifier') {
+        const sha = retiredVerifiers.get(wt)
+        if (!sha) results.push({ kind, path: wt, status: 'skipped', reason: 'verifier exit is not confirmed' })
+        else results.push({ kind, path: wt, ...(await sweepCheckout(repo, wt, 'probe', registered, sha)) })
+      } else results.push({ kind, path: wt, ...(await sweepCheckout(repo, wt, kind, registered)) })
     }
   }
   if (results.some((r) => r.status === 'removed')) await git(repo, 'worktree', 'prune')

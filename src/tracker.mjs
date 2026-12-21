@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process'
 import { readdir, readFile, stat } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
-import { captureSpecSnapshot, fitSpecBody } from './spec-snapshot.mjs'
+import { captureSpecSnapshot, fitSpecBody, normalizeSpecSnapshot } from './spec-snapshot.mjs'
 
 // Reads the spec and tickets that /to-spec and /to-tickets publish, and turns
 // them into a dag_run manifest draft. GitHub: the spec is a parent issue, the
@@ -18,8 +18,8 @@ const idPattern = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$/
 // Local statuses that mean the ticket needs no more work.
 const doneStatus = /^(?:done|closed|resolved|merged|completed|wontfix)$/i
 
-/** Run gh without a shell and parse its JSON output. */
-export async function runGh(cwd, args) {
+/** Run gh without a shell and return raw stdout text. */
+export async function runGhText(cwd, args) {
   let stdout
   try {
     ;({ stdout } = await exec('gh', args, {
@@ -37,7 +37,13 @@ export async function runGh(cwd, args) {
     error.notFound = /HTTP 404|Not Found/.test(detail)
     throw error
   }
-  return stdout.trim() ? JSON.parse(stdout) : null
+  return stdout.trim()
+}
+
+/** Run gh without a shell and parse its JSON output. */
+export async function runGh(cwd, args) {
+  const out = await runGhText(cwd, args)
+  return out ? JSON.parse(out) : null
 }
 
 /**
@@ -167,15 +173,23 @@ export function mergeImportedManifest(imported, overrides = {}) {
   }
   const byId = new Map(baseTickets.map((t) => [t.id, t]))
   const overrideMap = new Map()
+  const appended = []
   if (overrides.tickets !== undefined) {
     if (!Array.isArray(overrides.tickets)) throw new TypeError('tickets must be an array when used with import_from')
     for (const item of overrides.tickets) {
       if (!item || typeof item !== 'object' || Array.isArray(item))
         throw new TypeError('each ticket override must be an object')
-      if (typeof item.id !== 'string' || !byId.has(item.id))
-        throw new Error('ticket override names unknown imported ticket id: ' + String(item.id))
       if (overrideMap.has(item.id)) throw new Error('duplicate ticket override id: ' + item.id)
       overrideMap.set(item.id, item)
+      if (!byId.has(item.id)) {
+        // A typo in an override is not a request for a new ticket. A complete
+        // addition is checked by the same manifest normalizer as inline work.
+        if (typeof item.id !== 'string' || typeof item.title !== 'string' || !item.title.trim() ||
+            typeof item.prompt !== 'string' || !item.prompt.trim())
+          throw new Error('unknown imported ticket id: ' + String(item.id) + '; new tickets require a title and prompt')
+        if (item.source !== undefined) throw new Error('Only imported tickets can inherit a tracker source')
+        appended.push({ ...item })
+      }
     }
   }
   const tickets = baseTickets.map((base) => {
@@ -186,7 +200,7 @@ export function mergeImportedManifest(imported, overrides = {}) {
       const same =
         Array.isArray(nextDeps) &&
         nextDeps.length === base.depends_on.length &&
-        nextDeps.every((d) => base.depends_on.includes(d))
+        base.depends_on.every((d) => nextDeps.includes(d))
       if (!same) {
         throw new Error(
           'Cannot override declared depends_on for ticket ' +
@@ -198,21 +212,25 @@ export function mergeImportedManifest(imported, overrides = {}) {
       }
     }
     const append = ov.prompt_append ?? ov.promptAppend
-    const prompt =
-      typeof ov.prompt === 'string' && ov.prompt.trim()
-        ? ov.prompt
-        : typeof append === 'string' && append.trim()
-          ? base.prompt + '\n\n' + append.trim()
-          : base.prompt
+    const extra = [ov.prompt, append].filter(s => typeof s === 'string' && s.trim() && s !== base.prompt)
+    const prompt = [base.prompt, ...extra.map(s => s.trim())].join('\n\n')
     return {
       ...base,
       ...(typeof ov.title === 'string' && ov.title.trim() ? { title: ov.title } : {}),
       prompt,
-      ...(Array.isArray(ov.acceptance) && ov.acceptance.length ? { acceptance: ov.acceptance } : {}),
+      ...(Array.isArray(ov.acceptance) && ov.acceptance.length ? { acceptance: [...new Set([...(base.acceptance ?? []), ...ov.acceptance])] } : {}),
       ...(nextDeps !== undefined ? { depends_on: nextDeps } : {}),
       ...(ov.verify !== undefined ? { verify: ov.verify } : {}),
       ...(ov.agent !== undefined ? { agent: ov.agent } : {}),
+      ...(ov.kind !== undefined ? { kind: ov.kind } : {}),
+      ...(ov.route !== undefined ? { route: ov.route } : {}),
+      ...(ov.models !== undefined ? { models: ov.models } : {}),
       ...(ov.files !== undefined ? { files: ov.files } : {}),
+      ...(ov.produces !== undefined ? { produces: ov.produces } : {}),
+      ...(ov.consumes !== undefined ? { consumes: ov.consumes } : {}),
+      ...(ov.finalVerifier !== undefined ? { finalVerifier: ov.finalVerifier } : {}),
+      ...(ov.final_verifier !== undefined ? { final_verifier: ov.final_verifier } : {}),
+      ...(ov.contextInputs !== undefined ? { contextInputs: ov.contextInputs } : {}),
       ...(ov.context_inputs !== undefined ? { context_inputs: ov.context_inputs } : {}),
     }
   })
@@ -224,10 +242,21 @@ export function mergeImportedManifest(imported, overrides = {}) {
   if (merged.spec_id === undefined && merged.specId === undefined) {
     merged.spec_id = imported.manifest.spec_id
   }
-  merged.tickets = tickets
+  merged.tickets = [...tickets, ...appended]
   delete merged.specSnapshot
   delete merged.spec_snapshot
-  if (imported.manifest.spec_snapshot) merged.spec_snapshot = imported.manifest.spec_snapshot
+  const original = imported.manifest.spec_snapshot
+  const supplement = normalizeSpecSnapshot(overrides.specSnapshot ?? overrides.spec_snapshot)
+  if (original && supplement &&
+      (original.contentHash !== supplement.contentHash || original.sourceRef !== supplement.sourceRef)) {
+    // Preserve the tracker hash and its byte limit. Freeze attachment-derived
+    // facts separately so that they reach later appends and final verifiers.
+    if (supplement.supplement) throw new Error('Only one supplemental spec snapshot is supported')
+    merged.spec_snapshot = { ...original, supplement }
+  } else if (original || supplement) {
+    merged.spec_snapshot = original && supplement?.supplement
+      ? { ...original, supplement: supplement.supplement } : original ?? supplement
+  }
   return merged
 }
 

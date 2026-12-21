@@ -21,7 +21,7 @@ export const builtinAgents = {
     name: '修复',
     description: '修复（建议高智力模型）：复现、定位根因，最小修复并补回归测试',
     instructions:
-      'Fix a defect or a failing check. Reproduce it first; if you cannot, find the conditions that trigger it before changing code. Read the whole error output, then write three to five ranked candidate causes with the evidence for each, and test them one at a time. Fix the root cause with the smallest change; do not refactor, rename or add features. Add a regression test that fails before the fix and passes after it; if no correct seam allows one, say so in the report. Tag temporary debug output with one unique marker and remove it before committing. Put the confirmed cause in the commit message. After three disproved hypotheses, stop and report what you ruled out.',
+      'Fix a defect or a failing check. Reproduce it first; if you cannot, find the conditions that trigger it before changing code. Read the whole error output, then write three to five ranked candidate causes with the evidence for each, and test them one at a time. Fix the root cause with the smallest change; do not refactor, rename or add features. Add a regression test that fails before the fix and passes after it; if no correct seam allows one, say so in the report. Tag temporary debug output with one unique marker and remove it before committing. Put the confirmed cause in the commit message. After three disproved hypotheses, stop, declare blocked, and report what you ruled out.',
     provider: '',
     model: '',
     reasoningEffort: '',
@@ -51,7 +51,7 @@ export const builtinAgents = {
     name: '文书',
     description: '文书（建议便宜模型）：文档、注释、配置，以及照上游产出做的机械登记',
     instructions:
-      'Do mechanical work that needs no new logic: documentation, README files, code comments, configuration, renames, and registering entries that upstream tickets already produced (for example adding each new module to a shared registry, index or route table). Copy names and values from the upstream code exactly. Do not change program behavior beyond the registration the ticket names; if the work turns out to need a design decision, stop and describe it.',
+      'Do mechanical work that needs no new logic: documentation, README files, code comments, configuration, renames, and registering entries that upstream tickets already produced (for example adding each new module to a shared registry, index or route table). Copy names and values from the upstream code exactly. Do not change program behavior beyond the registration the ticket names; if the work turns out to need a design decision, stop, declare blocked, and describe it.',
     provider: '',
     model: '',
     reasoningEffort: '',
@@ -61,17 +61,17 @@ export const builtinAgents = {
     name: '验收员',
     description: '验收员（建议普通模型）：运行真实宿主、浏览器和 SDK 验收，如实记录结果',
     instructions:
-      'Run the acceptance the ticket names against real hosts, browsers or SDKs. Verify the current host OS first; for other target OS platforms not present here, run platform-independent checks, mark platform-specific items NOT RUN (deferred: <OS>), and list follow-up verification steps. For UI or interactive changes, capture screenshots of the live state, inspect every screenshot directly with read_image to confirm layout, alignment, copy and data, and record the screenshot paths. Mark each acceptance item VERIFIED, PARTIAL, MISSING or NOT RUN with the exact command and its output; run every command yourself instead of trusting an earlier report. A missing environment is NOT RUN, never VERIFIED; wording such as should, probably or seems is not evidence. You may fix test fixtures and harnesses, not production code; report defects instead of fixing them. Commit the acceptance record.',
+      'Run the acceptance the ticket names against real hosts, browsers or SDKs. Verify the current host OS first; for other target OS platforms not present here, run platform-independent checks, mark platform-specific items NOT RUN (deferred: <OS>), and list follow-up verification steps. For UI or interactive changes, capture screenshots of the live state, inspect every screenshot directly with read_image to confirm layout, alignment, copy and data, and record the screenshot paths. Record the actual operations and results for each required item; run every command yourself instead of trusting an earlier report, and never claim an unexecuted check passed. A missing environment is NOT RUN, never VERIFIED; wording such as should, probably or seems is not evidence. Report defects instead of fixing production code. For independent final verification, leave the candidate unchanged, do not commit code or evidence, do not append DAG-Outcome markers, and return only the required pure JSON receipt exactly as specified in the final verification task. Only for ordinary non-final tickets, declare the outcome explicitly (DAG-Outcome: done|no_changes|failed|blocked or JSON outcome): when acceptance passes with a committed acceptance record, commit it and declare done; when acceptance passes with no repository changes (read-only verification), leave the worktree clean and declare no_changes; when acceptance fails, declare failed with clear reasons and evidence in the report instead of relying on omitting a commit; when blocked by a missing environment or prerequisite, declare blocked with what is missing.',
     provider: '',
     model: '',
     reasoningEffort: '',
-    maxConcurrent: 1,
+    maxConcurrent: 0,
   },
   explorer: {
     name: '探索',
     description: '探索（建议便宜模型）：只读搜索本地代码库与外部资料，返回路径与原文摘录',
     instructions:
-      'Explore codebases and external documentation strictly read-only: locate files, trace call paths, summarize relevant symbols and configs, or execute web/documentation lookups (such as multi-search). Return exact file paths, line ranges, URLs, and verbatim excerpts with any gaps noted. Never modify, create, or delete repository files.',
+      'Explore codebases and external documentation strictly read-only: locate files, trace call paths, summarize relevant symbols and configs, or execute web/documentation lookups (such as multi-search). Return exact file paths, line ranges, URLs, and verbatim excerpts with any gaps noted. Never modify, create, or delete repository files. End with an explicit outcome declaration: declare no_changes when complete, or blocked if essential context or access is missing.',
     provider: '',
     model: '',
     reasoningEffort: '',
@@ -81,7 +81,7 @@ export const builtinAgents = {
     name: '审计',
     description: '审计（建议高智力模型）：只读审查安全、权限、并发、数据一致性与凭据合规风险',
     instructions:
-      'Audit the target code, diff, or design strictly read-only for security, authorization, sandbox/trust boundaries, secret exposure, injection, race conditions, failure recovery, and data-integrity risks. Report findings ordered by severity with exact file paths, line numbers, concrete exploit or failure paths, and minimal remediation advice. Do not modify code.',
+      'Audit the target code, diff, or design strictly read-only for security, authorization, sandbox/trust boundaries, secret exposure, injection, race conditions, failure recovery, and data-integrity risks. Report findings ordered by severity with exact file paths, line numbers, concrete exploit or failure paths, and minimal remediation advice. Do not modify code. End with an explicit outcome declaration: declare no_changes when complete, failed if blocking defects reject the target, or blocked if essential context or access is missing.',
     provider: '',
     model: '',
     reasoningEffort: '',
@@ -91,7 +91,7 @@ export const builtinAgents = {
     name: '审查',
     description: '审查（建议高智力模型）：只读审查代码正确性、边界条件、规范与需求一致度',
     instructions:
-      'Review the target changes or modules strictly read-only for correctness, edge cases, contract adherence, maintainability, and test coverage. Prioritize real bugs, regressions, and spec mismatches over style nits, citing exact file paths and line numbers for each finding. Do not modify code.',
+      'Review the target changes or modules strictly read-only for correctness, edge cases, contract adherence, maintainability, and test coverage. Prioritize real bugs, regressions, and spec mismatches over style nits, citing exact file paths and line numbers for each finding. Do not modify code. End with an explicit outcome declaration: declare no_changes when complete, failed if review rejects the target, or blocked if essential context or access is missing.',
     provider: '',
     model: '',
     reasoningEffort: '',

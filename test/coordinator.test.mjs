@@ -11,6 +11,7 @@ import { Coordinator } from '../src/coordinator.mjs'
 import { captureSpecSnapshot } from '../src/spec-snapshot.mjs'
 import { RunCatalog, mountApproval, mountDashboard } from '../src/dashboard.mjs'
 import { draftWorkflow } from '../src/workflow-templates.mjs'
+import { prepareFinalPlan } from '../src/final-plan.mjs'
 
 const exec = promisify(execFile)
 const env = {
@@ -66,6 +67,113 @@ async function until(check, label, ms = 90000) {
   throw Error('Timeout: ' + label)
 }
 
+test('an unchanged legacy plan replays hot and cold without gaining a verifier or replacing approval', { timeout: limit(30000) }, async t => {
+  const cwd = await repo(t)
+  const q = { cwd, parentId: 'captain', runId: 'legacy-replay' }
+  const oldPlan = { spec_id: 'legacy-replay', max_workers: 4, tickets: [ticket('A')] }
+  const fromHost = { ...q, manifest: prepareFinalPlan(oldPlan), legacyInput: oldPlan }
+  const launched = []
+  const options = {
+    requireApproval: true, checks: noopChecks,
+    launch: async (job) => {
+      launched.push(job.ticketId)
+      return { dispose: async () => {}, result: commit(job).then(() => ({ ok: true })) }
+    },
+  }
+  const co = new Coordinator(options)
+  let reopened
+  try {
+    const initial = await co.start({ ...q, manifest: oldPlan })
+    const [[file, run]] = co.runs
+    const { manifest, policyHash } = run.db.meta()
+    const staged = await co.start(fromHost)
+    assert.equal(staged.mode, 'staged')
+    assert.equal(staged.revision, initial.revision)
+    assert.match(staged.warnings.join(' '), /predates independent final verification/)
+    assert.deepEqual(staged.tickets.map(t => t.id), ['A'])
+    assert.deepEqual(launched, [])
+
+    await co.approve(file, [], { revision: initial.revision, maxWorkers: 1 })
+    const done = await until(async () => {
+      const status = await co.status(q)
+      return status.complete ? status : null
+    }, 'legacy run completes without another approval')
+    const hot = await co.start(fromHost)
+    assert.equal(hot.complete, true)
+    assert.equal(hot.verifiedSha, done.verifiedSha)
+    assert.equal(hot.maxWorkers, 1)
+    assert.deepEqual(launched, ['A'])
+    await co.close()
+
+    reopened = new Coordinator(options)
+    const cold = await reopened.start(fromHost)
+    assert.equal(cold.complete, true)
+    assert.equal(cold.verifiedSha, done.verifiedSha)
+    assert.equal(cold.maxWorkers, 1)
+    assert.deepEqual(cold.tickets.map(t => t.id), ['A'])
+    assert.equal(cold.finalVerification, undefined, 'legacy completion is not new independent evidence')
+    assert.match(cold.warnings.join(' '), /immutable plan is unchanged/)
+    const coldMeta = reopened.runs.get(file).db.meta()
+    assert.deepEqual(coldMeta.manifest, manifest)
+    assert.equal(coldMeta.policyHash, policyHash)
+    assert.deepEqual(launched, ['A'])
+
+    const fresh = await reopened.start({ ...fromHost, runId: 'fresh-does-not-use-legacy' })
+    assert.equal(fresh.mode, 'staged')
+    assert.equal(fresh.finalVerification.state, 'pending')
+    assert.equal(fresh.warnings, undefined)
+    assert.deepEqual(fresh.tickets.map(t => t.id), ['A', 'final-verify'])
+  } finally { await co.close(); await reopened?.close() }
+})
+
+test('legacy replay rejects plan, check and preset differences without rewriting frozen progress', { timeout: limit(30000) }, async t => {
+  const cwd = await repo(t)
+  const q = { cwd, parentId: 'captain', runId: 'legacy-integrity' }
+  const original = { spec_id: q.runId, tickets: [{ ...ticket('A'), agent: 'verifier' }] }
+  const originalAgents = { verifier: { instructions: 'Review and commit the report', maxConcurrent: 1 } }
+  const changedAgents = { verifier: { instructions: 'Return verification evidence only', maxConcurrent: 0 } }
+  const launch = async () => assert.fail('a rejected or staged replay must not dispatch')
+  const options = { requireApproval: true, checks: noopChecks, agents: originalAgents, launch }
+  const fromHost = (plan, agents = originalAgents, legacy = true) =>
+    ({ ...q, manifest: prepareFinalPlan(plan, agents), ...(legacy && { legacyInput: plan }) })
+  const co = new Coordinator(options)
+  let cold, changedPreset
+  try {
+    const seeded = await co.start({ ...q, manifest: original })
+    const [[file, run]] = co.runs
+    const frozen = run.db.meta().manifest
+    const differentTicket = { ...original, tickets: [{ ...original.tickets[0], prompt: 'A new requirement' }] }
+    const required = { ...original, final_verification: { mode: 'required' } }
+    const skip = { ...original, final_verification: { mode: 'skip', reason: 'User skipped' },
+      tickets: [{ ...original.tickets[0], final_verifier: false }] }
+    assert.equal((await co.start(fromHost(original))).revision, seeded.revision,
+      'a legacy ordinary verifier preset is not silently converted to a new receipt ticket')
+    await assert.rejects(co.start(fromHost(differentTicket)), /different immutable manifest.*dag_status/)
+    await assert.rejects(co.start(fromHost(required, originalAgents, false)), /different immutable manifest/)
+    await assert.rejects(co.start(fromHost(skip, originalAgents, false)), /different immutable manifest/)
+    await assert.rejects(co.start({ ...fromHost(original),
+      checks: { verify: [[process.execPath, '-e', 'process.exit(1)']] },
+    }), /Verification registry changed/)
+    assert.deepEqual(run.db.meta().manifest, frozen)
+    await co.close()
+
+    cold = new Coordinator(options)
+    await assert.rejects(cold.start(fromHost(differentTicket)), /different immutable manifest.*dag_status/)
+    assert.equal(cold.runs.size, 0, 'a rejected cold replay leaves no attached writer')
+    const stillStaged = await cold.start(fromHost(original))
+    assert.equal(stillStaged.mode, 'staged')
+    assert.equal(stillStaged.revision, seeded.revision)
+    assert.deepEqual(cold.runs.get(file).db.meta().manifest, frozen)
+    await cold.close()
+
+    changedPreset = new Coordinator({ ...options, agents: changedAgents })
+    await assert.rejects(changedPreset.start(fromHost(original, changedAgents)), /different immutable manifest.*dag_status/)
+    assert.equal(changedPreset.runs.size, 0)
+    assert.equal((await changedPreset.status(q)).mode, 'staged', 'inspection stays available without resubmission')
+    assert.deepEqual(changedPreset.runs.get(file).db.meta().manifest, frozen, 'the old preset remains frozen')
+  } finally { await co.close(); await cold?.close(); await changedPreset?.close() }
+})
+
 test('workflow stages use ordinary approval, dependency blocking, retry and Git handoff', { timeout: limit(30000) }, async t => {
   const cwd = await repo(t)
   const q = { cwd, parentId: 'captain', runId: 'login-fix' }
@@ -84,8 +192,16 @@ test('workflow stages use ordinary approval, dependency blocking, retry and Git 
           if (ticketId === 'reproduce' && attempt === 1) return { ok: false, message: 'Not reproduced' }
           if (ticketId === 'fix')
             assert.equal(await readFile(join(job.cwd, path, 'reproduce.md'), 'utf8'), 'reproduce evidence')
-          if (ticketId === 'regression')
+          if (ticketId === 'regression') {
             assert.equal(await readFile(join(job.cwd, path, 'fix.md'), 'utf8'), 'fix evidence')
+            assert.equal(job.baseSha, await git(cwd, 'rev-parse', 'integration/login-fix'))
+            return { ok: true, detail: JSON.stringify({
+              candidateSha: job.baseSha, verdict: 'PASS',
+              results: manifest.tickets.flatMap(t => t.acceptance).map(criterion => ({
+                criterion, status: 'PASS', evidence: 'Read the reproduce.md and fix.md stage records in this checkout',
+              })),
+            }) }
+          }
           await mkdir(join(job.cwd, path), { recursive: true })
           await writeFile(join(job.cwd, path, ticketId + '.md'), ticketId + ' evidence')
           await git(job.cwd, 'add', '--', path)
@@ -107,7 +223,8 @@ test('workflow stages use ordinary approval, dependency blocking, retry and Git 
     await co.retry({ ...q, id: 'reproduce' })
     await until(async () => (await co.status(q)).complete, 'completed workflow')
     assert.deepEqual(launched, [['reproduce', 1], ['reproduce', 2], ['fix', 1], ['regression', 1]])
-    assert.equal(await git(cwd, 'show', 'integration/login-fix:' + path + '/regression.md'), 'regression evidence')
+    assert.equal(await git(cwd, 'show', 'integration/login-fix:' + path + '/fix.md'), 'fix evidence')
+    await assert.rejects(git(cwd, 'show', 'integration/login-fix:' + path + '/regression.md'))
   } finally {
     await co.close()
   }
@@ -363,7 +480,7 @@ test(
 
 test(
   'saving settings changes admission without cancelling workers and preserves each open run’s checks',
-  { timeout: limit(45000) },
+  { timeout: limit(90000) },
   async (t) => {
     const cwd = await repo(t)
     const holds = new Map(['A', 'B'].map((id) => [id, gate()]))
@@ -402,7 +519,7 @@ test(
       await until(
         async () => (await co.status(q)).counts.INTEGRATED === 1,
         'B publishes under its original checks',
-        9000,
+        30000,
       )
       assert.deepEqual(started, ['A', 'B'])
       assert.deepEqual(stops, [])
@@ -410,7 +527,7 @@ test(
       await until(
         async () => (await co.status(q)).complete,
         'remaining tickets integrate under the frozen checks',
-        9000,
+        30000,
       )
       assert.deepEqual(started, ['A', 'B', 'C'])
       const next = { ...q, runId: 'next-run' }
@@ -418,7 +535,7 @@ test(
       await until(
         async () => (await co.status(next)).counts.NEEDS_ATTENTION === 1,
         'new run applies the edited command',
-        9000,
+        30000,
       )
     } finally {
       for (const item of holds.values()) item.release()
@@ -768,7 +885,9 @@ test(
     try {
       const s0 = await co.start({ ...q, manifest: { spec_id: 'forged', tickets: [ticket('A')] } })
       const [file] = co.runs.keys()
-      await until(async () => (await co.status(q)).tickets[0].status === 'RUNNING', 'worker started', 10000)
+      // RUNNING includes worktree setup. A hold before activation correctly
+      // prevents that launch; this case needs a worker already inside the host.
+      await until(async () => (await co.status(q)).tickets[0].livePhase?.stage === 'agent', 'worker activated', 20000)
       tamper(file, `UPDATE tickets SET definition=json_set(definition,'$.verify',json('["skip"]')) WHERE id='A'`)
       worker.release()
       const held = await until(async () => {
@@ -1756,7 +1875,8 @@ test('reviewOnComplete asks for one review round on the first completion and not
     await until(async () => completions().length === 1, 'first completion notice')
     const base = await git(cwd, 'rev-parse', 'main')
     assert.match(completions()[0], /Review step: append one reviewer ticket/)
-    assert.ok(completions()[0].includes('git diff ' + base + '...integration/review'), completions()[0])
+    const verified = await git(cwd, 'rev-parse', 'integration/review')
+    assert.ok(completions()[0].includes('git diff ' + base + '...' + verified), completions()[0])
     assert.match(completions()[0], /dag_add to runId review/)
     await co.add({ ...q, tickets: [{ id: 'FIX1', title: 'Review fix' }] })
     await until(async () => completions().length === 2, 'second completion notice')
@@ -2382,3 +2502,149 @@ test(
     }
   },
 )
+
+test('resume reconciles a detached RUNNING row but leaves the exact live job alone', { timeout: limit(60000) }, async t => {
+  const cwd = await repo(t), failed = gate(), live = gate(), launches = []
+  const q = { cwd, parentId: 'captain', runId: 'write-recovery' }
+  const co = new Coordinator({
+    autoCleanup: false, checks: noopChecks,
+    launch: async job => {
+      launches.push(job.ticketId)
+      return {
+        dispose: async () => {},
+        result: (async () => {
+          if (job.ticketId === 'C') await live.wait
+          if (job.ticketId === 'A' && job.attempt === 1) {
+            await failed.wait
+            return { ok: false, detail: 'worker stopped' }
+          }
+          await commit(job)
+          return { ok: true }
+        })(),
+      }
+    },
+  })
+  try {
+    await co.start({ ...q, manifest: { spec_id: q.runId, tickets: [ticket('A'), ticket('B', ['A']), ticket('C')] } })
+    const [run] = co.runs.values()
+    await until(() => launches.length === 2, 'A and C launched')
+    const move = run.db.move.bind(run.db)
+    run.db.move = () => { throw Error('SQLITE_FULL') }
+    failed.release()
+    await until(() => run.haltError && !run.work.has('A'), 'A has no runner')
+    run.db.move = move
+    assert.equal(run.db.get('A').status, 'RUNNING')
+    const resumed = await co.resume(q)
+    assert.deepEqual(resumed.tickets.map(row => row.status), ['NEEDS_ATTENTION', 'PENDING', 'RUNNING'])
+    assert.equal(resumed.tickets[0].dispatch.outcome, 'uncertain')
+    assert.equal(resumed.tickets[2].childId, run.work.get('C').row.childId)
+    await co.retry({ ...q, id: 'A' })
+    live.release()
+    await until(async () => (await co.status(q)).complete, 'recovered completion')
+    assert.deepEqual(launches.sort(), ['A', 'A', 'B', 'C'])
+  } finally {
+    live.release()
+    failed.release()
+    await co.close()
+  }
+})
+
+for (const stopped of [true, false]) test('resume only adopts a detached stamped commit with positive stop evidence: ' + stopped,
+  { timeout: limit(60000) }, async t => {
+    const cwd = await repo(t), release = gate()
+    const q = { cwd, parentId: 'captain', runId: 'lost-receipt' }
+    let launches = 0
+    const co = new Coordinator({
+      autoCleanup: false, checks: noopChecks,
+      launch: async job => {
+        launches++
+        return {
+          dispose: async () => { if (!stopped) throw Error('unknown disposition') },
+          result: (async () => { await release.wait; await commit(job); return { ok: true } })(),
+        }
+      },
+    })
+    try {
+      await co.start({ ...q, manifest: { spec_id: q.runId, tickets: [ticket('A')] } })
+      const [run] = co.runs.values()
+      const { move, submitReceipt } = run.db
+      run.db.move = run.db.submitReceipt = () => { throw Error('SQLITE_FULL') }
+      release.release()
+      await until(() => run.haltError && !run.work.size, 'detached runner')
+      Object.assign(run.db, { move, submitReceipt })
+      const resumed = await co.resume(q)
+      assert.equal(resumed.tickets[0].status, stopped ? 'SUBMITTED' : 'NEEDS_ATTENTION')
+      if (stopped) await until(async () => (await co.status(q)).complete, 'confirmed commit integrated')
+      else {
+        await assert.rejects(co.retry({ ...q, id: 'A' }), /Cannot prove the old child stopped/)
+        assert.equal(await git(cwd, 'rev-parse', resumed.integrationRef), await git(cwd, 'rev-parse', 'main'))
+      }
+      assert.equal(launches, 1)
+    } finally { release.release(); await co.close() }
+  })
+
+for (const mode of ['each', 'train']) test('a hold that cannot persist after intent fences the pending Git CAS: ' + mode,
+  { timeout: limit(60000) }, async t => {
+    const cwd = await repo(t), release = gate()
+    const q = { cwd, parentId: 'captain', runId: 'hold-cas' }
+    const co = new Coordinator({
+      autoCleanup: false, checks: noopChecks,
+      launch: async job => ({
+        dispose: async () => {},
+        result: (async () => { await release.wait; await commit(job); return { ok: true } })(),
+      }),
+    })
+    try {
+      const initial = await co.start({ ...q, manifest: { spec_id: q.runId, integration: { mode }, tickets: [ticket('A')] } })
+      const [run] = co.runs.values()
+      const { hold, intent } = run.db
+      run.db.hold = () => { throw Error('SQLITE_FULL') }
+      run.db.intent = (...args) => {
+        const saved = intent.apply(run.db, args)
+        queueMicrotask(() => co._holdQuietly(run, Error('concurrent ledger failure')))
+        return saved
+      }
+      release.release()
+      await until(() => run.haltError && !run.integration, 'halt during publication')
+      Object.assign(run.db, { hold, intent })
+      assert.equal(run.db.meta().mode, 'active')
+      assert.equal(await git(cwd, 'rev-parse', initial.integrationRef), await git(cwd, 'rev-parse', 'main'))
+      assert.equal(run.db.get('A').status, 'PUBLISHING')
+      const [pending] = run.db.intents()
+      await co.resume(q)
+      assert.equal(await git(cwd, 'rev-parse', initial.integrationRef), pending.candidateSha)
+      assert.equal(run.db.get('A').status, 'INTEGRATED')
+      assert.deepEqual(run.db.intents(), [])
+    } finally { release.release(); await co.close() }
+  })
+
+test('a pre-launch ledger failure requeues once on resume, without probing or duplicating a host activation',
+  { timeout: limit(60000) }, async t => {
+    const cwd = await repo(t), q = { cwd, parentId: 'captain', runId: 'dispatch-gap' }
+    const attempts = []
+    let probes = 0
+    const co = new Coordinator({
+      autoCleanup: false, requireApproval: true, checks: noopChecks,
+      canRetry: async () => { probes++; return false },
+      launch: async job => {
+        attempts.push(job.attempt)
+        await commit(job)
+        return { dispose: async () => {}, result: Promise.resolve({ ok: true }) }
+      },
+    })
+    try {
+      const staged = await co.start({ ...q, manifest: { spec_id: q.runId, tickets: [ticket('A')] } })
+      const [run] = co.runs.values()
+      const { recordDispatch, move } = run.db
+      run.db.recordDispatch = run.db.move = () => { throw Error('SQLITE_FULL') }
+      await co.approve(run.file, [], { revision: staged.revision })
+      await until(() => run.haltError && !run.work.size, 'halted before launch')
+      Object.assign(run.db, { recordDispatch, move })
+      const resumed = await co.resume(q)
+      assert.equal(resumed.tickets[0].status, 'PENDING')
+      assert.equal(resumed.tickets[0].dispatch.outcome, 'not_started')
+      await until(async () => (await co.status(q)).complete, 'recovered after pre-launch failure')
+      assert.deepEqual(attempts, [2])
+      assert.equal(probes, 0)
+    } finally { await co.close() }
+  })

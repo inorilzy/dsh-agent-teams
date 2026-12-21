@@ -1,4 +1,4 @@
-import { commitFixture, fixtureCleanup, fixtureTarball } from './fixtures/platform.mjs'
+import { commitFixture, fixtureCleanup, fixtureShell, fixtureTarball } from './fixtures/platform.mjs'
 import test from 'node:test'
 import { reply } from './fixtures/provider.mjs'
 import assert from 'node:assert/strict'
@@ -88,7 +88,8 @@ function runManifest(workers) {
     dependsOn: workers > 1 && i === ids.length - 1 ? [ids[0], ids[1]] : [],
     verify: ['fixture-file'],
   }))
-  return { specId: smokeId, baseRef: 'main', maxWorkers: workers, tickets }
+  return { specId: smokeId, baseRef: 'main', maxWorkers: workers, tickets,
+    final_verification: { mode: 'skip', reason: 'Measure caller-selected worker count; receipt tested separately' } }
 }
 
 function readFixtureLedger(repo, runId, read) {
@@ -688,6 +689,7 @@ test('real DSH SDK: read-only investigation hands off to dependent DAG implement
     git('commit', '-q', '--allow-empty', '-m', 'base')
     const runId = 'ticket-only-fixture'
     const explorationErrors = []
+    const criterion = 'A.txt contains fixture on the integrated candidate'
     const childTurns = [], finished = [], toolResults = [], pending = new Map()
     let fixtureError, stderr = '', next = 0, stage = 0
     const server = createServer(async (req, res) => {
@@ -711,7 +713,7 @@ test('real DSH SDK: read-only investigation hands off to dependent DAG implement
               specId: runId, baseRef: 'main', maxWorkers: 1,
               tickets: [
                 { id: 'A', title: 'Implement fixture', prompt: 'DAG-BUILD-FIXTURE', agent: 'implementer' },
-                { id: 'V', title: 'Verify fixture', prompt: 'DAG-VERIFY-FIXTURE', dependsOn: ['A'], agent: 'verifier' },
+                { id: 'V', title: 'Verify fixture', prompt: 'DAG-VERIFY-FIXTURE', dependsOn: ['A'], agent: 'verifier', acceptance: [criterion] },
               ],
             } }, { id: 'call-start-run' })
           }
@@ -744,10 +746,26 @@ test('real DSH SDK: read-only investigation hands off to dependent DAG implement
         const id = verify ? 'V' : 'A'
         const role = verify ? 'verifier' : 'implementer'
         assert.ok(messages.includes('Role (' + role + '):'))
+        if (verify) {
+          const shell = fixtureShell(request.tools)
+          assert.ok(shell)
+          const command = shell === 'pwsh' ? 'Get-Content -Raw A.txt' : 'cat A.txt'
+          if (!messages.includes('call-read-candidate')) {
+            childTurns.push(role)
+            return reply(res, shell, { command, description: 'Check the integrated implementation' },
+              { id: 'call-read-candidate' })
+          }
+          const output = request.messages.flatMap(m => Array.isArray(m.content) ? m.content : [])
+            .find(part => part.type === 'tool_result' && part.tool_use_id === 'call-read-candidate')
+          assert.ok(output && JSON.stringify(output.content).includes('fixture'), 'Read the actual fixture in the verifier checkout')
+          const candidateSha = git('rev-parse', 'integration/' + runId)
+          assert.ok(messages.includes(candidateSha), 'Verifier prompt pins the exact candidate')
+          const results = [{ criterion, status: 'PASS', evidence: command + ' returned fixture' }]
+          return reply(res, undefined, undefined, { text: JSON.stringify({ candidateSha, verdict: 'PASS', results }) })
+        }
         if (messages.includes('call-bash') || messages.includes('call-pwsh')) return reply(res)
         childTurns.push(role)
-        return commitFixture(res, request.tools, { runId, id, requires: verify ? ['A'] : [],
-          description: verify ? 'Check implementation exists in candidate and record evidence' : 'Commit the implementation fixture' })
+        return commitFixture(res, request.tools, { runId, id, description: 'Commit the implementation fixture' })
       } catch (error) {
         fixtureError = error
         res.writeHead(500).end('Fixture failed')
@@ -820,9 +838,22 @@ test('real DSH SDK: read-only investigation hands off to dependent DAG implement
     }
     assert.equal(explorationErrors.length, 1, evidence)
     assert.equal(existsSync(join(repo, 'forbidden.txt')), false)
-    assertAttemptEvidence(repo, runId, ['A', 'V'])
+    assertAttemptEvidence(repo, runId, ['A'])
+    readFixtureLedger(repo, runId, db => {
+      const v = db.prepare("SELECT status,childId,attempt FROM tickets WHERE id='V'").get()
+      const row = db.prepare("SELECT details FROM events WHERE type='final_verifier_receipt' AND ticketId='V'").get()
+      assert.equal(v.status, 'INTEGRATED', evidence)
+      assert.ok(row, evidence)
+      const receipt = JSON.parse(row.details)
+      assert.equal(receipt.childId, v.childId)
+      assert.equal(receipt.attempt, v.attempt)
+      assert.equal(receipt.verdict, 'PASS')
+      assert.equal(receipt.results[0].criterion, criterion)
+      assert.equal(receipt.candidateSha, git('rev-parse', 'integration/' + runId))
+      assert.equal(receipt.candidateSha, db.prepare("SELECT landedSha FROM tickets WHERE id='A'").get().landedSha)
+    })
     assert.equal(git('show', 'integration/' + runId + ':A.txt'), 'fixture')
-    assert.equal(git('show', 'integration/' + runId + ':V.txt'), 'fixture')
+    assert.equal(git('ls-tree', '--name-only', 'integration/' + runId), 'A.txt', 'Evidence does not alter the product tree')
     assert.equal(existsSync(join(repo, 'A.txt')), false)
     await ask('shutdown', {})
   })

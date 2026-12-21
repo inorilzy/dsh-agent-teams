@@ -43,7 +43,7 @@ window.__ModuleLoader__.load({
         name: '修复',
         description: '修复（建议高智力模型）：复现、定位根因，最小修复并补回归测试',
         instructions:
-          'Fix a defect or a failing check. Reproduce it first; if you cannot, find the conditions that trigger it before changing code. Read the whole error output, then write three to five ranked candidate causes with the evidence for each, and test them one at a time. Fix the root cause with the smallest change; do not refactor, rename or add features. Add a regression test that fails before the fix and passes after it; if no correct seam allows one, say so in the report. Tag temporary debug output with one unique marker and remove it before committing. Put the confirmed cause in the commit message. After three disproved hypotheses, stop and report what you ruled out.',
+          'Fix a defect or a failing check. Reproduce it first; if you cannot, find the conditions that trigger it before changing code. Read the whole error output, then write three to five ranked candidate causes with the evidence for each, and test them one at a time. Fix the root cause with the smallest change; do not refactor, rename or add features. Add a regression test that fails before the fix and passes after it; if no correct seam allows one, say so in the report. Tag temporary debug output with one unique marker and remove it before committing. Put the confirmed cause in the commit message. After three disproved hypotheses, stop, declare blocked, and report what you ruled out.',
         provider: '',
         model: '',
         reasoningEffort: '',
@@ -73,7 +73,7 @@ window.__ModuleLoader__.load({
         name: '文书',
         description: '文书（建议便宜模型）：文档、注释、配置，以及照上游产出做的机械登记',
         instructions:
-          'Do mechanical work that needs no new logic: documentation, README files, code comments, configuration, renames, and registering entries that upstream tickets already produced (for example adding each new module to a shared registry, index or route table). Copy names and values from the upstream code exactly. Do not change program behavior beyond the registration the ticket names; if the work turns out to need a design decision, stop and describe it.',
+          'Do mechanical work that needs no new logic: documentation, README files, code comments, configuration, renames, and registering entries that upstream tickets already produced (for example adding each new module to a shared registry, index or route table). Copy names and values from the upstream code exactly. Do not change program behavior beyond the registration the ticket names; if the work turns out to need a design decision, stop, declare blocked, and describe it.',
         provider: '',
         model: '',
         reasoningEffort: '',
@@ -83,17 +83,17 @@ window.__ModuleLoader__.load({
         name: '验收员',
         description: '验收员（建议普通模型）：运行真实宿主、浏览器和 SDK 验收，如实记录结果',
         instructions:
-          'Run the acceptance the ticket names against real hosts, browsers or SDKs. Verify the current host OS first; for other target OS platforms not present here, run platform-independent checks, mark platform-specific items NOT RUN (deferred: <OS>), and list follow-up verification steps. For UI or interactive changes, capture screenshots of the live state, inspect every screenshot directly with read_image to confirm layout, alignment, copy and data, and record the screenshot paths. Mark each acceptance item VERIFIED, PARTIAL, MISSING or NOT RUN with the exact command and its output; run every command yourself instead of trusting an earlier report. A missing environment is NOT RUN, never VERIFIED; wording such as should, probably or seems is not evidence. You may fix test fixtures and harnesses, not production code; report defects instead of fixing them. Commit the acceptance record.',
+          'Run the acceptance the ticket names against real hosts, browsers or SDKs. Verify the current host OS first; for other target OS platforms not present here, run platform-independent checks, mark platform-specific items NOT RUN (deferred: <OS>), and list follow-up verification steps. For UI or interactive changes, capture screenshots of the live state, inspect every screenshot directly with read_image to confirm layout, alignment, copy and data, and record the screenshot paths. Record the actual operations and results for each required item; run every command yourself instead of trusting an earlier report, and never claim an unexecuted check passed. A missing environment is NOT RUN, never VERIFIED; wording such as should, probably or seems is not evidence. Report defects instead of fixing production code. For independent final verification, leave the candidate unchanged, do not commit code or evidence, do not append DAG-Outcome markers, and return only the required pure JSON receipt exactly as specified in the final verification task. Only for ordinary non-final tickets, declare the outcome explicitly (DAG-Outcome: done|no_changes|failed|blocked or JSON outcome): when acceptance passes with a committed acceptance record, commit it and declare done; when acceptance passes with no repository changes (read-only verification), leave the worktree clean and declare no_changes; when acceptance fails, declare failed with clear reasons and evidence in the report instead of relying on omitting a commit; when blocked by a missing environment or prerequisite, declare blocked with what is missing.',
         provider: '',
         model: '',
         reasoningEffort: '',
-        maxConcurrent: 1,
+        maxConcurrent: 0,
       },
       explorer: {
         name: '探索',
         description: '探索（建议便宜模型）：只读搜索本地代码库与外部资料，返回路径与原文摘录',
         instructions:
-          'Explore codebases and external documentation strictly read-only: locate files, trace call paths, summarize relevant symbols and configs, or execute web/documentation lookups (such as multi-search). Return exact file paths, line ranges, URLs, and verbatim excerpts with any gaps noted. Never modify, create, or delete repository files.',
+          'Explore codebases and external documentation strictly read-only: locate files, trace call paths, summarize relevant symbols and configs, or execute web/documentation lookups (such as multi-search). Return exact file paths, line ranges, URLs, and verbatim excerpts with any gaps noted. Never modify, create, or delete repository files. End with an explicit outcome declaration: declare no_changes when complete, or blocked if essential context or access is missing.',
         provider: '',
         model: '',
         reasoningEffort: '',
@@ -103,7 +103,7 @@ window.__ModuleLoader__.load({
         name: '审计',
         description: '审计（建议高智力模型）：只读审查安全、权限、并发、数据一致性与凭据合规风险',
         instructions:
-          'Audit the target code, diff, or design strictly read-only for security, authorization, sandbox/trust boundaries, secret exposure, injection, race conditions, failure recovery, and data-integrity risks. Report findings ordered by severity with exact file paths, line numbers, concrete exploit or failure paths, and minimal remediation advice. Do not modify code.',
+          'Audit the target code, diff, or design strictly read-only for security, authorization, sandbox/trust boundaries, secret exposure, injection, race conditions, failure recovery, and data-integrity risks. Report findings ordered by severity with exact file paths, line numbers, concrete exploit or failure paths, and minimal remediation advice. Do not modify code. End with an explicit outcome declaration: declare no_changes when complete, failed if blocking defects reject the target, or blocked if essential context or access is missing.',
         provider: '',
         model: '',
         reasoningEffort: '',
@@ -113,7 +113,7 @@ window.__ModuleLoader__.load({
         name: '审查',
         description: '审查（建议高智力模型）：只读审查代码正确性、边界条件、规范与需求一致度',
         instructions:
-          'Review the target changes or modules strictly read-only for correctness, edge cases, contract adherence, maintainability, and test coverage. Prioritize real bugs, regressions, and spec mismatches over style nits, citing exact file paths and line numbers for each finding. Do not modify code.',
+          'Review the target changes or modules strictly read-only for correctness, edge cases, contract adherence, maintainability, and test coverage. Prioritize real bugs, regressions, and spec mismatches over style nits, citing exact file paths and line numbers for each finding. Do not modify code. End with an explicit outcome declaration: declare no_changes when complete, failed if review rejects the target, or blocked if essential context or access is missing.',
         provider: '',
         model: '',
         reasoningEffort: '',
@@ -170,7 +170,7 @@ window.__ModuleLoader__.load({
 .dtd-panel .dtd-command {display:grid;gap:.5rem;border-inline-start:2px solid color-mix(in srgb,currentColor 24%,transparent);padding-inline-start:.75rem}
 .dtd-panel .dtd-primary {background:#245d9b;border-color:transparent;color:#fff;font-weight:600}
 .dtd-panel .dtd-alert {padding:.5rem .7rem;border-inline-start:3px solid #d38f39}
-.dtd-dashboard {--dtd-work:var(--dsw-alias-state-business-primary,#4c8df6);--dtd-wait:var(--dsw-alias-state-warn-primary,#e5a03a);--dtd-done:var(--dsw-alias-state-success-primary,#3fb27f);--dtd-blocked:var(--dsw-alias-state-error-primary,#e5534b);--dtd-pending:var(--dsw-alias-text-secondary,#8b9099);--dtd-idle:color-mix(in srgb,currentColor 38%,transparent);--dtd-line:var(--dsw-alias-border-l2,color-mix(in srgb,currentColor 16%,transparent));--dtd-card:color-mix(in srgb,currentColor 4%,transparent)}
+.dtd-dashboard {--dtd-work:var(--dsw-alias-state-business-primary,#4c8df6);--dtd-wait:var(--dsw-alias-state-warn-primary,#e5a03a);--dtd-done:var(--dsw-alias-state-success-primary,#3fb27f);--dtd-blocked:var(--dsw-alias-state-error-primary,#e5534b);--dtd-rejected:color-mix(in srgb,var(--dtd-blocked) 55%,#b04ad8);--dtd-held:var(--dtd-wait);--dtd-pending:var(--dsw-alias-text-secondary,#8b9099);--dtd-idle:color-mix(in srgb,currentColor 38%,transparent);--dtd-line:var(--dsw-alias-border-l2,color-mix(in srgb,currentColor 16%,transparent));--dtd-card:color-mix(in srgb,currentColor 4%,transparent)}
 .dtd-sr {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 .dtd-card {border:1px solid var(--dtd-line);border-radius:.75rem;background:var(--dtd-card);padding:.8rem .95rem;display:grid;gap:.3rem}
 .dtd-run-head {display:flex;align-items:baseline;gap:.6rem;flex-wrap:wrap}[aria-label=运行概况] .dtd-run-head .dtd-badge {margin-inline-start:0}.dtd-summary-captain {display:inline-flex;align-items:center;gap:.4rem;margin-inline-start:auto;font-weight:600}.dtd-run-head strong {font-size:1.02rem}.dtd-run-head .dtd-badge {margin-inline-start:auto}
@@ -180,9 +180,16 @@ window.__ModuleLoader__.load({
 [data-tone=work]>.dtd-dot,.dtd-bar [data-dag-segment=work],.dtd-dot[data-tone=work] {background:var(--dtd-work)}
 [data-tone=wait]>.dtd-dot,.dtd-dot[data-tone=wait] {background:var(--dtd-wait)}
 .dtd-progress [data-tone=wait]>.dtd-dot,.dtd-progress .dtd-dot[data-tone=wait],.dtd-bar [data-dag-segment=wait] {background:var(--dtd-pending)}
-[data-tone=done]>.dtd-dot,.dtd-bar [data-dag-segment=done],.dtd-dot[data-tone=done] {background:var(--dtd-done)}
+[data-tone=done]>.dtd-dot,.dtd-bar [data-dag-segment=done],.dtd-dot[data-tone=done],.dtd-bar [data-dag-segment=verified],.dtd-dot[data-tone=verified] {background:var(--dtd-done)}
 .dtd-bar [data-dag-segment=superseded],.dtd-dot[data-tone=superseded] {background:var(--dtd-pending)}
 [data-tone=blocked]>.dtd-dot,.dtd-bar [data-dag-segment=blocked],.dtd-dot[data-tone=blocked] {background:var(--dtd-blocked)}
+[data-tone=rejected]>.dtd-dot,.dtd-bar [data-dag-segment=rejected],.dtd-dot[data-tone=rejected] {background:var(--dtd-rejected)}
+[data-tone=held]>.dtd-dot,.dtd-bar [data-dag-segment=held],.dtd-dot[data-tone=held] {background:var(--dtd-held)}
+.dtd-badge.rejected {background:color-mix(in srgb,var(--dtd-rejected) 24%,transparent)}.dtd-badge.held {background:color-mix(in srgb,var(--dtd-held) 24%,transparent)}
+.dtd-node[data-tone=rejected] {border-color:color-mix(in srgb,var(--dtd-rejected) 70%,transparent)}.dtd-node[data-tone=held] {border-color:color-mix(in srgb,var(--dtd-held) 70%,transparent)}
+.dtd-status[data-tone=rejected] {stroke:var(--dtd-rejected)}.dtd-status[data-tone=held] {stroke:var(--dtd-held)}
+.dtd-node-reason {font-size:.85em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dtd-panel .dtd-alert[data-dag-outcome=failed] {border-inline-start-color:var(--dtd-rejected)}.dtd-panel .dtd-alert[data-dag-outcome=blocked] {border-inline-start-color:var(--dtd-held)}
 .dtd-badge.wait {background:color-mix(in srgb,var(--dtd-wait) 24%,transparent)}.dtd-progress .dtd-badge.wait {background:color-mix(in srgb,var(--dtd-pending) 24%,transparent)}.dtd-badge.blocked {background:color-mix(in srgb,var(--dtd-blocked) 24%,transparent)}
 .dtd-badge.warn {background:color-mix(in srgb,var(--dtd-wait) 24%,transparent)}
 .dtd-banner {display:flex;align-items:center;gap:.5rem;border-radius:.5rem;padding:.4rem .7rem;font-size:.86rem;background:color-mix(in srgb,var(--dtd-blocked) 12%,transparent)}
@@ -310,8 +317,8 @@ window.__ModuleLoader__.load({
 .dtd-override-dot {width:.4rem;height:.4rem;border-radius:50%;background:var(--dtd-work);flex:none}
 .dtd-panel .dtd-ticket-clear {padding:0 .12rem;border:0;background:transparent;color:var(--dtd-work);font-size:.75rem;line-height:1.2}
 .dtd-panel .dtd-ticket-clear:hover {text-decoration:underline;background:transparent}
-.dtd-ticket-meta {display:flex;align-items:center;gap:.24rem .3rem;flex-wrap:wrap;min-width:0}
-.dtd-dep-pill {display:inline-flex;align-items:center;padding:.08rem .36rem;border-radius:.32rem;background:color-mix(in srgb,currentColor 9%,transparent);border:1px solid color-mix(in srgb,var(--dtd-line) 85%,transparent);font-size:.73rem;font-variant-numeric:tabular-nums;white-space:nowrap;opacity:.88}
+.dtd-ticket-meta {display:flex;align-items:center;gap:.24rem .3rem;flex-wrap:wrap;min-width:0;max-width:100%}
+.dtd-dep-pill {display:inline-block;max-width:100%;min-width:0;box-sizing:border-box;padding:.08rem .36rem;border-radius:.32rem;background:color-mix(in srgb,currentColor 9%,transparent);border:1px solid color-mix(in srgb,var(--dtd-line) 85%,transparent);font-size:.73rem;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;opacity:.88}
 .dtd-panel .dtd-files-toggle {display:inline-flex;align-items:center;gap:.2rem;padding:.08rem .36rem;border-radius:.32rem;font-family:ui-monospace,monospace;font-size:.72rem;font-variant-numeric:tabular-nums;background:color-mix(in srgb,currentColor 4%,transparent);border-color:color-mix(in srgb,var(--dtd-line) 80%,transparent);white-space:nowrap}
 .dtd-panel .dtd-files-toggle:hover,.dtd-panel .dtd-files-toggle[aria-expanded=true] {border-color:color-mix(in srgb,currentColor 38%,transparent)}
 .dtd-panel .dtd-reassign {width:auto;field-sizing:content;max-width:6.2rem;min-width:0;padding:.08rem .22rem;font-size:.75rem;background:var(--dsw-alias-bg-layer-1,Canvas);border-color:transparent;opacity:.86}
@@ -365,7 +372,9 @@ window.__ModuleLoader__.load({
 .dtd-diagnosis-summary>summary {font-size:.88rem;font-weight:650;cursor:pointer}
 .dtd-collaboration {--collab-accent:#43b5a5;--collab-wait:#ce8b37;min-width:0;grid-template-columns:minmax(0,1fr)}
 .dtd-collaboration>.dtd-hint {margin:.15rem 0}
-.dtd-collab-map {position:relative;margin:.15rem 0;width:100%;height:245px;border:1px solid var(--dtd-line);border-radius:.75rem;
+.dtd-collab-scroll {max-height:420px;overflow:auto;margin:.15rem 0;border-radius:.75rem}
+.dtd-collab-scroll>.dtd-collab-map {margin:0}
+.dtd-collab-map {position:relative;margin:.15rem 0;box-sizing:border-box;max-width:100%;border:1px solid var(--dtd-line);border-radius:.75rem;
   background:radial-gradient(circle at 50% 50%,color-mix(in srgb,var(--collab-accent) 8%,transparent),transparent 63%),
   radial-gradient(circle,color-mix(in srgb,currentColor 16%,transparent) 1px,transparent 1.15px) 0 0 / 16px 16px}
 .dtd-collab-routes {width:100%;height:100%;position:absolute;inset:0;overflow:visible;pointer-events:none}
@@ -391,6 +400,12 @@ window.__ModuleLoader__.load({
   border-radius:1rem;background:var(--collab-wait);color:#171309;font-weight:750;font-size:.68rem}
 .dtd-node-label {max-width:6.1rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:.74rem;font-weight:700;
   background:var(--dsw-alias-bg-layer-1,Canvas);padding:0 .2rem;border-radius:.23rem}
+.dtd-node-model {max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:.66rem;line-height:1.3;
+  padding:0 .3rem;border-radius:.6rem;border:1px solid var(--dtd-line);background:var(--dsw-alias-bg-layer-1,Canvas);opacity:.88}
+.dtd-collab-map[data-layout="grid"] .dtd-collab-node {transform:translate(-50%,-17px);gap:.18rem}
+.dtd-collab-map[data-layout="grid"] .dtd-node-avatar {width:34px;height:34px;border-radius:.65rem}
+.dtd-collab-map[data-layout="grid"] .dtd-node-label {max-width:100%;font-size:.7rem}
+.dtd-node-wait {font-size:.85em;font-weight:600;color:var(--dtd-wait);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .dtd-collab-group-label {display:flex;align-items:center;gap:.42rem;font-size:.88rem}
 .dtd-collab-group-label .dtd-role-icon {color:var(--collab-accent)}
 .dtd-collab-badges {display:inline-flex;gap:.35rem;flex-wrap:wrap;align-items:center}
@@ -421,7 +436,28 @@ window.__ModuleLoader__.load({
 .dtd-fallback-row .dtd-route {display:grid;grid-template-columns:minmax(0,1.4fr) minmax(0,1fr);gap:.5rem;min-width:0}
 .dtd-fallback-index {font-size:.82rem;opacity:.78;white-space:nowrap;min-width:3.2rem}
 .dtd-fallback-row .dtd-actions button {padding:.28rem .5rem;font-size:.84rem}
+.dtd-delivery {display:grid;gap:.45rem;padding:.55rem .65rem;border:1px solid var(--border,rgba(127,127,127,.26));border-radius:.45rem;background:rgba(127,127,127,.05)}
+.dtd-delivery-head {display:flex;align-items:center;justify-content:space-between;gap:.4rem;font-size:.82rem}
+.dtd-delivery-head strong {min-width:0;overflow-wrap:anywhere}
+.dtd-delivery-head .dtd-pill {white-space:nowrap;flex-shrink:0}
+.dtd-delivery code {overflow-wrap:anywhere;font-size:.78rem}
+.dtd-delivery-actions {display:flex;gap:.4rem;flex-wrap:wrap;align-items:center}
+.dtd-delivery-actions button {padding:.3rem .62rem;font-size:.8rem}
+.dtd-delivery-link {color:var(--accent,#0b5fff);text-decoration:underline;word-break:break-all;font-size:.82rem}
+.dtd-plan-delivery {display:grid;gap:.35rem}
+.dtd-plan-delivery select {width:100%;max-width:100%}
 `
+
+    const deliveryModes = [
+      ['manual', '仅保留集成分支（手动交付）'],
+      ['pr', '自动推送并创建 Draft PR / MR'],
+      ['merge-ff', '尝试快进合并并清理分支（失败自动建 Draft PR / MR）'],
+    ]
+    const prProviders = [
+      ['auto', '自动识别（GitHub 用 gh，GitLab / 局域网用纯 git）'],
+      ['github', 'GitHub（使用 gh CLI）'],
+      ['gitlab', 'GitLab（纯 git push options，无需额外 CLI）'],
+    ]
 
     function draftFor(value) {
       return {
@@ -429,6 +465,8 @@ window.__ModuleLoader__.load({
         maxConcurrentChecks: String(value.maxConcurrentChecks ?? 4),
         requireApproval: value.requireApproval ?? true,
         trackerWriteback: ['comment', 'close'].includes(value.trackerWriteback) ? value.trackerWriteback : 'off',
+        onCompleteDelivery: deliveryModes.some(([id]) => id === value.onCompleteDelivery) ? value.onCompleteDelivery : 'manual',
+        prProvider: prProviders.some(([id]) => id === value.prProvider) ? value.prProvider : 'auto',
         reviewOnComplete: value.reviewOnComplete === true,
         integrationMode: integrationModes.some(([id]) => id === value.integrationMode) ? value.integrationMode : 'end',
         selectChecksByFiles: value.selectChecksByFiles !== false,
@@ -506,7 +544,7 @@ window.__ModuleLoader__.load({
     function operations(base, draft) {
       const changed = []
       for (const [field, max, label] of [
-        ['maxWorkers', 32, '最大并发工单数'],
+        ['maxWorkers', 32, '每个会话最大并发 Worker 数量'],
         ['checkTimeoutMs', 2_147_483_647, '验收超时'],
       ]) {
         const value = numberField(draft[field], max, label)
@@ -524,6 +562,12 @@ window.__ModuleLoader__.load({
       }
       if (base.trackerWriteback !== draft.trackerWriteback) {
         changed.push({ op: 'set', path: ['trackerWriteback'], value: draft.trackerWriteback })
+      }
+      if (base.onCompleteDelivery !== draft.onCompleteDelivery) {
+        changed.push({ op: 'set', path: ['onCompleteDelivery'], value: draft.onCompleteDelivery })
+      }
+      if (base.prProvider !== draft.prProvider) {
+        changed.push({ op: 'set', path: ['prProvider'], value: draft.prProvider })
       }
       if (base.reviewOnComplete !== draft.reviewOnComplete) {
         changed.push({ op: 'set', path: ['reviewOnComplete'], value: draft.reviewOnComplete })
@@ -901,11 +945,11 @@ window.__ModuleLoader__.load({
         ? [primary, ...fallbacks.map((f) => routeLabelFor(f, catalog, '未选择'))].join(' → ')
         : ''
       const cap = Number(agent.maxConcurrent) || 0
-      return [route, cap > 0 ? '同时运行 ≤ ' + cap : '不单独限制', chainTitle]
+      return [route, cap > 0 ? '每会话 ≤ ' + cap + ' 个 Worker' : '仅受会话上限', chainTitle]
     }
 
     function AgentRule({ agent, index, catalog, open, toggle, modify, remove, cardRef }) {
-      const name = agent.name || builtinAgents[agent.id]?.name || agent.id || '预设 ' + (index + 1)
+      const name = agent.name || builtinAgents[agent.id]?.name || agent.id || '模板 ' + (index + 1)
       const [route, limit, chainTitle] = presetSummary(agent, catalog)
       const fallbacks = agent.fallbackModels ?? []
       const head = h(
@@ -921,12 +965,12 @@ window.__ModuleLoader__.load({
       if (!open)
         return h(
           'section',
-          { ref: cardRef, className: 'dtd-preset', 'data-dag-preset': agent.id, 'aria-label': '预设 ' + name },
+          { ref: cardRef, className: 'dtd-preset', 'data-dag-preset': agent.id, 'aria-label': 'Agent 模板 ' + name },
           head,
         )
       return h(
         'section',
-        { ref: cardRef, className: 'dtd-rule dtd-preset', 'data-dag-preset': agent.id, 'aria-label': '预设 ' + name },
+        { ref: cardRef, className: 'dtd-rule dtd-preset', 'data-dag-preset': agent.id, 'aria-label': 'Agent 模板 ' + name },
         head,
         h(
           'div',
@@ -1033,9 +1077,9 @@ window.__ModuleLoader__.load({
         h(
           'label',
           null,
-          h('span', null, '同时运行上限'),
+          h('span', null, '每个会话该模板最大并发 Worker 数量'),
           h('input', {
-            'aria-label': (agent.id || '未命名') + ' 的同时运行上限',
+            'aria-label': (agent.id || '未命名') + ' 的每个会话该模板最大并发 Worker 数量',
             type: 'number',
             min: 0,
             max: 32,
@@ -1046,7 +1090,7 @@ window.__ModuleLoader__.load({
                 a.maxConcurrent = e.target.value
               }),
           }),
-          h('small', null, '用这个预设的工单最多同时跑几个。0 表示不单独限制，只受最大 Agent 数量约束。修改后立即用于后续派工。'),
+          h('small', null, '同一顶层会话内，使用该模板的 Worker 实例最多同时运行几个。0 表示仅受每个会话最大并发 Worker 数量约束。修改后立即用于后续派工。'),
         ),
       )
     }
@@ -1128,12 +1172,12 @@ window.__ModuleLoader__.load({
         h(
           'section',
           { className: 'dtd-section' },
-          h('h3', null, agentsOnly ? 'Agent 预设' : '工单调度配置'),
+          h('h3', null, agentsOnly ? 'Agent 模板' : '工单调度配置'),
           h(
             'p',
             { className: 'dtd-hint' },
             agentsOnly
-              ? '设置最多能同时创建几个 Agent、有哪些预设、每个预设用什么模型和最多同时跑几个。保存在当前 DSH profile 中；验收命令在插件详情的“配置”里设置。'
+              ? '设置每个会话最多同时运行几个 Worker、有哪些 Agent 模板、每个模板用什么模型，以及每个会话最多同时运行几个该模板的 Worker。保存在当前 DSH profile 中；验收命令在插件详情的“配置”里设置。'
               : '这些设置保存在当前 DSH profile 中。每轮任务仍可在工单清单里指定更低的并发数。',
           ),
         ),
@@ -1151,15 +1195,13 @@ window.__ModuleLoader__.load({
             'div',
             { className: 'dtd-grid' },
             numeric(
-              agentsOnly ? '最大 Agent 数量' : '最大并发工单数',
+              '每个会话最大并发 Worker 数量',
               draft.maxWorkers,
               (v) =>
                 change((d) => {
                   d.maxWorkers = v
                 }),
-              agentsOnly
-                ? '所有运行合计最多同时创建几个工单 Agent，可设 1–32。实际还受 DSH 子智能体上限限制。'
-                : '可设 1–32。实际并发还受 DSH 子智能体上限限制。',
+              '全局统一配置，按顶层会话独立计数：不同会话互不阻塞，同一会话中的多轮运行共享这个名额。可设 1–32。实际并发还受 DSH 子智能体上限限制。',
               32,
             ),
             !agentsOnly && numeric('Global concurrent checks', draft.maxConcurrentChecks,
@@ -1259,6 +1301,52 @@ window.__ModuleLoader__.load({
             h(
               'label',
               null,
+              h('span', null, '完成后自动交付'),
+              h(
+                'select',
+                {
+                  'aria-label': '完成后自动交付',
+                  value: draft.onCompleteDelivery,
+                  onChange: (e) =>
+                    change((d) => {
+                      d.onCompleteDelivery = e.target.value
+                    }),
+                },
+                ...deliveryModes.map(([id, label]) => h('option', { key: id, value: id }, label)),
+              ),
+              h(
+                'small',
+                null,
+                '整轮工单（含终验与审查）完成后对集成分支的默认动作，在“执行前计划审查”中也可按单次运行覆盖。选“快进合并”会在主工作区干净且可快进时合入基线并删除本地集成分支；若工作区有改动或分支分叉，则自动降级为推送并创建 Draft PR / MR。',
+              ),
+            ),
+          !agentsOnly &&
+            h(
+              'label',
+              null,
+              h('span', null, 'PR / MR 托管平台'),
+              h(
+                'select',
+                {
+                  'aria-label': 'PR / MR 托管平台',
+                  value: draft.prProvider,
+                  onChange: (e) =>
+                    change((d) => {
+                      d.prProvider = e.target.value
+                    }),
+                },
+                ...prProviders.map(([id, label]) => h('option', { key: id, value: id }, label)),
+              ),
+              h(
+                'small',
+                null,
+                '默认按 origin 远端地址自动识别：GitHub（github.com）调用 gh CLI 创建 Draft PR；局域网或自建 GitLab 直接用 git push --push-option=merge_request.* 创建 Draft MR，无需安装额外命令行工具。',
+              ),
+            ),
+          !agentsOnly &&
+            h(
+              'label',
+              null,
               h('span', null, '集成模式'),
               h(
                 'select',
@@ -1326,25 +1414,25 @@ window.__ModuleLoader__.load({
             ),
           h(
             'section',
-            { className: 'dtd-section', 'aria-label': '预设 Agent' },
-            h('h3', null, '预设 Agent'),
+            { className: 'dtd-section', 'aria-label': 'Agent 模板列表' },
+            h('h3', null, 'Agent 模板列表'),
             h(
               'p',
               { className: 'dtd-hint' },
-              '工单用 agent 引用预设 ID，子会话按该预设的角色说明和模型工作。模型选“宿主默认”时沿用宿主的模型路由。dag_run 开始时会冻结所用预设，之后修改只影响新的运行。',
+              'Agent 模板是可复用的角色配置。工单用 agent 引用模板 ID，派工时按模板创建 Worker 实例（同一模板可同时有多个实例），实例按模板的角色说明和模型工作。模型选“宿主默认”时沿用宿主的模型路由。dag_run 开始时会冻结所用模板，之后修改只影响新的运行。',
             ),
             ...catalogNotice(catalog, reloadCatalog, '已保存的选择会保留。'),
             h(
               'div',
               { className: 'dtd-actions' },
-              button('添加预设 Agent', () => {
+              button('添加 Agent 模板', () => {
                 const nextIndex = draft.agents.length
                 pendingFocus.current = nextIndex
                 setOpen((old) => new Set(old).add(nextIndex))
                 change((d) => d.agents.push(agentRow('', null)))
               }),
               button(
-                '补入内置预设',
+                '补入内置模板',
                 () =>
                   change((d) => {
                     const ids = new Set(d.agents.map((a) => a.id))
@@ -1355,7 +1443,7 @@ window.__ModuleLoader__.load({
                 { disabled: Object.keys(builtinAgents).every((id) => draft.agents.some((a) => a.id === id)) },
               ),
             ),
-            !draft.agents.length && h('p', { className: 'dtd-hint' }, '尚未配置预设。未写 agent 的工单使用宿主默认子会话。'),
+            !draft.agents.length && h('p', { className: 'dtd-hint' }, '尚未配置 Agent 模板。未写 agent 的工单使用宿主默认子会话。'),
             ...draft.agents.map((a, i) =>
               h(AgentRule, {
                 key: i,
@@ -1484,8 +1572,45 @@ window.__ModuleLoader__.load({
       SUBMITTED: ['等待集成', 'work'],
       PUBLISHING: ['正在发布', 'work'],
       INTEGRATED: ['已集成', 'done'],
-      NEEDS_ATTENTION: ['需要处理', 'blocked'],
+      // Three distinct failures, each with its own colour, glyph and words.
+      REJECTED: ['验收未通过', 'rejected'],
+      BLOCKED: ['已受阻', 'held'],
+      NEEDS_ATTENTION: ['执行异常', 'blocked'],
       CANCELLED: ['已取消', 'neutral'],
+    }
+    const failedStatuses = ['REJECTED', 'BLOCKED', 'NEEDS_ATTENTION']
+    const outcomeLabels = { done: '完成 (done)', no_changes: '无需改动 (no_changes)', failed: '验收未通过 (failed)', blocked: '受阻 (blocked)' }
+    // The worker's declared outcome and its one-line reason, from the ticket's
+    // current report; a ledger without reports falls back to the plugin message.
+    function ticketOutcome(ticket) {
+      const report = ticket.workerReport
+      const outcome = ticket.workerOutcome ?? report?.outcome ?? null
+      const declared = outcome ? outcomeLabels[outcome] ?? outcome
+        : report?.invalidOutcome ? '声明无效：' + report.invalidOutcome : null
+      const reason = report?.reason ?? report?.structured?.summary ?? null
+      return declared || reason ? { outcome, declared, reason } : null
+    }
+    // One line on the ticket row: the declaration and its reason, then the full report folded.
+    function OutcomeNote({ ticket, view }) {
+      const o = view.outcome
+      if (!o) return null
+      const failed = failedStatuses.includes(ticket.status)
+      return h(
+        'div',
+        { 'data-dag-outcome-for': ticket.id },
+        h(
+          'p',
+          { className: failed ? 'dtd-alert' : 'dtd-hint', 'data-dag-outcome': o.outcome ?? '' },
+          [o.declared && '成员声明：' + o.declared, o.reason && (failed ? '原因：' : '摘要：') + o.reason].filter(Boolean).join(' · '),
+        ),
+        ticket.workerReport &&
+          h(
+            'details',
+            { 'data-dag-report-full': ticket.id },
+            h('summary', null, '完整报告'),
+            h('pre', { style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } }, ticket.workerReport.text),
+          ),
+      )
     }
     const stages = {
       worktree: '准备工作树',
@@ -1528,23 +1653,92 @@ window.__ModuleLoader__.load({
     function stillBackingOff(ticket, run) {
       return Number.isFinite(ticket.retryAt) && ticket.retryAt > snapshotNow(run)
     }
+    const secondsLeft = (until, run) => Math.max(1, Math.ceil((until - snapshotNow(run)) / 1000))
+
+    // Read-only tickets (review, audit, explore) never commit; INTEGRATED means their report is in.
+    const readOnlyKinds = { readonly: '只读', 'read-only': '只读', review: '审查', audit: '审计', explore: '探索' }
+    const readOnlyKind = (ticket) => readOnlyKinds[String(ticket?.kind ?? '').toLowerCase()]
+    // Mirrors inferTicketKind in src/selection.mjs for the owner picked in plan
+    // review: an explicit kind stays; otherwise reviewer, auditor and explorer
+    // tickets without files, produces, verify or final verification run read-only.
+    const autoReadOnlyKinds = { reviewer: 'review', auditor: 'audit', explorer: 'explore' }
+    function effectiveKind(ticket, ownerId) {
+      if (typeof ticket?.kind === 'string' && ticket.kind.trim() && !ticket.kindInferred) return ticket.kind.trim().toLowerCase()
+      const produces = (ticket?.produces ?? []).filter((p) =>
+        !ticket?.kindInferred || (typeof p === 'string' ? p : p?.name) !== 'report.md')
+      const hasFiles = (ticket?.files ?? []).some((f) => typeof f === 'string' && f.trim())
+      const agent = typeof ownerId === 'string' ? ownerId.trim() : ''
+      if (ticket?.finalVerifier || ticket?.final_verifier || hasFiles || produces.length || (ticket?.verify ?? []).length) return undefined
+      return Object.hasOwn(autoReadOnlyKinds, agent) ? autoReadOnlyKinds[agent] : undefined
+    }
+
+    // The coordinator's waitReason, minus what this snapshot cannot vouch for:
+    // an unattached read has no live occupancy, and a passed cooldown is over.
+    const occupancyKinds = ['session-capacity', 'run-capacity', 'role-capacity', 'host-capacity']
+    function liveWait(ticket, run) {
+      const reason = ticket.waitReason
+      if (!reason?.kind) return null
+      if (run.attached === false && occupancyKinds.includes(reason.kind)) return null
+      if ((reason.kind === 'host-capacity' || reason.kind === 'retry-cooldown') &&
+        !(Number.isFinite(reason.until) && reason.until > snapshotNow(run))) return null
+      return reason
+    }
+    function waitLabel(reason, run) {
+      const count = (active, limit) => ' (' + active + '/' + limit + ')'
+      switch (reason.kind) {
+        case 'plan-approval': return '等待执行前审批'
+        case 'paused': return '任务已暂停'
+        case 'dependencies': return '等待依赖' + count(reason.done, reason.total)
+        case 'session-capacity': return '等待会话并发名额' + count(reason.active, reason.limit)
+        case 'run-capacity': return '等待本轮并发名额' + count(reason.active, reason.limit)
+        case 'role-capacity':
+          return '等待模板并发名额 (' + memberName(reason.agent, run.presets ?? []) + ' ' + reason.active + '/' + reason.limit + ')'
+        case 'host-capacity': return '等待宿主并发配额冷却 (' + secondsLeft(reason.until, run) + 's)'
+        case 'retry-cooldown': return '等待退避重试 (' + secondsLeft(reason.until, run) + 's)'
+        case 'budget': return '等待预算额度'
+        case 'check-queue': return '等待验收队列'
+        default: return null
+      }
+    }
+
+    function replacementFor(supersessions, id) {
+      return supersessions && Object.hasOwn(supersessions, id) ? supersessions[id] : null
+    }
+
+    function verificationReceipt(run, ticket) {
+      const final = run.finalVerification
+      if (!ticket.finalVerifier || !final?.tipSha || final.tipSha !== run.verifiedSha) return null
+      return final.receipts?.find((r) =>
+        r.ticketId === ticket.id && r.attempt === ticket.attempt && r.candidateSha === final.tipSha)
+    }
 
     function ticketView(ticket, byId, mode, run) {
-      const missing = ticket.dependsOn.filter((id) => byId.get(id)?.status !== 'INTEGRATED')
-      let [label, tone] = states[ticket.status] ?? [ticket.status, 'neutral']
+      const missing = ticket.dependsOn.filter((id) =>
+        byId.get(id)?.status !== 'INTEGRATED' && !(ticket.finalVerifier && replacementFor(run.supersessions, id)))
+      const readOnly = !ticket.finalVerifier && readOnlyKind(ticket)
+      let [label, tone] = readOnly && ticket.status === 'INTEGRATED' ? ['已完成', 'done'] : states[ticket.status] ?? [ticket.status, 'neutral']
       let glyph = ticket.status === 'CANCELLED' ? 'cancelled' : tone
-      if (run.supersessions?.[ticket.id]) label = '已由后续工单替代'
+      if (replacementFor(run.supersessions, ticket.id)) [label, tone, glyph] = ['已由后续工单替代', 'superseded', 'superseded']
+      const receipt = verificationReceipt(run, ticket)
+      if (ticket.finalVerifier && ticket.status === 'INTEGRATED') {
+        if (receipt?.verdict === 'PASS') label = '验收完成'
+        else [label, tone, glyph] = ['待验证', 'wait', 'wait']
+      }
       if (isSafetyHalted(run) && ['PENDING', 'RUNNING', 'SUBMITTED', 'PUBLISHING'].includes(ticket.status))
-        return { label: ticket.status === 'PENDING' ? '停止派工' : '待核对状态', tone: 'wait', glyph: 'wait', missing }
+        return { label: ticket.status === 'PENDING' ? '停止派工' : '待核对状态', tone: 'wait', glyph: 'wait', missing, readOnly }
+      const wait = mode === 'staged' ? null : liveWait(ticket, run)
       if (ticket.status === 'PENDING') {
         tone = 'wait'
         glyph = 'wait'
+        const deps = '等待依赖 (' + (ticket.dependsOn.length - missing.length) + '/' + ticket.dependsOn.length + ')'
         if (mode === 'cancelled') [label, tone, glyph] = ['运行已取消', 'neutral', 'cancelled']
-        else if (missing.length) [label, glyph] = ['等待依赖', 'locked']
-        else if (mode === 'paused') label = '暂停派工'
-        else if (stillBackingOff(ticket, run)) label = '等待退避重试'
-        // In a live run a ready ticket waits for a slot; in a plan under review it is merely startable.
-        else [label, tone, glyph] = ['可派工', mode === 'staged' ? 'neutral' : 'wait', mode === 'staged' ? null : 'wait']
+        else if (wait && waitLabel(wait, run)) [label, glyph] = [waitLabel(wait, run), wait.kind === 'dependencies' ? 'locked' : 'wait']
+        // Without a live reason (an older host or an unattached read) say only what the ledger shows.
+        else if (missing.length) [label, glyph] = [deps, 'locked']
+        else if (mode === 'paused') label = '任务已暂停'
+        else if (stillBackingOff(ticket, run)) label = '等待退避重试 (' + secondsLeft(ticket.retryAt, run) + 's)'
+        // In a plan under review a ready ticket is merely startable.
+        else [label, tone, glyph] = mode === 'staged' ? ['可派工', 'neutral', null] : ['待派工', 'wait', 'wait']
       }
       // A submitted ticket only works while it holds the integration slot; otherwise it queues.
       if (ticket.status === 'SUBMITTED' && !ticket.livePhase) [tone, glyph] = ['wait', 'wait']
@@ -1565,9 +1759,12 @@ window.__ModuleLoader__.load({
         glyph = 'work'
         stage = worker.text
       } else if (worker) stage = stage ? stage + ' · ' + worker.text : worker.text
-      const reasons = { 'check-capacity': 'Waiting for check capacity', budget: 'Waiting for budget',
-        'stop-unconfirmed': 'Host has not confirmed stop' }
-      if (reasons[ticket.blocker]) stage = (stage ? stage + ' · ' : '') + reasons[ticket.blocker]
+      // A submitted ticket may queue for a check slot or wait out a check retry.
+      if (ticket.status === 'SUBMITTED' && wait && !phase?.stage)
+        stage = [stage, waitLabel(wait, run)].filter(Boolean).join(' · ')
+      const reasons = { 'check-capacity': '等待验收名额', budget: '等待预算额度', 'stop-unconfirmed': '宿主尚未确认停止' }
+      if (reasons[ticket.blocker] && !(stage || '').includes(reasons[ticket.blocker]))
+        stage = (stage ? stage + ' · ' : '') + reasons[ticket.blocker]
       const life = ticket.workerLifecycle
       if (ticket.status === 'NEEDS_ATTENTION' && life?.stopRequestedAt) {
         label = life.stoppedAt ? '已停止 · 可重试' : life.stopError ? '停止未确认' : '正在停止'
@@ -1575,17 +1772,21 @@ window.__ModuleLoader__.load({
       } else if (ticket.status === 'RUNNING' && life?.softTimeoutAt) {
         stage = (stage ? stage + ' · ' : '') + '已超过提醒阈值'
       }
-      return { label, tone, glyph, stage, missing, worker }
+      return { label, tone, glyph, stage, missing, worker, readOnly, receipt, wait: ticket.status === 'PENDING' ? wait : null, outcome: ticketOutcome(ticket) }
     }
 
-    const isSafetyHalted = (run) => run.mode === 'active' && !run.complete && run.halted === true
+    const isSafetyHalted = (run) => run.mode === 'active' && run.halted === true
     const isHaltUnsaved = (run) => isSafetyHalted(run) && run.diagnostic?.includes('ledger write failed:')
 
     function runMode(run) {
       if (run.available === false) return '记录不可读取'
-      if (run.complete) return '已完成'
       if (isSafetyHalted(run)) return isHaltUnsaved(run) ? '已停住 · 状态未保存' : '已停住'
-      if (run.mode === 'active' && run.counts?.NEEDS_ATTENTION > 0) return '运行中 · 有待处理工单'
+      if (run.deliveryUnconfirmed) return '待核对交付版本'
+      if (run.complete) return run.attached === false ? '已完成（历史记录）' : '已完成'
+      if (verificationBlocked(run)) return run.finalVerification.state === 'failed' ? '最终验收失败' : '待验证'
+      if (run.mode === 'active' && run.runReview?.state === 'pending') return '等待人工签收'
+      if (run.mode === 'active' && run.finalVerification?.state === 'running') return '最终验收中'
+      if (run.mode === 'active' && failedStatuses.some((s) => run.counts?.[s] > 0)) return '运行中 · 有待处理工单'
       if (run.mode === 'active' && run.finalPhase) return run.finalPhase.stage === 'bisect' ? '二分定位中' : '最终验收中'
       return modes[run.mode] ?? run.mode
     }
@@ -1721,15 +1922,18 @@ window.__ModuleLoader__.load({
     function Ticket({ ticket, view, open, captain, member, timing, run }) {
       const worker = view.worker
       const { id, title, status, dependsOn, attempt, retryAt, message } = ticket
-      const info = [
-        ['子会话', ticket.childId],
-        ['工作树', ticket.path],
-        ['工单分支', ticket.branch],
-        ['基线提交', ticket.baseSha],
-        ['成果提交', ticket.sourceSha],
-        ['已集成提交', ticket.landedSha],
-        ...ticketTiming(timing, id),
-      ].filter(([, value]) => value)
+      // A read-only ticket reviews its base commit; its source and landed SHAs only repeat it.
+      const info = (view.readOnly
+        ? [['子会话', ticket.childId], ['只读检出（无分支）', ticket.path], ['审查基线', ticket.baseSha]]
+        : [
+            ['子会话', ticket.childId],
+            ['工作树', ticket.path],
+            ['工单分支', ticket.branch],
+            ['基线提交', ticket.baseSha],
+            ['成果提交', ticket.sourceSha],
+            [ticket.finalVerifier ? '验收版本' : '已集成提交', ticket.landedSha],
+          ]
+      ).concat(ticketTiming(timing, id)).filter(([, value]) => value)
       return h(
         'li',
         { className: 'dtd-ticket', 'data-dag-ticket': id, 'data-dag-status': status },
@@ -1740,9 +1944,10 @@ window.__ModuleLoader__.load({
           h('span', { className: 'dtd-chip' }, id),
           title && title !== id && h('span', { className: 'dtd-task-title' }, title),
           appendedTag(ticket),
+          view.readOnly && h('span', { className: 'dtd-chip dtd-chip-sm', 'data-dag-kind': ticket.kind }, view.readOnly),
           attempt > 1 && h('span', { className: 'dtd-hint' }, '第 ' + attempt + ' 次尝试'),
           memberTag(member),
-          h('span', { className: 'dtd-badge ' + view.tone }, view.label),
+          h('span', { className: 'dtd-badge ' + view.tone, 'data-dag-wait': view.wait?.kind }, view.label),
           chatButton(ticket, open),
         ),
         status === 'PENDING' &&
@@ -1754,14 +1959,15 @@ window.__ModuleLoader__.load({
             { className: worker.state === 'failed' ? 'dtd-alert' : 'dtd-phase', 'data-dag-worker-verify': worker.state },
             worker.text,
           ),
-        message && status === 'NEEDS_ATTENTION' && h('p', { className: 'dtd-alert' }, message),
+        message && failedStatuses.includes(status) && h('p', { className: 'dtd-alert' }, message),
+        h(OutcomeNote, { ticket, view }),
         h(DispatchEvidence, { ticket }),
-        (info.length > 0 || (message && status !== 'NEEDS_ATTENTION')) &&
+        (info.length > 0 || (message && !failedStatuses.includes(status))) &&
           h(
             'details',
             null,
             h('summary', null, '执行信息'),
-            message && status !== 'NEEDS_ATTENTION' && h('p', null, message),
+            message && !failedStatuses.includes(status) && h('p', null, message),
             info.length > 0 &&
               h(
                 'dl',
@@ -1810,12 +2016,12 @@ window.__ModuleLoader__.load({
           setBusy(false)
         }
       }
-      const blocked = busy || run.attached === false || run.mode !== 'active'
+      const blocked = busy || run.attached === false || run.mode !== 'active' || run.halted === true
       return h('section', { className: 'dtd-section', 'data-dag-final-review': '' },
-        h('h3', null, 'Final acceptance review'),
-        h('p', null, review.state === 'pending' ? 'Checks finished. Owner review is required.'
-          : review.state === 'approved' ? 'Accepted by the owner.'
-          : 'Changes requested. Submit fixes as new tickets.'),
+        h('h3', null, '人工签收'),
+        h('p', null, review.state === 'pending' ? '请核对以下版本和需求后签收。'
+          : review.state === 'approved' ? '已人工签收。'
+          : '已要求修改，请追加修复工单。'),
         h('p', null, 'Commit ', h('code', { title: review.commit }, review.commit.slice(0,12)),
           ' · Requirements ', h('code', { title: review.specHash }, review.specHash.slice(0,12))),
         review.state === 'pending' ?
@@ -1830,7 +2036,139 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function RunProgress({ run, openChild, initialTicket, openTicket }) {
+    // Live occupancy of this run's top-level session; only an attached snapshot carries it.
+    function ConcurrencyLine({ run }) {
+      const c = run.concurrency
+      const roles = Object.entries(c.roleLimits ?? {}).map(([agent, limit]) =>
+        memberName(agent, run.presets ?? []) + ' ' + (c.roleActive?.[agent] ?? 0) + '/' + limit)
+      return h('p', { className: 'dtd-hint', 'data-dag-concurrency': '' }, [
+        '本会话 Worker ' + c.sessionActive + '/' + c.sessionLimit,
+        '本轮 ' + c.runActive + (c.runLimit != null ? '/' + c.runLimit : ''),
+        roles.length && '模板上限 ' + roles.join('、'),
+        c.hostCapacityUntil > snapshotNow(run) && '宿主并发配额冷却 ' + secondsLeft(c.hostCapacityUntil, run) + 's',
+      ].filter(Boolean).join(' · '))
+    }
+
+    const safeHttpUrl = (value) => typeof value === 'string' && /^https?:\/\/\S+$/i.test(value) ? value : null
+
+    function deliveryBadgeLabel(run) {
+      if (!run?.complete || isSafetyHalted(run) || run.deliveryUnconfirmed) return null
+      if (run.delivering || run.deliveryPending) return '交付中'
+      const d = run.delivery
+      if (d?.status === 'merged') return '已合并'
+      if (d?.status === 'pr_created') {
+        const tag = d.provider === 'gitlab' ? 'Draft MR' : 'Draft PR'
+        return d.number ? tag + (d.provider === 'gitlab' ? ' !' : ' #') + d.number : tag
+      }
+      if (d?.status === 'failed') return '交付失败'
+      if (d?.status === 'skipped' || run.hasChanges === false) return '无需合并'
+      return '待合并'
+    }
+
+    function DeliveryCard({ run, refresh }) {
+      const [busy, setBusy] = useState('')
+      const [error, setError] = useState('')
+      const inFlight = useRef(false)
+      const branch = run.integrationRef.replace(/^refs\/heads\//, '')
+      const baseRef = run.baseRef || 'main'
+      const d = run.delivery
+      const activeDelivering = Boolean(run.delivering || run.deliveryPending)
+      const validSha = typeof run.verifiedSha === 'string' && /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(run.verifiedSha)
+      const noChanges = run.hasChanges === false || d?.status === 'skipped'
+      const prUrl = safeHttpUrl(d?.url)
+
+      async function trigger(action) {
+        if (inFlight.current || !validSha) return
+        inFlight.current = true
+        setBusy(action)
+        setError('')
+        try {
+          const response = await fetch('api/agent-teams.approve', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'x-dsh-agent-teams': '1' },
+            body: JSON.stringify({ key: run.key, action, tipSha: run.verifiedSha }),
+          })
+          if (!response.ok) {
+            const raw = ((await response.text()) || '').trim()
+            let detail = raw
+            try { detail = JSON.parse(raw).message ?? raw } catch {}
+            if (response.status === 409) refresh?.()
+            throw new Error(detail || 'HTTP ' + response.status)
+          }
+          try {
+            await withFetchTimeout(refresh?.())
+          } catch (err) {
+            setError(refreshFailureMessage(err))
+          }
+        } catch (err) {
+          setError(err.message || '交付失败，请重试。')
+        } finally {
+          inFlight.current = false
+          setBusy('')
+        }
+      }
+
+      const statusLabel = activeDelivering
+        ? (run.delivering?.action === 'pr' ? '正在推送并创建 Draft PR / MR…' : '正在快进合并…')
+        : d?.status === 'merged'
+          ? '已快进合并到 ' + (d.targetBranch || baseRef) + (d.branchDeleted ? '（已清理集成分支）' : '')
+          : d?.status === 'pr_created'
+            ? (d.provider === 'gitlab' ? '已创建 GitLab Draft MR' : '已创建 GitHub Draft PR') +
+              (d.number ? (d.provider === 'gitlab' ? ' !' : ' #') + d.number : '')
+            : d?.status === 'failed'
+              ? '自动交付失败'
+              : noChanges
+                ? '无代码提交，无需合并或创建 PR'
+                : '尚未合并到 ' + baseRef
+      const canAct = run.attached !== false && validSha && !noChanges && d?.status !== 'merged'
+      const disabled = Boolean(busy) || activeDelivering
+
+      return h(
+        'div',
+        { className: 'dtd-delivery', 'data-dag-branch': '', 'data-dag-delivery': d?.status ?? (activeDelivering ? 'running' : 'pending') },
+        h(
+          'div',
+          { className: 'dtd-delivery-head' },
+          h('strong', null, '集成分支：' + branch),
+          h('span', { className: 'dtd-pill' }, deliveryBadgeLabel(run) || '待合并'),
+        ),
+        h('p', { className: 'dtd-hint', 'data-dag-delivery-status': '' }, statusLabel),
+        d?.status === 'merged' && d.branchDeleteSkippedReason &&
+          h('p', { className: 'dtd-hint' }, d.branchDeleteSkippedReason),
+        d?.status === 'pr_created' && d.fallbackFrom === 'merge-ff' && d.fallbackReason &&
+          h('p', { className: 'dtd-hint', 'data-dag-delivery-fallback': '' }, '快进合并未成功，已自动降级为 Draft PR / MR：' + d.fallbackReason),
+        prUrl &&
+          h('a', { className: 'dtd-delivery-link', href: prUrl, target: '_blank', rel: 'noreferrer', 'data-dag-pr-url': '' }, prUrl),
+        d?.status === 'failed' &&
+          h(
+            'p',
+            { className: 'dtd-alert', role: 'alert', 'data-dag-delivery-error': '' },
+            (d.error || '交付失败') + (d.fallbackError ? '；降级创建 Draft PR / MR 也失败：' + d.fallbackError : ''),
+          ),
+        canAct && !d &&
+          h('code', { style: { display: 'block' } }, 'git merge --ff-only ' + run.verifiedSha),
+        canAct &&
+          h(
+            'div',
+            { className: 'dtd-delivery-actions', 'data-dag-delivery-actions': '' },
+            button(
+              busy === 'deliver_merge' ? '合并中…' : '合并到 ' + baseRef + '（快进）',
+              () => trigger('deliver_merge'),
+              { className: 'dtd-primary', disabled, 'data-dag-deliver-merge': '' },
+            ),
+            button(
+              busy === 'deliver_pr' ? '创建中…' : d?.status === 'pr_created' ? '重新推送 Draft PR / MR' : '创建 Draft PR / MR',
+              () => trigger('deliver_pr'),
+              { disabled, 'data-dag-deliver-pr': '' },
+            ),
+          ),
+        run.finalVerification?.state === 'skipped' &&
+          h('span', { className: 'dtd-hint' }, '独立验收已跳过：' + run.finalVerification.reason),
+        error && h('p', { className: 'dtd-alert', role: 'alert' }, error),
+      )
+    }
+
+    function RunProgress({ run, openChild, initialTicket, openTicket, refresh }) {
       const [filter, setFilter] = useState('all')
       const byId = new Map(run.tickets.map((t) => [t.id, t]))
       const rows = run.tickets.map((ticket) => ({ ticket, view: ticketView(ticket, byId, run.mode, run) }))
@@ -1845,20 +2183,27 @@ window.__ModuleLoader__.load({
       const memberIds = [...new Set([...presets.map((p) => p.id), ...run.tickets.map((t) => t.agent ?? '')])]
       const memberOf = (t) => ({ name: memberName(t.agent, presets), color: memberColor(memberIds, t.agent ?? '') })
       const counts = run.counts
-      const complete = counts.INTEGRATED ?? 0
       const superseded = countSuperseded(run)
-      const resolved = complete + superseded
+      const finished = rows.filter(({ ticket: t }) => t.finalVerifier && t.status === 'INTEGRATED')
+      const verified = finished.filter(({ view }) => view.receipt?.verdict === 'PASS').length
+      const integrated = (counts.INTEGRATED ?? 0) - finished.length
+      const resolved = integrated + verified + superseded
       const count = (s) => counts[s] ?? 0
-      const attention = count('NEEDS_ATTENTION')
+      const attention = failedStatuses.reduce((sum, s) => sum + count(s), 0)
       const halted = isSafetyHalted(run)
       const finalStage = run.mode === 'active' && !run.complete && !halted ? run.finalPhase?.stage : null
-      const badgeTone = halted ? 'warn' : attention > 0 ? 'blocked' : finalStage === 'bisect' ? 'warn' : finalStage === 'final' ? 'work' : 'neutral'
+      const waiting = verificationBlocked(run) && run.finalVerification.state === 'not_run'
+      const badgeTone = halted || waiting ? 'warn' : attention > 0 ? 'blocked'
+        : finalStage === 'bisect' ? 'warn' : finalStage === 'final' ? 'work' : 'neutral'
       const awaitingFinal = run.tickets.length > 0 && resolved === run.tickets.length && !run.complete && !halted && Boolean(run.finalPhase)
       const groups = [
-        ['done', '已集成', complete],
+        ['done', '已集成', integrated],
+        ...(verified ? [['verified', '已验收', verified]] : []),
         ['work', '进行中', rows.filter((r) => r.view.tone === 'work').length],
         ['wait', '等待', rows.filter((r) => r.view.tone === 'wait').length],
-        ['blocked', '需要处理', attention],
+        ['rejected', '验收未通过', count('REJECTED')],
+        ['held', '已受阻', count('BLOCKED')],
+        ['blocked', '执行异常', count('NEEDS_ATTENTION')],
         ['superseded', '已替代', superseded],
         ['neutral', '已取消', count('CANCELLED')],
       ]
@@ -1866,9 +2211,9 @@ window.__ModuleLoader__.load({
         ({ ticket, view }) =>
           filter === 'all' ||
           (filter === 'blocked'
-            ? ticket.status === 'NEEDS_ATTENTION'
+            ? failedStatuses.includes(ticket.status)
             : filter === 'waiting'
-              ? view.label === '等待依赖'
+              ? view.label.startsWith('等待依赖')
               : view.tone === 'work'),
       )
       const open = openChild && run.parentId ? (childId) => openChild(run.parentId, childId) : null
@@ -1966,6 +2311,8 @@ window.__ModuleLoader__.load({
             'div',
             { className: 'dtd-run-head' },
             h('span', { className: 'dtd-badge ' + badgeTone }, runMode(run)),
+            deliveryBadgeLabel(run) &&
+              h('span', { className: 'dtd-pill', 'data-dag-delivery-pill': '' }, deliveryBadgeLabel(run)),
             h(
               'span',
               { className: 'dtd-summary-captain', 'data-dag-captain': '' },
@@ -1999,7 +2346,7 @@ window.__ModuleLoader__.load({
             className: 'dtd-sr',
             max: run.total || 1,
             value: resolved,
-            'aria-label': superseded ? '已处理工单' : '已集成工单',
+            'aria-label': superseded || verified ? '已处理工单' : '已集成工单',
           }),
           h(
             'div',
@@ -2014,7 +2361,7 @@ window.__ModuleLoader__.load({
             'div',
             { className: 'dtd-legend', 'data-dag-legend': '' },
             ...groups
-              .filter(([tone, , n]) => !['neutral', 'superseded'].includes(tone) || n > 0)
+              .filter(([tone, , n]) => !['neutral', 'superseded', 'rejected', 'held'].includes(tone) || n > 0)
               .map(([tone, title, n]) =>
                 h(
                   'span',
@@ -2028,19 +2375,16 @@ window.__ModuleLoader__.load({
             h('p', { className: 'dtd-awaiting-final', 'data-dag-awaiting-final': '' }, superseded ? '工单已收齐，等待最终验收通过后完成' : '工单已全部集成，等待最终验收通过后完成'),
           h('p', { className: 'dtd-hint', 'data-dag-integration': '' }, integrationText(run.integration)),
           run.finalPhase && h(FinalPhaseBanner, { phase: run.finalPhase, serverNow: run.now, receivedAt: run.receivedAt }),
-          run.complete &&
+          run.complete && !halted &&
             run.integrationRef &&
-            h(
-              'p',
-              { className: 'dtd-hint', 'data-dag-branch': '' },
-              '集成分支：' + run.integrationRef.replace(/^refs\/heads\//, '') + '（合并回工作分支后生效）',
-            ),
+            h(DeliveryCard, { run, refresh }),
           run.trainPhase &&
             h('p', { className: 'dtd-hint', 'data-dag-train': run.trainPhase.bisect ? 'bisect' : run.trainPhase.stage, role: 'status' }, trainText(run.trainPhase)),
           cleanupSummary(run.tickets) &&
             h('p', { className: 'dtd-hint', 'data-dag-cleanup': '' }, cleanupSummary(run.tickets)),
           run.attached === false &&
             h('p', { className: 'dtd-hint' }, '持久记录 · 当前宿主未接管，本页显示最近记录的工单状态。'),
+          run.attached !== false && run.concurrency && h(ConcurrencyLine, { run }),
         ),
         run.diagnostic && h('p', { className: 'dtd-alert' }, run.diagnostic),
         // The narrow sidebar leads with the map; the ticket list follows it.
@@ -2215,7 +2559,7 @@ window.__ModuleLoader__.load({
         )
       }
       const urgent =
-        rows.find((r) => r.ticket.status === 'NEEDS_ATTENTION') ??
+        rows.find((r) => failedStatuses.includes(r.ticket.status)) ??
         rows.find((r) => r.view.tone === 'work') ??
         rows.find((r) => r.ticket.status === 'PENDING') ??
         rows[0]
@@ -2248,12 +2592,15 @@ window.__ModuleLoader__.load({
             ...rows.flatMap(({ ticket, view }) => {
               const { x, y } = layout.at.get(ticket.id)
               const owner = ownerOf(ticket)
+              // A failed ticket names why on the node; without a report the plugin message stands in.
+              const reason = failedStatuses.includes(ticket.status) ? view.outcome?.reason ?? ticket.message ?? null : null
               // The state is spelled out, not only coloured.
               const summary = [
                 ticket.id,
                 ticket.title !== ticket.id && ticket.title,
                 view.label,
                 view.stage,
+                reason && '原因：' + reason,
                 ticket.agent && [owner.name, ticket.effectiveRoute?.model
                   ? routeLabelFor(ticket.effectiveRoute) : ticket.model].filter(Boolean).join(' / '),
               ]
@@ -2291,6 +2638,14 @@ window.__ModuleLoader__.load({
                     ? h('small', { 'data-dag-color': owner.color, style: { color: owner.color } }, owner.name)
                     : h('small', null, view.label),
                 ),
+                // Why it has not started, spelled out on the node itself.
+                ticket.agent && ticket.status === 'PENDING' &&
+                  h('span', { className: 'dtd-node-wait', 'data-dag-wait': view.wait?.kind ?? '' }, view.label),
+                // A failed ticket spells out its state and reason, not only its colour.
+                failedStatuses.includes(ticket.status) && (ticket.agent || reason) &&
+                  h('span', { className: 'dtd-node-reason', 'data-dag-node-reason': ticket.id },
+                    ticket.agent && h('strong', null, view.label),
+                    reason ? (ticket.agent ? ' · ' : '') + reason : ''),
                 ticket.title && ticket.title !== ticket.id && h('span', { className: 'dtd-node-title' }, ticket.title),
               )
               // A button cannot nest inside the card's button, so this one overlays the
@@ -2315,7 +2670,7 @@ window.__ModuleLoader__.load({
             }),
           ),
         ),
-        h(TicketDetail, { ...focus, tickets, open, member: ownerOf(focus.ticket), supersession: supersessions?.[focus.ticket.id] }),
+        h(TicketDetail, { ...focus, tickets, open, member: ownerOf(focus.ticket), supersession: replacementFor(supersessions, focus.ticket.id) }),
       )
     }
 
@@ -2326,7 +2681,10 @@ window.__ModuleLoader__.load({
       wait: 'M8 1.8a6.2 6.2 0 1 0 0 12.4a6.2 6.2 0 1 0 0-12.4M8 4.8v3.4l2.4 1.6',
       done: 'M3 8.5l3.2 3L13 4.5',
       blocked: 'M8 1.5a6.5 6.5 0 1 0 0 13a6.5 6.5 0 1 0 0-13M8 4.5v4.2M8 11v.5',
+      rejected: 'M8 1.5a6.5 6.5 0 1 0 0 13a6.5 6.5 0 1 0 0-13M5.7 5.7l4.6 4.6M10.3 5.7l-4.6 4.6',
+      held: 'M8 1.5a6.5 6.5 0 1 0 0 13a6.5 6.5 0 1 0 0-13M4.8 8h6.4',
       cancelled: 'M4 4l8 8M12 4l-8 8',
+      superseded: 'M2 8h11M9 4l4 4-4 4',
     }
     function StatusIcon({ tone, glyph = tone }) {
       if (tone === 'work') {
@@ -2359,7 +2717,8 @@ window.__ModuleLoader__.load({
     // Animate only observed work. An integrated ticket can still be cleaning up.
     // Without a live phase, preserve terminal states without inventing activity.
     function stepStates(ticket) {
-      const order = Object.keys(stages)
+      // Verification receipts are stored outside the product history.
+      const order = ticket.finalVerifier ? ['worktree', 'launch', 'agent', 'receipt'] : Object.keys(stages)
       const live = ['RUNNING', 'SUBMITTED', 'PUBLISHING'].includes(ticket.status)
       // A merge-train car is at the verify step while its train checks.
       const phase = ticket.livePhase?.stage
@@ -2382,6 +2741,15 @@ window.__ModuleLoader__.load({
               ? 'current'
               : 'todo',
       ])
+    }
+
+    // A read-only ticket has no merge lane: snapshot, run, done.
+    const readOnlySteps = { snapshot: ['准备快照', '准备只读快照'], agent: ['执行中', '子会话执行中'], done: ['已完成', '报告已保存'] }
+    function readOnlyStepStates(ticket) {
+      const phase = ticket.livePhase?.stage
+      const current = ticket.status === 'INTEGRATED' ? 3
+        : ticket.status === 'RUNNING' ? (phase === 'agent' || phase === 'receipt' ? 1 : 0) : -1
+      return Object.keys(readOnlySteps).map((stage, i) => [stage, i < current ? 'done' : i === current ? 'current' : 'todo'])
     }
 
     // "已清理 N 张 / 跳过 M 张（原因类别：工单…）", or null before any cleanup result.
@@ -2424,7 +2792,7 @@ window.__ModuleLoader__.load({
       const upstream = ticket.dependsOn.length
         ? '上游 ' +
           ticket.dependsOn.join('、') +
-          (view.missing.length ? ' · 等待 ' + view.missing.join('、') : ' · 均已集成')
+          (view.missing.length ? ' · 等待 ' + view.missing.join('、') : ticket.finalVerifier ? ' · 均已处理' : ' · 均已集成')
         : '无上游工单'
       return h(
         'section',
@@ -2434,10 +2802,14 @@ window.__ModuleLoader__.load({
           { className: 'dtd-run-head' },
           h('strong', null, ticket.id),
           ticket.title && ticket.title !== ticket.id && h('span', null, ticket.title),
-          h('span', { className: 'dtd-badge ' + view.tone }, view.label),
+          h('span', { className: 'dtd-badge ' + view.tone, 'data-dag-wait': view.wait?.kind }, view.label),
         ),
         h('p', null, upstream),
         supersession && h('p', null, '替代工单：' + supersession.replacementId + ' · ' + supersession.reason),
+        view.receipt && h('details', { 'data-dag-receipt': ticket.id },
+          h('summary', null, '验收依据 · ', h('code', { title: view.receipt.candidateSha }, view.receipt.candidateSha.slice(0, 12))),
+          ...view.receipt.results.map((item, index) =>
+            h('p', { key: index }, item.status + ' · ' + item.criterion + '：' + item.evidence))),
         h(DispatchEvidence, { ticket }),
         ticket.agent &&
           h('p', { className: 'dtd-hint' }, memberTag(member), ' · ' +
@@ -2458,10 +2830,12 @@ window.__ModuleLoader__.load({
               '启动时跳过：' + entry.skipped.map((item) => routeLabelFor(item) + '（' + item.reason + '）').join('；')),
           ))),
         ),
+        view.readOnly && h('p', { className: 'dtd-hint', 'data-dag-readonly': ticket.kind },
+          view.readOnly + '工单 · 只读检出（无分支），不提交代码' + (ticket.baseSha ? ' · 审查基线 ' + ticket.baseSha : '')),
         h(
           'ol',
-          { className: 'dtd-steps', 'aria-label': '工单阶段' },
-          ...stepStates(ticket).map(([stage, state]) =>
+          { className: 'dtd-steps', 'aria-label': '工单阶段', 'data-dag-steps': view.readOnly ? 'readonly' : undefined },
+          ...(view.readOnly ? readOnlyStepStates(ticket) : stepStates(ticket)).map(([stage, state]) =>
             h(
               'li',
               {
@@ -2470,14 +2844,15 @@ window.__ModuleLoader__.load({
                 'data-state': state,
                 'data-stage-motion': state === 'current' ? (stageWaiting ? 'static' : 'active') : undefined,
                 'aria-current': state === 'current' ? 'step' : undefined,
-                title:
-                  stage === 'cleanup' && state === 'skipped'
+                title: view.readOnly
+                  ? readOnlySteps[stage][1]
+                  : stage === 'cleanup' && state === 'skipped'
                     ? stages[stage] + ' · 已跳过：' + (ticket.cleanupReason || '未说明')
                     : stages[stage],
               },
               state === 'current' &&
                 h('span', { className: 'dtd-stage-sweep', 'aria-hidden': true }),
-              stepLabels[stage],
+              view.readOnly ? readOnlySteps[stage][0] : stepLabels[stage],
             ),
           ),
         ),
@@ -2487,7 +2862,13 @@ window.__ModuleLoader__.load({
           (downstream.length ? '解锁 ' + downstream.join('、') : '无下游工单') +
             (ticket.attempt > 1 ? ' · 第 ' + ticket.attempt + ' 次尝试' : ''),
         ),
-        ticket.message && ticket.status === 'NEEDS_ATTENTION' && h('p', { className: 'dtd-alert' }, ticket.message),
+        ticket.message && failedStatuses.includes(ticket.status) && h('p', { className: 'dtd-alert' }, ticket.message),
+        view.outcome && h(
+          'p',
+          { className: failedStatuses.includes(ticket.status) ? 'dtd-alert' : 'dtd-hint', 'data-dag-outcome': view.outcome.outcome ?? '' },
+          [view.outcome.declared && '成员声明：' + view.outcome.declared,
+            view.outcome.reason && (failedStatuses.includes(ticket.status) ? '原因：' : '摘要：') + view.outcome.reason].filter(Boolean).join(' · '),
+        ),
         (ticket.workerReport || ticket.previousWorkerReports?.length > 0) &&
           h(
             'section',
@@ -2498,9 +2879,10 @@ window.__ModuleLoader__.load({
                 'details',
                 { key: report.childId + ':' + report.sourceSha },
                 h('summary', null,
-                  (report === ticket.workerReport ? '本次提交报告' : '历史尝试报告') + ' · 第 ' + report.attempt + ' 次尝试'),
+                  (report === ticket.workerReport ? (report.sourceSha ? '本次提交报告' : '本次结束报告') : '历史尝试报告') +
+                  ' · 第 ' + report.attempt + ' 次尝试' + (report.outcome ? ' · ' + (outcomeLabels[report.outcome] ?? report.outcome) : '')),
                 h('p', { className: 'dtd-hint' }, '运行 ' + report.runId + ' · 工单 ' + report.ticketId +
-                  ' · 提交 ' + report.sourceSha + ' · 会话 ' + report.childId),
+                  ' · 提交 ' + (report.sourceSha ?? '未提交') + ' · 会话 ' + report.childId),
                 h('pre', { style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } }, report.text),
                 report.truncated && h('p', { className: 'dtd-hint' }, '报告超过长度限制，已截断。'),
               ),
@@ -2757,8 +3139,60 @@ window.__ModuleLoader__.load({
         )
         .join(' ')
 
+    // Preset limits are shared across model overrides. Editing an owner or
+    // the run limit must immediately update the estimate shown for approval.
+    function planSummary(run, owners, workers, checkRows) {
+      const verifiers = run.tickets.filter((t) => t.finalVerifier)
+      const counts = new Map()
+      for (const t of verifiers) counts.set(owners[t.id], (counts.get(owners[t.id]) ?? 0) + 1)
+      let slots = 0
+      for (const [id, n] of counts) {
+        const cap = run.presets?.find((p) => p.id === id)?.maxConcurrent
+        slots += cap > 0 ? Math.min(n, cap) : n
+      }
+      const limit = Math.min(slots, run.hostMaxWorkers ?? 32, Math.max(1, Math.floor(Number(workers)) || 1))
+      const checkIds = new Set(run.tickets.flatMap((t) => t.verify ?? []))
+      const active = checkRows.filter((row) => row.users.length)
+      const commands = active.reduce((n, row) => n + row.commands.length, 0)
+      const checks = checkIds.size > active.length ? '自动检查 ' + checkIds.size + ' 项（命令待核对）'
+        : commands ? '自动命令 ' + commands + ' 条' : '自动命令 0 条（未配置）'
+      const decision = run.finalVerification
+      const acceptance = decision?.state === 'skipped' ? '跳过独立验收：' + decision.reason
+        : verifiers.length ? '最终验收 ' + verifiers.length + ' 人（最多并发 ' + limit + '）'
+        : '未安排独立验收'
+      return '实现 ' + (run.tickets.length - verifiers.length) + ' 票 → ' + acceptance + '｜' +
+        checks + '｜' + (run.reviewGate || run.runReview ? '需人工签收' : '无需人工签收')
+    }
+
     // A staged run waits for the user. Members are the presets that own tasks:
     // each member supplies defaults; work orders may override them independently. Approve starts dispatch; discard cancels the plan.
+    function PlanDeliveryBlock({ plannedMode, baseRef, disabled, onChange }) {
+      const [mode, setMode] = useState(plannedMode)
+      return h(
+        'section',
+        { className: 'dtd-block dtd-plan-delivery', 'aria-label': '完成后交付', 'data-dag-plan-delivery': '' },
+        h('h4', null, '完成后交付'),
+        h(
+          'select',
+          {
+            'aria-label': '本轮完成后交付方式',
+            value: mode,
+            disabled,
+            onChange: (e) => {
+              setMode(e.target.value)
+              onChange(e.target.value)
+            },
+          },
+          ...deliveryModes.map(([id, label]) => h('option', { key: id, value: id }, label)),
+        ),
+        h(
+          'p',
+          { className: 'dtd-hint' },
+          '目标基线：' + (baseRef || 'main') + '。可在本次启动前临时覆盖插件默认设置。',
+        ),
+      )
+    }
+
     function PlanReview({ run, refresh }) {
       const [owners, setOwners] = useState(null)
       const [routes, setRoutes] = useState(null)
@@ -2782,6 +3216,12 @@ window.__ModuleLoader__.load({
       const [collapsedMembers, setCollapsedMembers] = useState(() => new Set())
       const [ticketRoutes, setTicketRoutes] = useState(() => new Map())
       const [effortNotice, setEffortNotice] = useState('')
+      // Parallel Worker instances added here: the source ticket's task and template on another model.
+      const [clones, setClones] = useState(() => [])
+      const plannedDeliveryMode = deliveryModes.some(([id]) => id === run.deliveryConfig?.mode)
+        ? run.deliveryConfig.mode
+        : 'manual'
+      const deliveryModeRef = useRef(null)
       const isMemberOpen = (id) => !(typeof collapsedMembers?.has === 'function' && collapsedMembers.has(id))
       const toggleMemberGroup = (id) => setCollapsedMembers((old) => {
         const next = new Set(typeof old?.has === 'function' ? old : [])
@@ -2805,18 +3245,33 @@ window.__ModuleLoader__.load({
       const allIds = [
         ...new Set([...presets.map((p) => p.id), ...Object.values(plannedOwners), ...Object.values(currentOwners)]),
       ]
+      const sameRoute = (a, b) => a.provider === b.provider && a.model === b.model && a.reasoningEffort === b.reasoningEffort
+      const hasRoute = (r) => Boolean(r && (r.provider || r.model || r.reasoningEffort))
       const plannedRoutes = Object.fromEntries(
         allIds.map((id) => {
-          const first = run.tickets.find((t) => (t.agent ?? '') === id && t.route)
-          return [id, routeFields(first ? first.route : presetOf(id))]
+          const fallback = routeFields(presetOf(id))
+          const ownedPlanned = run.tickets.filter((t) => (t.agent ?? '') === id)
+          if (!ownedPlanned.length) return [id, fallback]
+          const routesOf = ownedPlanned.map((t) => (t.route ? routeFields(t.route) : fallback))
+          const first = routesOf[0]
+          const uniform = routesOf.every((r) => sameRoute(r, first))
+          return [id, uniform ? first : fallback]
         }),
       )
       const currentRoutes = routes ?? plannedRoutes
       const routeOf = (id) => currentRoutes[id] ?? routeFields(presetOf(id))
       const owned = (id) => run.tickets.filter((t) => currentOwners[t.id] === id)
+      const manifestRoute = (t) => {
+        const owner = plannedOwners[t.id]
+        if (currentOwners[t.id] !== owner || !t.route) return null
+        const planned = routeFields(t.route)
+        if (!hasRoute(planned) || sameRoute(planned, plannedRoutes[owner] ?? routeFields(presetOf(owner)))) return null
+        return planned
+      }
       const ticketEdit = (t) => {
         const edit = ticketRoutes.get(t.id)
-        return edit?.owner === currentOwners[t.id] ? edit.fields : null
+        if (edit?.owner === currentOwners[t.id]) return edit.fields
+        return manifestRoute(t)
       }
       const ticketRoute = (t) => {
         const fields = ticketEdit(t)
@@ -2829,6 +3284,12 @@ window.__ModuleLoader__.load({
       const dropTicketRoute = (id) => setTicketRoutes((old) => {
         const next = new Map(old)
         next.delete(id)
+        return next
+      })
+      const resetTicketRoute = (t) => setTicketRoutes((old) => {
+        const next = new Map(old)
+        if (manifestRoute(t)) next.set(t.id, { owner: currentOwners[t.id], fields: null })
+        else next.delete(t.id)
         return next
       })
       const changeTicketRoute = (t, fn) => {
@@ -2851,6 +3312,26 @@ window.__ModuleLoader__.load({
       const edges = run.tickets.reduce((n, t) => n + t.dependsOn.length, 0)
       const byId = new Map(run.tickets.map((t) => [t.id, t]))
       const rows = run.tickets.map((ticket) => ({ ticket, view: ticketView(ticket, byId, 'staged', run) }))
+      // A clone whose source left the plan is dropped rather than sent.
+      const clonesOf = (id) => clones.filter((c) => c.cloneOf === id)
+      const liveClones = clones.filter((c) => byId.has(c.cloneOf))
+      const addClone = (t) => setClones((old) => {
+        const taken = new Set([...run.tickets, ...old].map((x) => x.id.toLowerCase()))
+        let n = 2
+        while (taken.has((t.id + '-m' + n).toLowerCase())) n++
+        return [...old, { id: t.id + '-m' + n, cloneOf: t.id, ...routeFields(ticketRoute(t).route) }]
+      })
+      const changeClone = (id, fn) => setClones((old) => old.map((c) => {
+        if (c.id !== id) return c
+        const next = { ...c }
+        fn(next)
+        return next
+      }))
+      const removeClone = (id) => setClones((old) => old.filter((c) => c.id !== id))
+      // Siblings already fanned out by the manifest (models) share fanoutFrom.
+      const fanouts = new Map()
+      for (const t of run.tickets) if (t.fanoutFrom) fanouts.set(t.fanoutFrom, [...(fanouts.get(t.fanoutFrom) ?? []), t.id])
+      const parallelCount = liveClones.length + [...fanouts.values()].reduce((n, ids) => n + ids.length, 0)
       // Every check the plan runs or later tickets may use, with its commands and the tasks that use it.
       const ownChecks = new Set(run.planChecks ?? [])
       const checkRows = Object.entries(run.checks ?? {}).map(([id, commands]) => ({
@@ -2859,8 +3340,8 @@ window.__ModuleLoader__.load({
         own: ownChecks.has(id),
         users: run.tickets.filter((t) => (t.verify ?? []).includes(id)).map((t) => t.id),
       }))
-      const unchecked = run.tickets.filter((t) => !(t.verify ?? []).length).map((t) => t.id)
-      const changed = owners !== null || routes !== null || ticketRoutes.size > 0
+      const unchecked = run.tickets.filter((t) => !t.finalVerifier && !(t.verify ?? []).length).map((t) => t.id)
+      const changed = owners !== null || routes !== null || ticketRoutes.size > 0 || clones.length > 0
       // A poll replaced the plan under review. Name the ticket difference when
       // it is cheap to compute; a change from preset or check edits has none.
       const planChanged = pinnedRevision !== run.revision
@@ -2979,7 +3460,13 @@ window.__ModuleLoader__.load({
           // polled one; the host refuses a different version with a 409 so
           // nothing unseen is started.
           revision: pinnedRevision,
-          choices: run.tickets.map((t) => ({ id: t.id, agent: currentOwners[t.id], ...ticketRoute(t).route })),
+          ...(deliveryModeRef.current !== null &&
+            deliveryModeRef.current !== plannedDeliveryMode && { deliveryMode: deliveryModeRef.current }),
+          // Each clone follows its source ticket and runs on its own model.
+          choices: run.tickets.flatMap((t) => [
+            { id: t.id, agent: currentOwners[t.id], ...ticketRoute(t).route },
+            ...clonesOf(t.id).map((c) => ({ id: c.id, cloneOf: t.id, agent: currentOwners[t.id], ...routeFields(c) })),
+          ]),
           ...(overrideOwners.size && { memberDefaults: [...overrideOwners].map((agent) => ({ agent, ...routeOf(agent) })) }),
         })
       }
@@ -3003,8 +3490,10 @@ window.__ModuleLoader__.load({
           h(
             'p',
             { className: 'dtd-hint' },
-            memberIds.length + ' 名成员 · ' + run.tickets.length + ' 项任务 · ' + edges + ' 条依赖',
+            memberIds.length + ' 名成员 · ' + run.tickets.length + ' 项任务 · ' + edges + ' 条依赖' +
+              (parallelCount ? ' · ' + parallelCount + ' 个并行模型实例' : ''),
           ),
+          h('p', { 'data-dag-plan-summary': '' }, planSummary(run, currentOwners, run.maxWorkers ?? run.hostMaxWorkers ?? 16, checkRows)),
           h('p', { className: 'dtd-hint', 'data-dag-integration': '' }, integrationText(run.integration)),
         ),
         planChanged &&
@@ -3030,7 +3519,7 @@ window.__ModuleLoader__.load({
         ...catalogNotice(catalog, reloadCatalog, '仍可保留预设里的模型。'),
         h(
           'section',
-          { className: 'dtd-block dtd-members-block', 'aria-label': '成员与模型' },
+          { className: 'dtd-block dtd-members-block', 'aria-label': 'Agent 模板与执行实例' },
           h(
             'div',
             { className: 'dtd-member-head' },
@@ -3044,9 +3533,9 @@ window.__ModuleLoader__.load({
                 disabled: busy,
                 onChange: (e) => setChecked(e.target.checked ? new Set(memberIds) : new Set()),
               }),
-              h('h4', null, '成员', checked.size > 0 && h('small', { className: 'dtd-hint' }, ' 已选 ' + checked.size)),
+              h('h4', null, 'Agent 模板', checked.size > 0 && h('small', { className: 'dtd-hint' }, ' 已选 ' + checked.size)),
             ),
-            h('span', { className: 'dtd-hint dtd-member-head-tasks' }, '任务与依赖'),
+            h('span', { className: 'dtd-hint dtd-member-head-tasks' }, 'Worker 实例（工单）'),
             checked.size > 0
               ? h(BulkPicker, { bulk, catalog: models, disabled: busy, onModel: bulkModel, onEffort: bulkEffort })
               : [h('span', { key: 'm', className: 'dtd-hint' }, '模型'), h('span', { key: 'e', className: 'dtd-hint' }, '思考强度')],
@@ -3069,7 +3558,7 @@ window.__ModuleLoader__.load({
               routeName(run.captain, models) || '对话未打开，模型未知',
             ),
           ),
-          h('p', { className: 'dtd-hint dtd-member-tip' }, '模板行设置本轮默认模型与思考强度。展开后可逐张工单单独配置，也可直接改派负责人或查看预计修改文件。'),
+          h('p', { className: 'dtd-hint dtd-member-tip' }, '模板行设置本轮默认模型与思考强度；每张工单派工时创建一个 Worker 实例。展开后可逐个实例单独配置模型、改派模板、查看预计修改文件，或用「+ 添加并行模型」让同一工单再由另一个模型并行执行。'),
           effortNotice && h('p', { className: 'dtd-hint dtd-member-notice', role: 'status' }, effortNotice),
           ...memberIds.map((id) => {
             const tickets = owned(id)
@@ -3099,7 +3588,8 @@ window.__ModuleLoader__.load({
                   type: 'button', className: 'dtd-member-toggle', 'data-dag-member-tasks': '',
                   'aria-label': (open ? '收起 ' : '展开 ') + nameOf(id) + ' 的工单', 'aria-expanded': open,
                   title: tickets.map((t) => t.id).join('、'), onClick: () => toggleMemberGroup(id),
-                }, (open ? '▾ ' : '▸ ') + tickets.length + ' 张' + (edits ? ' · ' + edits + ' 张单独' : '')),
+                }, (open ? '▾ ' : '▸ ') + tickets.length + ' 张' + (edits ? ' · ' + edits + ' 张单独' : '') +
+                  (tickets.some((t) => clonesOf(t.id).length) ? ' · +' + tickets.reduce((n, t) => n + clonesOf(t.id).length, 0) + ' 并行' : '')),
               ),
               h(ModelPicker, {
                 agent: { id, ...template },
@@ -3120,6 +3610,8 @@ window.__ModuleLoader__.load({
                 const effortOverridden = Boolean(fields && route.reasoningEffort !== template.reasoningEffort)
                 const files = t.files ?? []
                 const detailOpen = expanded === t.id && files.length > 0
+                const kind = effectiveKind(t, owner ?? t.agent)
+                const readOnly = readOnlyKind({ kind })
                 return h('div', { key: t.id, className: 'dtd-ticket-item', 'data-dag-task': t.id, 'data-dag-ticket-route': t.id },
                   h('div', {
                     className: 'dtd-ticket-route',
@@ -3135,13 +3627,23 @@ window.__ModuleLoader__.load({
                         appendedTag(t),
                         fields && h('span', { className: 'dtd-override-badge' },
                           h('span', { className: 'dtd-override-dot', 'aria-hidden': true }),
-                          button('恢复继承', () => { dropTicketRoute(t.id); setEffortNotice('') }, {
+                          button('恢复继承', () => { resetTicketRoute(t); setEffortNotice('') }, {
                             className: 'dtd-ticket-clear', 'aria-label': t.id + ' 恢复继承', disabled: busy,
                           }),
                         ),
                       ),
                     ),
                     h('div', { className: 'dtd-ticket-meta' },
+                      readOnly && h('span', { className: 'dtd-dep-pill', 'data-dag-kind': kind }, readOnly),
+                      t.fanoutFrom && (() => {
+                        const siblings = fanouts.get(t.fanoutFrom)
+                        const label = '并行 ' + (siblings.indexOf(t.id) + 1) + '/' + siblings.length +
+                          (t.instanceLabel ? ' · ' + t.instanceLabel : '')
+                        return h('span', {
+                          className: 'dtd-dep-pill', 'data-dag-fanout': t.fanoutFrom,
+                          title: label + '（同一任务的并行实例：' + siblings.join('、') + '）',
+                        }, label)
+                      })(),
                       t.dependsOn.length > 0 && h('span', {
                         className: 'dtd-dep-pill', 'data-dag-deps': t.id,
                         title: '依赖 ' + t.dependsOn.join('、'),
@@ -3174,6 +3676,10 @@ window.__ModuleLoader__.load({
                         owner && !presetOf(owner) && h('option', { value: owner }, owner + '（配置中已没有）'),
                         h('option', { value: '' }, '默认成员（不使用预设）'),
                       ),
+                      button('+ 添加并行模型', () => addClone(t), {
+                        className: 'dtd-files-toggle', 'data-dag-add-clone': t.id, disabled: busy,
+                        'aria-label': t.id + ' 添加并行模型', title: '用同一模板再创建一个 Worker 实例，换一个模型并行执行这张工单',
+                      }),
                     ),
                     h(ModelPicker, {
                       agent: route, label: t.id, catalog: models, bare: true, searchable: true, disabled: busy,
@@ -3187,6 +3693,32 @@ window.__ModuleLoader__.load({
                       ...files.map((file) => h('code', { key: file, className: 'dtd-file-chip' }, file)),
                     ),
                   ),
+                  ...clonesOf(t.id).map((c, i) => h('div', {
+                    key: c.id, className: 'dtd-ticket-route', 'data-dag-clone': c.id, 'data-dag-clone-of': t.id,
+                    'data-model-overridden': true, 'data-effort-overridden': true,
+                  },
+                    h('div', { className: 'dtd-ticket-route-main' },
+                      h('span', { className: 'dtd-tree-elbow', 'aria-hidden': true }),
+                      h('span', { className: 'dtd-chip dtd-chip-sm' }, c.id),
+                      h('div', { className: 'dtd-ticket-title-wrap' },
+                        h('span', { className: 'dtd-ticket-label' }, '并行实例 · 同 ' + t.id + ' 的任务与模板'),
+                        button('移除', () => removeClone(c.id), {
+                          className: 'dtd-ticket-clear', 'aria-label': '移除并行实例 ' + c.id, disabled: busy,
+                        }),
+                      ),
+                    ),
+                    h('div', { className: 'dtd-ticket-meta' }, (() => {
+                      const cloneLabel = '并行 ' + (i + 2) + '/' + (clonesOf(t.id).length + 1)
+                      return h('span', { className: 'dtd-dep-pill', title: cloneLabel }, cloneLabel)
+                    })()),
+                    h(ModelPicker, {
+                      agent: c, label: c.id, catalog: models, bare: true, searchable: true, disabled: busy,
+                      effortLabel: '思考强度', preserveEffort: true, modify: (fn) => changeClone(c.id, fn),
+                    }),
+                    i === 0 && h('small', { className: 'dtd-hint', 'data-dag-clone-notice': t.id }, readOnly
+                      ? readOnly + '工单：各模型独立出具报告，不提交代码，下游汇总时可交叉核对、去重。'
+                      : '这是会修改代码的工单：每个并行实例都会各自提交并试合并，容易互相冲突。多模型并行更适合审查、审计、探索等只读工单。'),
+                  )),
                 )
               }),
             ))
@@ -3202,6 +3734,7 @@ window.__ModuleLoader__.load({
                   setRoutes(null)
                   setTicketRoutes(new Map())
                   setEffortNotice('')
+                  setClones([])
                 },
                 { disabled: busy },
               ),
@@ -3254,7 +3787,9 @@ window.__ModuleLoader__.load({
                 'p',
                 { className: 'dtd-hint', 'data-dag-unchecked': true },
                 unchecked.join('、') +
-                  ' 没有本票专属验收命令；候选仍会执行已集成工单的累计回归检查，通过后干净合并即集成。',
+                  (checkRows.some((row) => row.users.length)
+                    ? ' 没有本票专属验收命令；累计回归检查按集成模式与实际引用执行。'
+                    : ' 没有本票专属验收命令。'),
               )
             : null,
         ),
@@ -3280,6 +3815,14 @@ window.__ModuleLoader__.load({
               : '悬停节点查看它的依赖和被依赖关系',
           ),
         ),
+        h(PlanDeliveryBlock, {
+          plannedMode: plannedDeliveryMode,
+          baseRef: run.baseRef,
+          disabled: busy,
+          onChange: (value) => {
+            deliveryModeRef.current = value
+          },
+        }),
         error && h('p', { className: 'dtd-alert', role: 'alert' }, error),
         h(
           'div',
@@ -3342,6 +3885,8 @@ window.__ModuleLoader__.load({
     function collaborationMembers(run) {
       const members = new Map([['captain', { key: 'captain', name: '队长', role: 'captain', active: true }]])
       const numbers = new Map()
+      // Several workers from one template are told apart by model, even on the host default.
+      const shared = new Set(run.tickets.map((t) => t.agent ?? '').filter((a, i, all) => all.indexOf(a) !== i))
       for (const ticket of run.tickets) {
         const name = memberName(ticket.agent, run.presets ?? [])
         const kind = (ticket.agent ?? '') + ' ' + name
@@ -3355,7 +3900,11 @@ window.__ModuleLoader__.load({
         numbers.set(name, n)
         if (!ticket.attempt) continue
         const key = actorKey({ ticketId: ticket.id, attempt: ticket.attempt })
-        members.set(key, { key, name: name + ' ' + String(n).padStart(2, '0'), role,
+        const route = ticketRoute(ticket)
+        const model = route?.model ? route.model.split('/').pop()
+          : ticket.instanceLabel || (shared.has(ticket.agent ?? '') ? '宿主默认' : '')
+        members.set(key, { key, name: name + ' ' + String(n).padStart(2, '0'), role, model,
+          routeLabel: route?.model ? routeLabelFor(route) : model,
           active: ticket.status === 'RUNNING' || ticket.status === 'DISPATCHING', ticketId: ticket.id })
       }
       return members
@@ -3373,14 +3922,38 @@ window.__ModuleLoader__.load({
           strokeWidth: 1.65, strokeLinejoin: 'round', strokeLinecap: 'round' }))
     }
 
-    function CollaborationMap({ members, threads, currentThread, selectedMember, selectMember, selectThread }) {
+    // Pixel positions in the measured pane width. A small team on a wide pane
+    // keeps the ring; a larger team or a narrow pane gets the captain on top and
+    // the workers in a grid whose cells are wider than a node and taller than one.
+    function collabLayout(members, measured) {
       const n = members.length
-      const width = 480, height = 300
+      const width = Math.max(240, Math.floor(measured) || 320)
+      if (n <= 6 && width >= 340) {
+        const height = 270
+        const rx = Math.min(width / 2 - 56, 175)
+        return { mode: 'ring', width, height, positions: new Map(members.map((member, i) => {
+          if (n === 2) return [member.key, { x: width * (i === 0 ? .27 : .73), y: 128 }]
+          const theta = 2 * Math.PI * i / n - Math.PI / 2
+          return [member.key, { x: width / 2 + rx * Math.cos(theta), y: 128 + 86 * Math.sin(theta) }]
+        })) }
+      }
+      const cols = Math.max(3, Math.min(5, Math.floor((width - 16) / 84)))
+      const cell = (width - 16) / cols, rowHeight = 98, top = 34, first = top + 100
+      const rows = Math.ceil((n - 1) / cols)
+      // Each row, including a short last one, is centred under the captain.
       const positions = new Map(members.map((member, i) => {
-        if (n === 2) return [member.key, { x: i === 0 ? 123 : 357, y: 142 }]
-        const theta = 2 * Math.PI * i / n - Math.PI / 2
-        return [member.key, { x: 240 + 155 * Math.cos(theta), y: 150 + (n === 1 ? 0 : 104) * Math.sin(theta) }]
+        if (i === 0) return [member.key, { x: width / 2, y: top }]
+        const row = Math.floor((i - 1) / cols), col = (i - 1) % cols
+        const count = Math.min(cols, n - 1 - row * cols)
+        return [member.key, { x: width / 2 + cell * (col - (count - 1) / 2), y: first + rowHeight * row }]
       }))
+      return { mode: 'grid', width, height: first + rowHeight * Math.max(0, rows - 1) + 70, positions, cell }
+    }
+
+    function CollaborationMap({ members, threads, currentThread, selectedMember, selectMember, selectThread, width: measured }) {
+      const n = members.length
+      const { mode, width, height, positions, cell } = collabLayout(members, measured)
+      const grid = mode === 'grid'
       const routes = new Map()
       for (const thread of threads) {
         const from = actorKey(thread.sender), to = actorKey(thread.recipient)
@@ -3390,15 +3963,20 @@ window.__ModuleLoader__.load({
         group.threads.push(thread)
         routes.set(id, group)
       }
-      return h('div', { className: 'dtd-collab-map', 'data-dag-collab-map': n },
-        h('svg', { viewBox: '0 0 480 300', preserveAspectRatio: 'none', className: 'dtd-collab-routes', 'aria-hidden': true },
+      const radius = grid ? 22 : 29
+      const map = h('div', { className: 'dtd-collab-map', 'data-dag-collab-map': n, 'data-layout': mode,
+        style: { width, height } },
+        h('svg', { viewBox: '0 0 ' + width + ' ' + height, className: 'dtd-collab-routes', 'aria-hidden': true },
           ...[...routes.values()].map(({ id, from, to, threads: group }, i) => {
             const a = positions.get(from), b = positions.get(to)
             const dx = b.x - a.x, dy = b.y - a.y, l = Math.hypot(dx, dy)
             const ux = dx / l, uy = dy / l, px = -uy, py = ux
-            const separation = routes.has(JSON.stringify([to, from])) ? 22 : group.length > 1 ? 12 : 0
-            const start = uy > .79 ? 52 : 29
-            const finish = uy < -.79 ? 52 : 29
+            // A long hop across the grid bows out so it does not run through the nodes between.
+            const separation = (routes.has(JSON.stringify([to, from])) ? 22 : group.length > 1 ? 12 : 0) +
+              (grid && l > cell * 1.2 ? Math.min(cell, l * .4) : 0)
+            // Leaving downward or arriving from below clears the label and model badge.
+            const start = uy > .79 ? 56 : radius
+            const finish = uy < -.79 ? 56 : radius
             const x1 = a.x + ux * start, y1 = a.y + uy * start
             const x2 = b.x - ux * finish, y2 = b.y - uy * finish
             const cx = (x1 + x2) / 2 + px * separation, cy = (y1 + y2) / 2 + py * separation
@@ -3421,15 +3999,20 @@ window.__ModuleLoader__.load({
         ...members.map((member) => {
           const p = positions.get(member.key)
           const waiting = threads.filter((t) => t.status === 'pending' && actorKey(t.recipient) === member.key).length
+          const state = member.role === 'captain' ? '' : member.active ? '执行中' : '未在运行'
           return h('button', { key: member.key, type: 'button', className: 'dtd-collab-node',
-            style: { left: 100 * p.x / width + '%', top: 100 * p.y / height + '%' },
+            style: { left: p.x, top: p.y, ...(grid && { maxWidth: Math.floor(cell) - 6 }) },
             'data-role': member.role, 'data-dag-collab-member': member.key, 'data-inactive': !member.active, 'aria-pressed': selectedMember === member.key,
-            'aria-label': member.name + (waiting ? '，' + waiting + ' 条待回复' : ''), title: member.ticketId ?? member.name,
+            'aria-label': [member.name, member.routeLabel, state].filter(Boolean).join('，') + (waiting ? '，' + waiting + ' 条待回复' : ''),
+            title: [member.ticketId, member.name, member.routeLabel, state].filter(Boolean).join(' · '),
             onClick: () => selectMember(member.key) },
             h('span', { className: 'dtd-node-avatar' }, h(RoleIcon, { role: member.role }),
               waiting > 0 && h('span', { className: 'dtd-node-inbox' }, waiting)),
-            h('span', { className: 'dtd-node-label' }, member.name))
+            h('span', { className: 'dtd-node-label' }, member.name),
+            member.model && h('span', { className: 'dtd-node-model', 'data-dag-collab-model': member.model }, member.model))
         }))
+      // A tall grid scrolls inside the pane instead of pushing the records away.
+      return grid ? h('div', { className: 'dtd-collab-scroll' }, map) : map
     }
 
     function LiveCollaboration({ run, openTicket }) {
@@ -3466,7 +4049,8 @@ window.__ModuleLoader__.load({
           return member ? [member] : []
         }),
       ]
-      const useMap = graphMembers.length >= 2 && graphMembers.length <= 6 && width >= 340
+      // Every team size and pane width gets the graph; collabLayout picks ring or grid.
+      const useMap = graphMembers.length >= 2
       const pickMember = (key) => {
         setSelectedMember((old) => old === key ? '' : key)
         setSelectedThread('')
@@ -3491,8 +4075,8 @@ window.__ModuleLoader__.load({
       const selected = members.get(selectedMember)
       const records = byMember.get(selectedMember) ?? []
       const plottedKeys = new Set(graphMembers.map((member) => member.key))
-      // The graph itself is the picker. The small control is only for nodes the
-      // graph cannot show (historical attempts, narrow layout, or larger teams).
+      // The graph itself is the picker. The small control is only for historical
+      // attempts the graph does not plot.
       const selectable = useMap ? roster.filter((member) => !plottedKeys.has(member.key)) : roster
       if (roster.length < 2 && !questions.length) return null
       return h('section', { ref: panel, className: 'dtd-block dtd-collaboration', 'aria-label': '团队协作',
@@ -3502,7 +4086,7 @@ window.__ModuleLoader__.load({
           h('span', { className: 'dtd-hint', role: 'status' },
             pending.length ? pending.length + ' 条等待回复或送达' : '没有待回复消息')),
         useMap && h(CollaborationMap, { members: graphMembers, threads: pending, currentThread: selectedThread,
-          selectedMember, selectMember: pickMember, selectThread: pickThread }),
+          selectedMember, selectMember: pickMember, selectThread: pickThread, width }),
         !useMap && pending.length > 0 && h('ul', { className: 'dtd-collab-feed', 'aria-label': '待回复关系' },
           ...pending.map((t) => h('li', { key: t.id },
             button(getName(t.sender) + ' → ' + getName(t.recipient) + ' · ' + pendingLabel(t), () => pickThread(t.id))))),
@@ -3550,7 +4134,7 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function RunDiagnosisCard({ diagnosis, tickets, openTicket }) {
+    function RunDiagnosisCard({ diagnosis, tickets, openTicket, run }) {
       const failed = diagnosis?.kind === 'blocked' ? (diagnosis.roots ?? []).filter((row) => row.checkId) : []
       if (failed.length) {
         const first = failed[0]
@@ -3566,14 +4150,20 @@ window.__ModuleLoader__.load({
             h('ul', { className: 'dtd-collab-feed' }, ...otherRoots.map((row) =>
               h('li', { key: row.id },
                 h('span', null, nameOf(row.id), '：', row.checkId ? row.checkId + ' 未通过'
-                  : row.status === 'CANCELLED' ? '上游工单已取消' : '工单需要处理'),
+                  : row.status === 'CANCELLED' ? '上游工单已取消' : states[row.status]?.[0] ?? '工单需要处理'),
                 button('定位工单', () => openTicket(row.id), { 'aria-label': '定位工单 ' + row.id }))))))
       }
+      // Enriched capacity diagnoses name the bottleneck with live counts; older ones stay generic.
+      const capacity = diagnosis?.kind === 'worker-capacity' && Number.isFinite(diagnosis.active) && Number.isFinite(diagnosis.limit)
+        ? waitLabel({ ...diagnosis, kind: diagnosis.reason ?? diagnosis.scope + '-capacity' }, run ?? {})
+        : null
       const labels = {
         blocked: '整轮无法继续', suspected: '疑似停滞',
         'owner-review': '等待最终签收', 'review-changes': '等待按签收意见修正',
         'check-queue': '等待验收名额', 'retry-cooldown': '等待重试冷却',
-        'worker-capacity': '等待 Worker 名额', budget: '等待预算处理',
+        'worker-capacity': capacity ?? '等待 Worker 名额', budget: '等待预算处理',
+        'host-capacity': Number.isFinite(diagnosis?.until) && diagnosis.until > snapshotNow(run)
+          ? waitLabel({ kind: 'host-capacity', until: diagnosis.until }, run ?? {}) : '等待宿主并发配额冷却',
       }
       const hints = {
         blocked: '这些工单需要处理；当前没有其他能继续的任务。',
@@ -3582,8 +4172,13 @@ window.__ModuleLoader__.load({
         'review-changes': '查看最终签收的反馈，并按原流程安排修复。',
         'check-queue': '已有验收任务在排队，无需重试。',
         'retry-cooldown': '调度器已经安排了下一次尝试，无需重复操作。',
-        'worker-capacity': '受本轮、预设或全局并发限制，无需重复派工。',
+        'worker-capacity': {
+          session: '同一顶层会话内的运行共享这个名额，不同会话互不阻塞；有 Worker 结束后自动派工。',
+          run: '本轮清单设置了更低的并发上限；有 Worker 结束后自动派工。',
+          role: '该 Agent 模板设置了每个会话的并发上限；同模板的 Worker 结束后自动派工。',
+        }[diagnosis?.scope] ?? '受本轮、模板或会话并发限制，无需重复派工。',
         budget: '核对本轮预算和未结算用量；没有自动提高额度。',
+        'host-capacity': 'DSH 宿主的子智能体并发已满（ACTIVATION_LIMIT_REACHED），冷却结束后自动重试，无需重复派工。',
       }
       const label = labels[diagnosis?.kind]
       if (!label) return null
@@ -3596,14 +4191,15 @@ window.__ModuleLoader__.load({
               h('strong', null, row.id + (row.attempt ? ' · 第 ' + row.attempt + ' 次' : '')),
               row.checkId && h('p', null, '验收未通过：' + row.checkId),
               row.status === 'CANCELLED' && h('p', null, '上游工单已取消'),
+              !row.checkId && ['REJECTED', 'BLOCKED'].includes(row.status) && h('p', null, states[row.status][0]),
               row.affected?.length > 0 && h('p', { className: 'dtd-hint' }, '影响：' + row.affected.join('、')),
               button('查看工单 ' + row.id, () => openTicket(row.id))))),
       )
     }
 
-    const countSuperseded = (run) => Object.keys(run.supersessions ?? {}).length
-    const eligibleSupersessions = (tickets) => tickets.filter((t) => t.status === 'NEEDS_ATTENTION' && t.attempt > 0 &&
-      !tickets.some((child) => child.dependsOn.includes(t.id)))
+    const countSuperseded = (run) => run.counts?.SUPERSEDED ?? Object.keys(run.supersessions ?? {}).length
+    const eligibleSupersessions = (tickets) => tickets.filter((t) => !t.finalVerifier && failedStatuses.includes(t.status) && t.attempt > 0 &&
+      !tickets.some((child) => !child.finalVerifier && child.dependsOn.includes(t.id)))
 
     function SupersedeTicket({ run, refresh, eligible }) {
       const [id, setId] = useState('')
@@ -3615,7 +4211,7 @@ window.__ModuleLoader__.load({
       const tickets = run.tickets
       const old = eligible.find((t) => t.id === id)
       const replacements = old ? tickets.slice(tickets.indexOf(old) + 1).filter((t) =>
-        t.status === 'INTEGRATED' && t.landedSha && (old.verify ?? []).every((c) => t.verify?.includes(c))) : []
+        !t.finalVerifier && t.status === 'INTEGRATED' && t.landedSha && (old.verify ?? []).every((c) => t.verify?.includes(c))) : []
       const replacement = replacements.find((t) => t.id === replacementId)
       async function submit() {
         if (!old || !replacement || !reason.trim() || inFlight.current) return
@@ -3663,6 +4259,33 @@ window.__ModuleLoader__.load({
       )
     }
 
+    // A single blocked verifier is not a whole-run failure while a peer is
+    // still working or a repair is queued. Never replay a previous candidate.
+    function verificationBlocked(run) {
+      const final = run.finalVerification
+      return run.mode === 'active' && !run.complete && !run.halted && !run.finalPhase &&
+        ['not_run', 'failed'].includes(final?.state) && final.tipSha && final.tipSha === run.verifiedSha &&
+        run.tickets.every((t) => t.status === 'INTEGRATED' || replacementFor(run.supersessions, t.id) ||
+          (t.finalVerifier && t.status === 'NEEDS_ATTENTION'))
+    }
+
+    function VerificationBlock({ run, openTicket }) {
+      const final = run.finalVerification
+      const failed = final.state === 'failed'
+      const blocked = run.tickets.filter((t) => t.finalVerifier && t.status === 'NEEDS_ATTENTION')
+      const receipt = blocked.map((t) => verificationReceipt(run, t))
+        .find((r) => r?.verdict === (failed ? 'FAIL' : 'NOT_RUN'))
+      const issue = receipt?.results.find((r) => r.status === receipt.verdict)
+      const reason = issue ? issue.criterion + '：' + issue.evidence : final.reason || '未收到有效验收依据'
+      const id = receipt?.ticketId ?? blocked[0]?.id
+      return h('div', { className: 'dtd-run-check-alert', 'data-dag-verification-block': final.state, role: 'status' },
+        h('span', null, h('strong', null, failed ? '最终验收失败' : '待验证'), ' · ',
+          h('code', { title: final.tipSha }, final.tipSha.slice(0, 12)), ' · ',
+          reason.length > 160 ? reason.slice(0, 160) + '…' : reason,
+          failed ? '。请让队长用 dag_add 追加修复工单。' : '。补齐条件后请让队长用 dag_retry 重试。'),
+        id && button('定位工单', () => openTicket(id), { 'aria-label': '定位工单 ' + id }))
+    }
+
     function RunWorkspace({ run, openChild, refresh }) {
       const [jump, setJump] = useState(null)
       const progress = useRef(null)
@@ -3678,9 +4301,10 @@ window.__ModuleLoader__.load({
       const eligible = run.mode === 'active' && run.attached !== false && run.verifiedSha
         ? eligibleSupersessions(run.tickets) : []
       return h('div', null,
-        h(RunDiagnosisCard, { diagnosis: run.runDiagnosis, tickets: run.tickets, openTicket }),
+        verificationBlocked(run) ? h(VerificationBlock, { run, openTicket })
+          : h(RunDiagnosisCard, { diagnosis: run.runDiagnosis, tickets: run.tickets, openTicket, run }),
         h('div', { ref: progress },
-          h(RunProgress, { key: jump?.seq ?? 0, run, openChild, initialTicket: jump?.id, openTicket })),
+          h(RunProgress, { key: jump?.seq ?? 0, run, openChild, initialTicket: jump?.id, openTicket, refresh })),
         eligible.length > 0 && h(SupersedeTicket, { run, refresh, eligible,
           key: JSON.stringify([run.verifiedSha, eligible.map((t) => [t.id,t.attempt])]) }),
       )
@@ -3786,6 +4410,7 @@ window.__ModuleLoader__.load({
           settled = false,
           staged = false,
           cleanupPending = false,
+          deliveryPending = false,
           cursor = null,
           cursorKey = '',
           livePhaseRevision = null,
@@ -3834,7 +4459,7 @@ window.__ModuleLoader__.load({
             }
           }
           try {
-            if (!force && eventPolling && !staged && !cleanupPending && key && key === cursorKey && cursor &&
+            if (!force && eventPolling && !staged && !cleanupPending && !deliveryPending && key && key === cursorKey && cursor &&
                 Date.now() - initialized < 12000) {
               try {
                 const changes = await read(dashboardUrl(key, sessionId, cursor))
@@ -3886,7 +4511,8 @@ window.__ModuleLoader__.load({
             if (key !== target.current) return tabPollMs
             const selected = view.selected?.key ?? ''
             cleanupPending = Boolean(view.selected?.cleanupPending)
-            settled = Boolean((view.selected?.complete && !cleanupPending) || view.selected?.mode === 'cancelled')
+            deliveryPending = Boolean(view.selected?.deliveryPending)
+            settled = Boolean((view.selected?.complete && !cleanupPending && !deliveryPending) || view.selected?.mode === 'cancelled')
             staged = view.selected?.mode === 'staged'
             cursor = view.selected?.eventCursor ?? null
             livePhaseRevision = view.selected?.livePhaseRevision ?? null

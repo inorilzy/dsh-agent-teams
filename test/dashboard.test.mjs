@@ -19,6 +19,7 @@ import {
   validateMaxAgeMs,
 } from '../src/dashboard.mjs'
 import { RunStore, normalizeAppend, normalizeManifest } from '../src/store.mjs'
+import { candidateKey } from '../src/final-verification.mjs'
 
 function addRun(root, name, catalog, at) {
   const repo = join(root, name)
@@ -745,7 +746,7 @@ test('every snapshot mode carries the presets so the progress board can name mem
   const catalog = new RunCatalog(join(root, 'profile'))
   const { db, file } = addRun(root, 'repo', catalog, 1)
   const agents = { docs: { name: '文档员', description: '文档', instructions: 'Docs.', provider: 'acme', model: 'fast-1' } }
-  const docs = { id: 'docs', name: '文档员', description: '文档', provider: 'acme', model: 'fast-1', reasoningEffort: '' }
+  const docs = { id: 'docs', name: '文档员', description: '文档', provider: 'acme', model: 'fast-1', reasoningEffort: '', maxConcurrent: 0 }
   try {
     const cold = { maxWorkers: 16, runs: new Map(), agents }
     const active = catalog.read(cold, null).selected
@@ -867,6 +868,10 @@ test(
     const view = await owned.json()
     assert.equal(view.runs.length, 1)
     assert.equal(view.selected.runId, 'same')
+    // An older/partial coordinator can expose the history but cannot
+    // authorize a delivery it has no capability to confirm.
+    assert.equal(view.selected.complete, false)
+    assert.equal(view.selected.deliveryUnconfirmed, true)
     assert.equal(reads, 1)
   },
 )
@@ -1172,4 +1177,174 @@ test('model catalog cache still hits when the host returns a new llm object each
   await read()
   assert.equal(calls, 1, 'within the 45s cache window the same provider is not read again')
 })
+})
+
+test('selected live view separates replacements and exposes only the current verification evidence', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'dag-current-result-'))
+  const catalog = new RunCatalog()
+  const { db, file } = addRun(root, 'live', catalog, 1000)
+  t.after(() => { db.close(); rmSync(root, { recursive: true, force: true }) })
+  const tipSha = 'a'.repeat(40)
+  const receipt = {
+    ticketId: 'V', attempt: 2, candidateSha: tipSha, verdict: 'NOT_RUN',
+    key: 'private-key', lease: 'private-lease', childId: 'internal-agent',
+    results: [{ criterion: 'Desktop', status: 'NOT_RUN', evidence: 'missing; api_key=private-token' }],
+  }
+  const coordinator = {
+    maxWorkers: 4, agents: { verifier: { maxConcurrent: 1 } }, runs: new Map([[file, {}]]),
+    peek: () => ({
+      mode: 'active', complete: false, verifiedSha: tipSha, reviewGate: true,
+      counts: { SUPERSEDED: 1, CANCELLED: 0, INTEGRATED: 1, PENDING: 1, NEEDS_ATTENTION: 1 },
+      supersessions: { A: { replacementId: 'B', reason: 'absorbed', hidden: true } },
+      tickets: [
+        { id: 'A', status: 'CANCELLED' }, { id: 'B', status: 'INTEGRATED' },
+        { id: 'V', status: 'NEEDS_ATTENTION', finalVerifier: true, attempt: 2 },
+        { id: 'W', status: 'PENDING', finalVerifier: true, dependsOn: ['A', 'B'] },
+      ],
+      finalVerification: { state: 'not_run', tipSha, ids: ['V', 'W'], key: 'private-key',
+        receipts: [{ ...receipt, candidateSha: 'b'.repeat(40) }, receipt] },
+    }),
+  }
+  const { runs, selected } = catalog.read(coordinator, null)
+  assert.equal(selected.hostMaxWorkers, 4)
+  assert.equal(selected.presets[0].maxConcurrent, 1)
+  assert.equal(selected.reviewGate, true)
+  assert.deepEqual(selected.supersessions, { A: { replacementId: 'B', reason: 'absorbed' } })
+  assert.equal(selected.tickets.at(-1).blocker, null)
+  assert.equal(selected.tickets.at(-1).finalVerifier, true)
+  assert.equal(selected.finalVerification.receipts.length, 1)
+  assert.equal(selected.finalVerification.receipts[0].results[0].evidence, 'missing; api_key=[redacted]')
+  assert.doesNotMatch(JSON.stringify(selected.finalVerification), /private-|internal-agent/)
+  assert.ok(!('finalVerification' in runs[0]))
+})
+
+test('detached board requires a settled command stage and current evidence even outside end mode', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'dag-detached-verification-'))
+  const catalog = new RunCatalog()
+  const file = join(root, 'state.sqlite')
+  const db = new RunStore(file)
+  t.after(() => { db.close(); rmSync(root, { recursive: true, force: true }) })
+  const manifest = normalizeManifest({ spec_id: 'demo', review_gate: true, tickets: [
+    { id: 'A', title: 'Product' }, { id: 'V', title: 'Verifier', depends_on: ['A'] },
+  ] })
+  manifest.finalVerification = { mode: 'required' }
+  manifest.tickets[1].finalVerifier = true
+  const meta = { runId: 'run', parentId: 'owner', repo: { root, commonDir: join(root, '.git') },
+    ref: 'refs/heads/integration/run', baseSha: 'f'.repeat(40), manifest, policyHash: 'test', mode: 'staged' }
+  db.init(meta)
+  catalog.remember(file, meta, 1000)
+  const writer = new DatabaseSync(file)
+  try {
+    const insert = writer.prepare('INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?)')
+    for (const [id, type, checks] of [
+      ['one', 'final_verified', ['test']], ['two', 'final_verified', []], ['three', 'final_checks_unconfigured', []],
+    ]) insert.run(id, type, null, null, 'test', JSON.stringify({ tipSha: meta.baseSha, checks }), Date.now())
+  } finally { writer.close() }
+  const { selected } = catalog.read({ maxWorkers: 4, runs: new Map() }, null)
+  assert.equal(selected.attached, false)
+  assert.equal(selected.complete, false)
+  assert.equal(selected.reviewGate, true)
+  assert.equal(selected.runReview.state, 'waiting_checks')
+  assert.equal(selected.tickets[1].finalVerifier, true)
+  assert.equal(selected.finalVerification.state, 'pending')
+  assert.deepEqual(selected.finalVerification.ids, ['V'])
+  assert.deepEqual(selected.verificationActivity.map(e => e.kind),
+    ['final_unconfigured', 'final_unconfigured', 'final_passed'])
+
+  // Restore a settled verifier in an 'each' run. The old, unkeyed command
+  // events above cannot advance it to owner review.
+  const view = () => catalog.read({ maxWorkers: 4, runs: new Map() }, null).selected
+  const resumed = new DatabaseSync(file)
+  try {
+    resumed.exec("UPDATE run SET mode='active'")
+    resumed.prepare("UPDATE tickets SET status='INTEGRATED',attempt=1,baseSha=?,landedSha=?").run(meta.baseSha, meta.baseSha)
+    resumed.exec("UPDATE tickets SET childId='worker',lease='lease' WHERE id='V'")
+    const key = candidateKey(resumed)
+    const insert = resumed.prepare('INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?)')
+    insert.run('result', 'final_verifier_receipt', 'V', 1, 'test', JSON.stringify({
+      key, ticketId: 'V', attempt: 1, childId: 'worker', lease: 'lease', candidateSha: meta.baseSha,
+      verdict: 'PASS', results: [{ criterion: 'Desktop', status: 'PASS', evidence: 'Window visible' }],
+    }), Date.now())
+    assert.equal(view().finalVerification.state, 'passed')
+    assert.equal(view().runReview.state, 'waiting_checks')
+    insert.run('settled', 'final_checks_unconfigured', null, null, 'test',
+      JSON.stringify({ key, tipSha: meta.baseSha, checks: [] }), Date.now())
+    assert.equal(view().runReview.state, 'pending')
+    resumed.exec("UPDATE run SET diagnostic='Reconcile before proceeding'")
+    assert.equal(view().runReview.state, 'waiting_checks')
+  } finally { resumed.close() }
+})
+
+// 03-board: cold reads, history rows and live snapshots all carry the new
+// failure states and the declared outcome; an undeclared report stays null.
+test('dashboard passes rejected and blocked states with the declared outcome and reason in cold, history and live reads', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'dag-outcome-'))
+  const profile = join(root, 'profile')
+  const catalog = new RunCatalog(profile)
+  const { db, file } = addRun(root, 'outcome', catalog, 1000)
+  t.after(() => {
+    db.close()
+    rmSync(root, { recursive: true, force: true })
+  })
+  const job = db.claim('A', { childId: 'child-a', path: '/fixture/work', branch: 'ticket/A', baseSha: 'start' })
+  assert.equal(db.recordOutcome('A', job.lease, {
+    attempt: job.attempt, childId: 'child-a', status: 'REJECTED', message: 'Worker declared failed',
+    detail: '## 总结\n| 项 | 结果 |\n| --- | --- |\n| 登录 | 失败 |\n\nDAG-Outcome: failed — 登录页 500',
+  }), true)
+  const cold = { maxWorkers: 16, runs: new Map(), peek() { throw Error('Unexpected attach') } }
+  const view = new RunCatalog(profile).read(cold, null)
+  assert.equal(view.runs[0].counts.REJECTED, 1)
+  assert.equal(view.runs[0].complete, false)
+  const [a, b] = view.selected.tickets
+  assert.equal(a.status, 'REJECTED')
+  assert.equal(a.workerOutcome, 'failed')
+  assert.equal(a.workerReport.outcome, 'failed')
+  assert.equal(a.workerReport.reason, '登录页 500')
+  assert.equal(a.workerReport.sourceSha, null)
+  assert.match(a.workerReport.text, /DAG-Outcome: failed/)
+  assert.equal(b.status, 'PENDING')
+  // The cached history summary keeps the new status count after a reopen.
+  assert.equal(new RunCatalog(profile).read(cold, null).runs[0].counts.REJECTED, 1)
+
+  // A live snapshot without workerOutcome falls back to its report's outcome.
+  const live = {
+    maxWorkers: 16,
+    runs: new Map([[file, {}]]),
+    peek: () => ({
+      mode: 'active', complete: false, counts: { BLOCKED: 1, PENDING: 1 },
+      tickets: db.tickets().map((row) => row.id === 'A'
+        ? { ...row, status: 'BLOCKED', workerReport: { ...a.workerReport, outcome: 'blocked', reason: '缺少账号' } }
+        : row),
+    }),
+  }
+  const attached = catalog.read(live, null).selected
+  assert.equal(attached.counts.BLOCKED, 1)
+  assert.equal(attached.tickets[0].status, 'BLOCKED')
+  assert.equal(attached.tickets[0].workerOutcome, 'blocked')
+  assert.equal(attached.tickets[0].workerReport.reason, '缺少账号')
+  assert.equal(attached.tickets[1].workerOutcome, null)
+})
+
+test('a needs-attention report without a declaration reads as an undeclared execution error', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'dag-outcome-legacy-'))
+  const profile = join(root, 'profile')
+  const catalog = new RunCatalog(profile)
+  const { db } = addRun(root, 'legacy', catalog, 1000)
+  t.after(() => {
+    db.close()
+    rmSync(root, { recursive: true, force: true })
+  })
+  const job = db.claim('A', { childId: 'child-a', path: '/fixture/work', branch: 'ticket/A', baseSha: 'start' })
+  db.recordOutcome('A', job.lease, {
+    attempt: job.attempt, childId: 'child-a', status: 'NEEDS_ATTENTION',
+    message: 'Ticket must have a clean worktree and a new commit', detail: 'old free-form summary',
+  })
+  const data = new RunCatalog(profile).read({ maxWorkers: 16, runs: new Map() }, null).selected
+  const [a] = data.tickets
+  assert.equal(a.status, 'NEEDS_ATTENTION')
+  assert.equal(a.workerOutcome, null)
+  assert.equal(a.workerReport.outcome, null)
+  assert.equal(a.workerReport.text, 'old free-form summary')
+  assert.equal(a.message, 'Ticket must have a clean worktree and a new commit')
+  assert.equal(data.counts.NEEDS_ATTENTION, 1)
 })

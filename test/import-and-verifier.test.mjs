@@ -22,6 +22,8 @@ const env = {
 async function git(cwd, ...args) {
   return (await exec('git', args, { cwd, env })).stdout.trim()
 }
+const timeScale = process.platform === 'win32' ? 3 : 1
+const limit = (ms) => ms * timeScale
 
 test('dag_import omits spec.body when tickets exist and mergeImportedManifest inherits full bodies verbatim', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'dag-merge-'))
@@ -95,6 +97,84 @@ test('dag_import omits spec.body when tickets exist and mergeImportedManifest in
   assert.equal(normalized.specId, 'demo')
   assert.equal(normalized.maxWorkers, 4)
   assert.deepEqual(normalized.tickets[1].dependsOn, ['T01'])
+})
+
+test('mergeImportedManifest preserves kind, route, models, produces, consumes, and camelCase contextInputs alongside snake_case context_inputs', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dag-merge-overrides-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  await mkdir(join(root, '.scratch/ro-demo/issues'), { recursive: true })
+  await writeFile(join(root, '.scratch/ro-demo/spec.md'), '# Read-Only Fanout Spec\n')
+  await writeFile(
+    join(root, '.scratch/ro-demo/issues/01-produce.md'),
+    '# 01: Produce Schema\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n\nGenerate schema artifact.\n',
+  )
+  await writeFile(
+    join(root, '.scratch/ro-demo/issues/02-review.md'),
+    '# 02: Multi-Model Review\n\n**Blocked by:** 01\n\n**Status:** ready-for-agent\n\nReview schema across models.\n',
+  )
+  await writeFile(
+    join(root, '.scratch/ro-demo/issues/03-synth.md'),
+    '# 03: Synthesis\n\n**Blocked by:** 02\n\n**Status:** ready-for-agent\n\nSynthesize review reports.\n',
+  )
+
+  const imported = await importTickets({ cwd: root, spec: '.scratch/ro-demo' })
+  const merged = mergeImportedManifest(imported, {
+    import_from: '.scratch/ro-demo',
+    tickets: [
+      {
+        id: 'T01',
+        agent: 'architect',
+        route: { provider: 'acme', model: 'arch-1', reasoningEffort: 'high' },
+        files: ['src/schema.mjs'],
+        produces: ['schema.json'],
+      },
+      {
+        id: 'T02',
+        agent: 'reviewer',
+        kind: 'review',
+        models: [
+          { id: 'T02-a', provider: 'acme', model: 'rev-a' },
+          { id: 'T02-b', provider: 'acme', model: 'rev-b', reasoningEffort: 'medium' },
+        ],
+        consumes: ['schema.json'],
+        contextInputs: { inputs: [{ ticketId: 'T01', kind: 'artifact', name: 'schema.json' }] },
+      },
+      {
+        id: 'T03',
+        agent: 'explorer',
+        kind: 'explore',
+        consumes: ['report.md'],
+        context_inputs: { inputs: [{ ticketId: 'T02', kind: 'artifact', name: 'report.md' }] },
+      },
+    ],
+  })
+
+  assert.deepEqual(merged.tickets[0].route, { provider: 'acme', model: 'arch-1', reasoningEffort: 'high' })
+  assert.deepEqual(merged.tickets[0].produces, ['schema.json'])
+  assert.equal(merged.tickets[1].kind, 'review')
+  assert.equal(merged.tickets[1].models.length, 2)
+  assert.deepEqual(merged.tickets[1].consumes, ['schema.json'])
+  assert.deepEqual(merged.tickets[1].contextInputs, {
+    inputs: [{ ticketId: 'T01', kind: 'artifact', name: 'schema.json' }],
+  })
+  assert.equal(merged.tickets[2].kind, 'explore')
+  assert.deepEqual(merged.tickets[2].context_inputs, {
+    inputs: [{ ticketId: 'T02', kind: 'artifact', name: 'report.md' }],
+  })
+
+  const normalized = normalizeManifest(merged, {}, builtinAgents)
+  const byId = new Map(normalized.tickets.map((tk) => [tk.id, tk]))
+  assert.deepEqual(byId.get('T01').route, { provider: 'acme', model: 'arch-1', reasoningEffort: 'high' })
+  assert.deepEqual(byId.get('T01').produces, ['schema.json'])
+  assert.equal(byId.get('T02-a').kind, 'review')
+  assert.equal(byId.get('T02-b').kind, 'review')
+  assert.deepEqual(byId.get('T02-a').consumes, ['schema.json'])
+  assert.equal(byId.get('T02-a').contextInputs.inputs[0].name, 'schema.json')
+  assert.deepEqual(byId.get('T03').dependsOn, ['T02-a', 'T02-b'])
+  assert.deepEqual(
+    byId.get('T03').contextInputs.inputs.map((inp) => inp.ticketId),
+    ['T02-a', 'T02-b'],
+  )
 })
 
 test('normalizeManifest reports a clear error when spec_id is missing', () => {
@@ -179,6 +259,10 @@ test('dag_run resolves both import_from and local manifest file paths via host t
   assert.equal(Object.hasOwn(started[0].manifest, 'max_workers'), false)
   assert.equal(Object.hasOwn(started[0].manifest, 'maxWorkers'), false)
   assert.equal(started[0].manifest.tickets[0].id, 'T01')
+  assert.equal(started[0].manifest.tickets.length, 2)
+  assert.equal(started[0].manifest.tickets[1].finalVerifier, true)
+  assert.equal(started[0].manifest.tickets[1].agent, 'verifier')
+  assert.deepEqual(started[0].manifest.tickets[1].dependsOn, ['T01'])
   assert.match(started[0].manifest.tickets[0].prompt, /Full build prompt\./)
   assert.equal(started[0].manifest.tickets[0].agent, 'implementer')
   assert.deepEqual(started[0].manifest.tickets[0].files, ['src/app.js'])
@@ -267,7 +351,7 @@ test('dag_run with import_from surfaces truncation warnings from an oversized sp
   assert.strictEqual(runWarning, importWarning)
 })
 
-test('coordinator injects main-repo acceptance artifact dir into verifier prompt and names integration branch on completion', { timeout: 60_000 }, async (t) => {
+test('coordinator injects main-repo acceptance artifact dir into verifier prompt and names integration branch on completion', { timeout: limit(60_000) }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'dag-verifier-prompt-'))
   let coord
   t.after(async () => {
@@ -345,5 +429,5 @@ test('coordinator injects main-repo acceptance artifact dir into verifier prompt
   )
 
   assert.match(completion, /Integration branch: integration\/verify-run/)
-  assert.match(completion, /git merge integration\/verify-run/)
+  assert.ok(completion.includes('git merge --ff-only ' + await git(cwd, 'rev-parse', 'integration/verify-run')))
 })

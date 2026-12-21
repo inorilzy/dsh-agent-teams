@@ -17,6 +17,7 @@ const env = {
   GIT_TERMINAL_PROMPT: '0',
 }
 const git = async (cwd, ...args) => (await exec('git', args, { cwd, env })).stdout.trim()
+const timeScale = process.platform === 'win32' ? 3 : 1
 
 async function repo(t) {
   const root = await mkdtemp(join(tmpdir(), 'dag-presets-'))
@@ -55,7 +56,7 @@ const slow = [
   ],
 ]
 async function completed(co, q) {
-  const deadline = Date.now() + 90000
+  const deadline = Date.now() + 90000 * timeScale
   while (Date.now() < deadline) {
     const s = await co.status(q)
     if (s.counts.NEEDS_ATTENTION || s.diagnostic) throw Error(JSON.stringify(s.tickets.map((r) => [r.id, r.status, r.message])))
@@ -81,11 +82,39 @@ test('the built-in presets are graded by judgement and name a suggested tier, wi
     assert.match(preset.description, /建议(高智力|普通|便宜)模型/, id)
     assert.equal(preset.provider + preset.model + preset.reasoningEffort, '', id + ' leaves the route to the user')
   }
-  assert.equal(builtinAgents.verifier.maxConcurrent, 1)
+  assert.equal(builtinAgents.verifier.maxConcurrent, 0)
   assert.ok(Object.hasOwn(builtinAgents, repairAgent))
 })
 
-test('every worker gets the shared working rules and its declared files; a fix ticket goes to debugger', { timeout: 150000 }, async (t) => {
+test('verifier preset instructions use the explicit outcome declaration protocol instead of omitting commits to signal failure', () => {
+  const { instructions } = builtinAgents.verifier
+  assert.match(instructions, /DAG-Outcome:\s*done\|no_changes\|failed\|blocked/)
+  assert.match(instructions, /JSON outcome/)
+  assert.match(instructions, /commit it and declare done/)
+  assert.match(instructions, /declare no_changes/)
+  assert.match(instructions, /declare failed with clear reasons and evidence/)
+  assert.match(instructions, /instead of relying on omitting a commit/)
+  assert.match(instructions, /declare blocked/)
+  assert.doesNotMatch(instructions, /Commit the acceptance record\./)
+})
+
+test('read-only and stop-on-blocker built-in presets align with explicit outcome declarations', () => {
+  for (const id of ['explorer', 'auditor', 'reviewer']) {
+    assert.match(builtinAgents[id].instructions, /declare no_changes/, id)
+    assert.match(builtinAgents[id].instructions, /\bblocked\b/, id)
+  }
+  for (const id of ['auditor', 'reviewer']) {
+    assert.match(builtinAgents[id].instructions, /\bfailed\b/, id)
+  }
+  for (const id of ['debugger', 'scribe']) {
+    assert.match(builtinAgents[id].instructions, /declare blocked/, id)
+  }
+  for (const [id, preset] of Object.entries(builtinAgents)) {
+    assert.equal(preset.maxConcurrent, 0, id + ' maxConcurrent unchanged')
+  }
+})
+
+test('every worker gets the shared working rules and its declared files; a fix ticket goes to debugger', { timeout: 150000 * timeScale }, async (t) => {
   const cwd = await repo(t)
   const seen = []
   const agents = {
@@ -156,3 +185,96 @@ test('a repair keeps the route the user approved for debugger in this run; witho
   assert.deepEqual(plain._repairOwner(run([culprit]), culprit), { agent: 'implementer', spec: culprit.agentSpec })
   assert.equal(plain._repairOwner(run([]), { id: 'L' }), null)
 })
+
+for (const agent of ['', 'implementer']) {
+  test('append and automatic repair use the approved default of ' + (agent || 'the unnamed member'),
+    { timeout: 150000 * timeScale }, async (t) => {
+      const cwd = await repo(t)
+      const seen = []
+      const agents = agent ? { implementer: { instructions: 'Build it.' } } : {}
+      const co = new Coordinator({
+        agents, requireApproval: true, launch: worker(seen), notify: async () => true,
+        checks: { fast: pass, slow },
+        checkMeta: { fast: { files: ['**'], fast: true }, slow: { files: ['**'] } },
+        integrationMode: 'end',
+      })
+      const q = { cwd, parentId: 'captain', runId: 'owner' }
+      const base = { provider: 'acme', model: 'base', reasoningEffort: 'high' }
+      const override = { provider: 'other', model: 'once' }
+      const role = agent ? { agent } : {}
+      try {
+        const plan = await co.start({
+          ...q, manifest: { spec_id: 'owner', tickets: [
+            { id: 'A', title: 'A', verify: ['fast'] },
+            { id: 'L', title: 'L', depends_on: ['A'], verify: ['slow'], ...role },
+          ] },
+        })
+        await co.approve([...co.runs.keys()][0], [{ id: 'L', agent, ...override }], {
+          revision: plan.revision, memberDefaults: [{ agent, ...base }],
+        })
+        await completed(co, q)
+        await co.add({ ...q, tickets: [{ id: 'D', title: 'D', depends_on: ['fix-L-1'], ...role }] })
+        await completed(co, q)
+        const byId = new Map(seen.map((job) => [job.ticketId, job]))
+        assert.deepEqual(byId.get('L').agentOptions, override)
+        for (const id of ['fix-L-1', 'D']) {
+          assert.deepEqual(byId.get(id).agentOptions, base, id)
+          if (agent) assert.match(byId.get(id).prompt, /Role \(implementer\): Build it\./)
+        }
+      } finally {
+        await co.close()
+      }
+    })
+}
+
+test('an explicit host-default member clears one-off settings even with a malformed debugger', () => {
+  const co = new Coordinator({ agents: { debugger: { provider: 'acme' } }, launch: async () => {} })
+  const culprit = { id: 'A', agent: 'builder', agentSpec: {
+    instructions: 'Build it.', provider: 'other', model: 'once', reasoningEffort: 'high',
+  } }
+  const run = { db: {
+    tickets: () => [culprit], appended: () => [],
+    events: () => [{ type: 'run_approved', details: { memberDefaults: [{ agent: 'builder', agentSpec: {} }] } }],
+  } }
+  assert.deepEqual(co._repairOwner(run, culprit), { agent: 'builder', spec: { instructions: 'Build it.' } })
+})
+
+test('replaying the same plan preserves approved capacity for appended verifiers and honors a saved cap',
+  { timeout: 90000 * timeScale }, async (t) => {
+    const cwd = await repo(t)
+    const launch = worker([])
+    const started = []
+    const co = new Coordinator({
+      requireApproval: true, maxWorkers: 4, notify: async () => true,
+      agents: { verifier: { ...builtinAgents.verifier, maxConcurrent: 1 } },
+      launch: async (job) => {
+        if (job.ticketId === 'A') return launch(job)
+        started.push(job.ticketId)
+        return { dispose: async () => {}, result: new Promise(() => {}) }
+      },
+    })
+    const q = { cwd, parentId: 'captain', runId: 'capacity' }
+    const manifest = { spec_id: 'capacity', max_workers: 1, tickets: [{ id: 'A', title: 'A' }] }
+    const until = async (n) => {
+      const deadline = Date.now() + 20000 * timeScale
+      while (started.length < n && Date.now() < deadline) await sleep(25)
+      assert.equal(started.length, n)
+    }
+    try {
+      const plan = await co.start({ ...q, manifest })
+      await co.approve([...co.runs.keys()][0], [], { revision: plan.revision, maxWorkers: 3 })
+      await completed(co, q)
+      const replay = await co.start({ ...q, manifest })
+      assert.equal(replay.maxWorkers, 3)
+      await co.add({ ...q, tickets: ['V1', 'V2', 'V3', 'V4'].map((id) => ({ id, title: id, agent: 'verifier' })) })
+      await until(1)
+      assert.equal(co.activeByParentAgent.get('captain')?.get('verifier'), 1)
+      assert.equal(co._presetFull('captain', 'verifier'), true)
+      co.updateSettings({ checks: {}, agents: builtinAgents, maxWorkers: 4, checkTimeoutMs: 20000 })
+      await until(3)
+      assert.equal(co.activeByParentAgent.get('captain')?.get('verifier'), 3)
+      assert.equal(co._presetFull('captain', 'verifier'), false)
+    } finally {
+      await co.close()
+    }
+  })

@@ -3,9 +3,9 @@ import assert from 'node:assert/strict'
 import { draftWorkflow, parseTemplateCommand } from '../src/workflow-templates.mjs'
 import { normalizeManifest } from '../src/store.mjs'
 
-test('all opt-in templates expand to deterministic, valid, ordered DAGs with durable record paths', () => {
+test('opt-in templates produce a deterministic chain of records followed by read-only acceptance', () => {
   for (const [template, ids] of [
-    ['feature', ['design', 'implement', 'acceptance', 'review']],
+    ['feature', ['design', 'implement', 'review', 'acceptance']],
     ['fix', ['reproduce', 'fix', 'regression']],
     ['refactor', ['baseline', 'batch-1', 'batch-2', 'full']],
   ]) {
@@ -19,14 +19,21 @@ test('all opt-in templates expand to deterministic, valid, ordered DAGs with dur
     assert.equal(manifest.reviewGate, undefined)
     assert.deepEqual(manifest.tickets.map(t => t.id), ids)
     for (const [i, ticket] of manifest.tickets.entries()) {
-      assert.deepEqual(ticket.depends_on, i > 0 ? [ids[i - 1]] : [])
+      assert.deepEqual(ticket.dependsOn ?? ticket.depends_on, i > 0 ? [ids[i - 1]] : [])
     }
     const normalized = normalizeManifest(manifest)
     assert.deepEqual(normalized.tickets.map(t => t.id), ids)
     for (const [i, ticket] of normalized.tickets.entries()) {
       assert.deepEqual(ticket.dependsOn, i > 0 ? [ids[i - 1]] : [])
       assert.ok(ticket.prompt.includes(args.goal))
-      assert.ok(ticket.prompt.includes('.agent-teams/login-v2/' + ticket.id + '.md'))
+      if (i === ids.length - 1) {
+        assert.equal(manifest.tickets[i].finalVerifier, true)
+        assert.equal(ticket.files, undefined)
+        assert.match(ticket.prompt, /structured verification receipt/)
+        assert.doesNotMatch(ticket.prompt, /Commit a concise stage record/)
+      } else {
+        assert.ok(ticket.prompt.includes('.agent-teams/login-v2/' + ticket.id + '.md'))
+      }
       assert.equal(ticket.agent, undefined)
     }
     if (template === 'refactor') {
@@ -70,8 +77,8 @@ test('template drafts omit max_workers by default while preserving caller-provid
     [
       ['design', []],
       ['implement', ['design']],
-      ['acceptance', ['implement']],
-      ['review', ['acceptance']],
+      ['review', ['implement']],
+      ['acceptance', ['review']],
     ],
   )
 })

@@ -422,7 +422,7 @@ test('overall progress shows one segment and one legend entry per state group', 
     ],
   )
   const legend = text(find(root, (n) => n.props['data-dag-legend'] !== undefined))
-  for (const part of ['进行中 1', '等待 1', '需要处理 0', '已集成 1']) assert.ok(legend.includes(part), legend)
+  for (const part of ['进行中 1', '等待 1', '执行异常 0', '已集成 1']) assert.ok(legend.includes(part), legend)
 })
 
 test('overall progress runs integrated, working, waiting, then needs attention, in bar and legend alike', () => {
@@ -440,7 +440,7 @@ test('overall progress runs integrated, working, waiting, then needs attention, 
   const legend = find(root, (n) => n.props['data-dag-legend'] !== undefined)
   assert.deepEqual(
     legend.children.map((entry) => text(entry)),
-    ['已集成 1', '进行中 1', '等待 1', '需要处理 1'],
+    ['已集成 1', '进行中 1', '等待 1', '执行异常 1'],
   )
 })
 
@@ -504,7 +504,7 @@ test('ticket detail defaults to the most urgent ticket and names its neighbours'
   assert.equal(detail.props['data-dag-detail'], 'B')
   assert.match(text(detail), /上游 A、C/)
   assert.match(text(detail), /无下游工单/)
-  assert.match(text(blocked), /需要处理 1/)
+  assert.match(text(blocked), /执行异常 1/)
 })
 
 test('dispatch recovery details distinguish uncertain activation from a safe replay', () => {
@@ -873,7 +873,7 @@ test('config page lists agent presets with model and effort pickers from the hos
     },
     catalog,
   )
-  const section = find(root, (n) => n.props['aria-label'] === '预设 Agent')
+  const section = find(root, (n) => n.props['aria-label'] === 'Agent 模板列表')
   const select = (label) => find(section, (n) => n.type === 'select' && n.props['aria-label'] === label)
   const model = select('docs 的模型')
   assert.equal(model.props.value, JSON.stringify(['acme', 'deep-2']))
@@ -897,7 +897,7 @@ test('a saved model missing from the catalog stays selectable and is flagged', (
 test('without saved presets the config page starts from the built-in presets', async () => {
   const { builtinAgents } = await import('../src/agents.mjs')
   const root = editorFor({}, { providers: [], failures: [] })
-  const section = find(root, (n) => n.props['aria-label'] === '预设 Agent')
+  const section = find(root, (n) => n.props['aria-label'] === 'Agent 模板列表')
   const values = (label) =>
     findAll(section, (n) => n.props['aria-label'] === label).map((n) => n.props.value)
   assert.deepEqual(values('Agent ID'), Object.keys(builtinAgents))
@@ -1156,7 +1156,7 @@ test('plan review: named members with their tasks and model, compact task list, 
   assert.match(text(review), /3 名成员 · 5 项任务 · 4 条依赖/)
   for (const step of ['审查计划', '确认模型', '开始执行']) assert.doesNotMatch(text(review), new RegExp(step))
   // The captain is the first row of the member list, without a checkbox or model picker.
-  const block = find(review, (n) => n.props['aria-label'] === '成员与模型')
+  const block = find(review, (n) => n.props['aria-label'] === 'Agent 模板与执行实例')
   assert.equal(findAll(review, (n) => n.props['data-dag-captain'] !== undefined).length, 1)
   const captainRow = find(block, (n) => n.props['data-dag-captain'] !== undefined)
   assert.ok(captainRow, 'the captain row sits in the member list')
@@ -1173,7 +1173,7 @@ test('plan review: named members with their tasks and model, compact task list, 
   assert.equal(ownedCell.props.title, 'A、C、B', 'collapsed rows retain the actual ticket IDs')
   assert.equal(ownedCell.props['aria-expanded'], true)
   assert.doesNotMatch(text(find(members[0], (n) => n.props.className === 'dtd-member-name')), /负责/)
-  assert.match(text(find(block, (n) => n.props.className === 'dtd-member-head')), /成员.*任务与依赖.*模型.*思考强度/)
+  assert.match(text(find(block, (n) => n.props.className === 'dtd-member-head')), /Agent 模板.*Worker 实例（工单）.*模型.*思考强度/)
   assert.doesNotMatch(text(members[0]), /implementer/, 'members show their name, not the preset ID')
   const field = (label) => find(review, (n) => n.props['aria-label'] === label)
   assert.equal(field('实现者 的模型').props['data-dag-model-value'], JSON.stringify(['acme', 'deep-2']))
@@ -2090,7 +2090,7 @@ test('checked members get a header bulk model picker; a member row changes only 
   const host = loadHost([
     ...seeds, new Set(['implementer', 'docs']), 'T', null, null, selected.revision,
     selected.tickets.map((t) => t.id),
-    new Set(['implementer', 'docs']), new Map(), '', // collapsedMembers, ticketRoutes, effortNotice
+    new Set(['implementer', 'docs']), new Map(), '', [], // collapsedMembers, ticketRoutes, effortNotice, clones
     true, ' acme FAST-1 ', false, '', false, '', false, '', true, 'Ｄｅｅｐ 2',
   ])
   const pane = host.renderSlot('sidebar.right.pane.tab', { sessionId: 'session-captain' })
@@ -2491,10 +2491,10 @@ test('the bundle config page is the Agent preset page and no top-level plugins.t
   assert.deepEqual([...host.namespaces], ['dsh-agent-teams'])
   const page = host.renderSlot('plugins.bundle.config', {})
   const input = (label) => find(page, (n) => n.props['aria-label'] === label)
-  assert.equal(input('最大 Agent 数量').props.value, '6')
+  assert.equal(input('每个会话最大并发 Worker 数量').props.value, '6')
   // The global limit stays editable here; plan review no longer has its own.
   host.sets.length = 0
-  input('最大 Agent 数量').props.onChange({ target: { value: '20' } })
+  input('每个会话最大并发 Worker 数量').props.onChange({ target: { value: '20' } })
   const edit = host.sets.find((v) => typeof v === 'function')(null)
   assert.equal(edit.draft.maxWorkers, '20')
   // Saved presets show as a compact list; fields appear only while editing.
@@ -2502,7 +2502,7 @@ test('the bundle config page is the Agent preset page and no top-level plugins.t
   const row = find(page, (n) => n.props['data-dag-preset'] === 'docs')
   assert.match(text(row), /docs/)
   assert.match(text(row), /宿主默认模型/)
-  assert.match(text(row), /同时运行 ≤ 2/)
+  assert.match(text(row), /每会话 ≤ 2 个 Worker/)
   assert.ok(find(row, (n) => n.type === 'button' && text(n) === '编辑'))
   assert.equal(input('验收超时（毫秒）'), undefined)
   assert.equal(find(page, (n) => n.type === 'h3' && text(n) === '验收命令'), undefined)
@@ -2524,9 +2524,9 @@ test('collapsed preset rows summarise model, effort and limit; an expanded row s
   assert.deepEqual(rows.map((r) => r.props['data-dag-preset']), ['docs', 'tests'])
   assert.match(text(rows[0]), /文档/)
   assert.match(text(rows[0]), /Deep 2 · High/)
-  assert.match(text(rows[0]), /不单独限制/)
+  assert.match(text(rows[0]), /仅受会话上限/)
   assert.match(text(rows[1]), /Fast 1/)
-  assert.match(text(rows[1]), /同时运行 ≤ 3/)
+  assert.match(text(rows[1]), /每会话 ≤ 3 个 Worker/)
   assert.equal(find(collapsed, (n) => n.props['aria-label'] === 'docs 的模型'), undefined)
 
   const one = editorFor(value, catalog, new Set([1]))
@@ -2538,9 +2538,9 @@ test('collapsed preset rows summarise model, effort and limit; an expanded row s
 
 test('the full settings form also edits each preset limit', () => {
   const root = editorFor({ agents: { docs: { instructions: 'x', maxConcurrent: 3 } } }, catalog)
-  const field = find(root, (n) => n.props['aria-label'] === 'docs 的同时运行上限')
+  const field = find(root, (n) => n.props['aria-label'] === 'docs 的每个会话该模板最大并发 Worker 数量')
   assert.equal(field.props.value, '3')
-  assert.ok(find(root, (n) => n.props['aria-label'] === '最大并发工单数'))
+  assert.ok(find(root, (n) => n.props['aria-label'] === '每个会话最大并发 Worker 数量'))
 })
 
 // Dashboard hook order: data, selectedKey, error, lastRead.
@@ -3027,7 +3027,7 @@ test('a pending ticket leaves backoff when the page clock is minutes slow', () =
     receivedAt: startedAt,
     clockNow: startedAt,
   }).paint()
-  assert.match(text(retryRow(root)), /可派工/)
+  assert.match(text(retryRow(root)), /待派工/)
   assert.doesNotMatch(text(retryRow(root)), /等待退避重试/)
   assert.doesNotMatch(text(retryRow(root)), /下次可重试/)
 })
@@ -3047,7 +3047,7 @@ test('backoff ends once the local time since the snapshot passes retryAt', () =>
   assert.match(text(retryRow(board.paint())), /等待退避重试/)
   board.clock.now += 16_000
   const later = board.paint()
-  assert.match(text(retryRow(later)), /可派工/)
+  assert.match(text(retryRow(later)), /待派工/)
   assert.doesNotMatch(text(retryRow(later)), /等待退避重试/)
 })
 
@@ -3467,8 +3467,10 @@ test('collaboration shows just the graph until a node is selected, then only one
   const card=find(next,n=>n.props['aria-label']==='成员收发记录')
   assert.match(text(card),/B 向队长.*答复 B/)
   assert.doesNotMatch(text(card),/A 向队长/)
+  // A narrow pane keeps the graph; no member dropdown replaces it.
   const narrow=boardFor(tickets,{...opts,width:280})
-  assert.ok(find(narrow,n=>n.type==='select'&&n.props['aria-label']==='选择成员'))
+  assert.ok(find(narrow,n=>n.props['data-dag-collab-map']===3&&n.props['data-layout']==='grid'))
+  assert.equal(findAll(narrow,n=>n.type==='select'&&n.props['aria-label']==='选择成员').length,0)
   assert.equal(findAll(narrow,n=>n.props['data-dag-agent-history']).length,0)
 })
 
@@ -3605,4 +3607,249 @@ test('plan review shows the same retry button when the model catalog is unavaila
   const before = host.urls.filter((u) => u === 'api/agent-teams.models').length
   retry.props.onClick()
   assert.equal(host.urls.filter((u) => u === 'api/agent-teams.models').length, before + 1)
+})
+
+function renderCandidate(selected) {
+  return loadHost([{ runs: [selected], selected }, selected.key])
+    .renderSlot('sidebar.right.pane.tab', { sessionId: selected.parentId })
+}
+
+test('approval separates referenced commands, verifier slots and manual sign-off from spare check definitions', () => {
+  const selected = { ...reviewRun(), hostMaxWorkers: 2, maxWorkers: 4, reviewGate: true,
+    checks: { spare: [['unused']] } }
+  selected.presets.push({ id: 'verifier', name: '验收员', maxConcurrent: 1 })
+  selected.tickets = selected.tickets.map((t, i) => i < 2 ? t :
+    { ...t, agent: 'verifier', finalVerifier: true, dependsOn: ['C'] })
+  const line = () => text(find(renderCandidate(selected), n => n.props['data-dag-plan-summary'] !== undefined))
+  assert.match(line(), /实现 2 票 → 最终验收 3 人（最多并发 1）｜自动命令 0 条（未配置）｜需人工签收/)
+  assert.doesNotMatch(text(renderCandidate(selected)), /累计回归检查/)
+  selected.presets.at(-1).maxConcurrent = 0
+  selected.checks.unit = [['node', 'tests/a'], ['node', 'tests/b']]
+  for (const t of selected.tickets.slice(0, 2)) t.verify = ['unit']
+  assert.match(line(), /最多并发 2.*自动命令 2 条/)
+  selected.maxWorkers = 1
+  assert.match(line(), /最多并发 1/)
+  selected.tickets = selected.tickets.slice(0, 2)
+  selected.reviewGate = false
+  selected.finalVerification = { state: 'skipped', reason: '用户指定不验收' }
+  assert.match(line(), /跳过独立验收：用户指定不验收.*无需人工签收/)
+})
+
+test('only a whole-run verifier block gets a warning, linked to its candidate, evidence and next action', () => {
+  const tip = 'f'.repeat(40)
+  const product = { id: 'A', status: 'INTEGRATED', dependsOn: [], attempt: 1 }
+  const verifier = { id: 'V', status: 'NEEDS_ATTENTION', finalVerifier: true, dependsOn: ['A'], attempt: 1 }
+  const selected = { ...reviewRun(), mode: 'active', total: 2, tickets: [product, verifier],
+    counts: { INTEGRATED: 1, NEEDS_ATTENTION: 1 }, verifiedSha: tip,
+    runDiagnosis: { kind: 'blocked', roots: [{ id: 'V', status: 'NEEDS_ATTENTION' }] } }
+  const alert = run => find(renderCandidate(run), n => n.props['data-dag-verification-block'])
+  const result = (state, verdict, evidence) => ({
+    state, tipSha: tip, ids: ['V'], receipts: [{ ticketId: 'V', attempt: 1, candidateSha: tip, verdict,
+      results: [{ criterion: '桌面测试', status: verdict, evidence }] }],
+  })
+  selected.finalVerification = result('not_run', 'NOT_RUN', '缺少 Windows 环境')
+  const block = alert(selected)
+  assert.match(text(block), /待验证.*ffffffffffff.*缺少 Windows 环境.*dag_retry/)
+  assert.ok(find(block, n => n.props['aria-label'] === '定位工单 V'))
+  const pane = renderCandidate(selected)
+  assert.equal(find(pane, n => n.props['data-dag-diagnosis']), undefined)
+  assert.equal(find(pane, n => n.props['data-dag-supersede'] !== undefined), undefined)
+  assert.equal(find(pane, n => n.props['data-dag-step'] === 'publish'), undefined)
+  assert.match(text(find(pane, n => n.props['data-dag-receipt'])), /桌面测试：缺少 Windows 环境/)
+  selected.finalVerification = result('failed', 'FAIL', '窗口未显示')
+  assert.match(text(alert(selected)), /最终验收失败.*窗口未显示.*dag_add/)
+  assert.equal(alert({ ...selected, verifiedSha: 'b'.repeat(40) }), undefined)
+  assert.equal(alert({ ...selected, tickets: [...selected.tickets, { ...product, id: 'repair', status: 'PENDING' }] }), undefined)
+  assert.equal(alert({ ...selected, tickets: [...selected.tickets, { ...verifier, id: 'V2', status: 'RUNNING' }] }), undefined)
+  const passed = { ...selected, tickets: [product, { ...verifier, status: 'INTEGRATED' }],
+    complete: true, runDiagnosis: null, counts: { INTEGRATED: 2 }, integrationRef: 'refs/heads/integration/team',
+    finalVerification: result('passed', 'PASS', '已观察到窗口') }
+  assert.equal(alert(passed), undefined)
+  assert.match(text(renderCandidate(passed)), /已集成 1.*已验收 1/)
+  const stale = renderCandidate({ ...passed, complete: false, verifiedSha: 'b'.repeat(40) })
+  assert.doesNotMatch(text(stale), /已验收 1|验收完成|已观察到窗口|git merge/)
+  assert.equal(find(stale, n => n.type === 'progress').props.value, 1)
+  assert.match(text(renderCandidate(passed)), new RegExp('git merge --ff-only ' + tip))
+  assert.doesNotMatch(text(renderCandidate({ ...passed, halted: true })), /git merge|已完成/)
+})
+
+test('replacement receipts count as resolved without claiming cancellation or extra integrated commits', () => {
+  const selected = { ...reviewRun(), mode: 'active', total: 3, complete: true,
+    counts: { CANCELLED: 0, SUPERSEDED: 2, INTEGRATED: 1 },
+    tickets: ['A','B','C'].map(id => ({ id, status: id === 'C' ? 'INTEGRATED' : 'CANCELLED', dependsOn: [] })),
+    supersessions: { A: { replacementId: 'C', reason: '包含 A' }, B: { replacementId: 'C', reason: '包含 B' } } }
+  const root = renderCandidate(selected)
+  assert.match(text(root), /已集成 1.*已替代 2/)
+  assert.doesNotMatch(text(root), /已取消/)
+  assert.equal(find(root, n => n.type === 'progress').props.value, 3)
+  assert.equal(find(root, n => n.props['data-dag-node'] === 'A').props['data-tone'], 'superseded')
+  assert.match(text(root), /替代工单：C · 包含 A/)
+})
+
+// 03-board: the three failure states and the worker's declared outcome.
+const failedReport = (over = {}) => ({ version: 1, runId: 'hello-01', ticketId: 'V', attempt: 1, childId: 'child-v',
+  sourceSha: null, outcome: 'failed', reason: '登录页 500，验收用例 3/5 失败', truncated: false,
+  text: '## 总结\n| 项 | 结果 |\n| --- | --- |\n| 登录 | 失败 |\nDAG-Outcome: failed', structured: null, ...over })
+
+test('rejected, blocked and execution errors each get their own label, colour, glyph and legend entry', () => {
+  const root = boardFor([
+    { id: 'A', status: 'INTEGRATED' },
+    { id: 'V', status: 'REJECTED', attempt: 1 },
+    { id: 'H', status: 'BLOCKED', attempt: 1 },
+    { id: 'X', status: 'NEEDS_ATTENTION', attempt: 1 },
+  ], { listOpen: true })
+  const node = (id) => find(root, (n) => n.props['data-dag-node'] === id)
+  const glyph = (id) => find(node(id), (n) => n.props.className === 'dtd-status')
+  assert.deepEqual(
+    ['V', 'H', 'X'].map((id) => [node(id).props['data-tone'], glyph(id).props['data-dag-glyph']]),
+    [['rejected', 'rejected'], ['held', 'held'], ['blocked', 'blocked']],
+  )
+  assert.equal(new Set(['V', 'H', 'X'].map((id) => find(glyph(id), (n) => n.type === 'path').props.d)).size, 3)
+  const badge = (id) => text(find(find(root, (n) => n.props['data-dag-ticket'] === id), (n) => /dtd-badge/.test(n.props.className ?? '')))
+  assert.deepEqual(['V', 'H', 'X'].map(badge), ['验收未通过', '已受阻', '执行异常'])
+  const legend = find(root, (n) => n.props['data-dag-legend'] !== undefined)
+  assert.deepEqual(legend.children.map((entry) => text(entry)), ['已集成 1', '进行中 0', '等待 0', '验收未通过 1', '已受阻 1', '执行异常 1'])
+  const bar = find(root, (n) => n.props['data-dag-bar'] !== undefined)
+  assert.deepEqual(findAll(bar, (n) => n.props['data-dag-segment'] !== undefined).map((s) => s.props['data-dag-segment']),
+    ['done', 'rejected', 'held', 'blocked'])
+  assert.match(text(root), /运行中 · 有待处理工单/)
+  for (const selector of ['.dtd-badge.rejected', '.dtd-badge.held', '.dtd-status[data-tone=rejected]', '.dtd-status[data-tone=held]'])
+    assert.ok(cssFor(root, selector).length > 0, selector)
+})
+
+test('a failed ticket shows its declared outcome and reason on the row, node and detail, with the full report folded', () => {
+  const root = boardFor([
+    { id: 'A', status: 'INTEGRATED' },
+    { id: 'V', title: '验收', agent: 'verifier', status: 'REJECTED', attempt: 1, childId: 'child-v', dependsOn: ['A'],
+      message: 'Worker declared failed', workerOutcome: 'failed', workerReport: failedReport() },
+  ], { listOpen: true })
+  const row = find(root, (n) => n.props['data-dag-ticket'] === 'V')
+  const note = find(row, (n) => n.props['data-dag-outcome'] === 'failed')
+  assert.equal(note.props.className, 'dtd-alert')
+  assert.equal(text(note), '成员声明：验收未通过 (failed) · 原因：登录页 500，验收用例 3/5 失败')
+  const full = find(row, (n) => n.props['data-dag-report-full'] === 'V')
+  assert.equal(full.type, 'details')
+  assert.match(text(full), /完整报告[\s\S]*DAG-Outcome: failed/)
+  const nodeReason = find(root, (n) => n.props['data-dag-node-reason'] === 'V')
+  assert.equal(text(nodeReason), '验收未通过 · 登录页 500，验收用例 3/5 失败')
+  assert.match(find(root, (n) => n.props['data-dag-node'] === 'V').props['aria-label'], /验收未通过.*原因：登录页 500/)
+  const detail = find(root, (n) => n.props['data-dag-detail'] !== undefined)
+  assert.equal(detail.props['data-dag-detail'], 'V', 'a rejected ticket is the most urgent one')
+  assert.match(text(detail), /成员声明：验收未通过 \(failed\) · 原因：登录页 500/)
+  assert.match(text(detail), /本次结束报告 · 第 1 次尝试 · 验收未通过 \(failed\)/)
+  assert.match(text(detail), /提交 未提交/)
+})
+
+test('a blocked ticket without an agent keeps its reason on the node, and an integrated no_changes report reads as a summary', () => {
+  const root = boardFor([
+    { id: 'H', status: 'BLOCKED', attempt: 1, childId: 'c', workerReport: failedReport({ ticketId: 'H', outcome: 'blocked', reason: '缺少测试账号' }) },
+    { id: 'R', status: 'INTEGRATED', attempt: 1, childId: 'r', workerReport: failedReport({ ticketId: 'R', outcome: 'no_changes', reason: null,
+      structured: { summary: '只读核对完成' } }) },
+  ], { listOpen: true })
+  assert.equal(text(find(root, (n) => n.props['data-dag-node-reason'] === 'H')), '缺少测试账号')
+  const rowNote = (id) => find(find(root, (n) => n.props['data-dag-ticket'] === id), (n) => n.props['data-dag-outcome'] !== undefined)
+  assert.equal(text(rowNote('H')), '成员声明：受阻 (blocked) · 原因：缺少测试账号')
+  assert.equal(rowNote('R').props.className, 'dtd-hint')
+  assert.equal(text(rowNote('R')), '成员声明：无需改动 (no_changes) · 摘要：只读核对完成')
+  assert.equal(find(root, (n) => n.props['data-dag-node-reason'] === 'R'), undefined)
+})
+
+test('legacy snapshots without outcomes still render: old reports, plain needs-attention messages and unknown statuses', () => {
+  const legacyReport = { version: 1, runId: 'hello-01', ticketId: 'X', attempt: 1, childId: 'x', sourceSha: 'abc123',
+    text: 'old free-form report', structured: null, truncated: false }
+  const root = boardFor([
+    { id: 'X', agent: 'implementer', status: 'NEEDS_ATTENTION', attempt: 1, childId: 'x', sourceSha: 'abc123',
+      message: 'Ticket must have a clean worktree and a new commit', workerReport: legacyReport },
+    { id: 'O', status: 'SOMETHING_OLD', attempt: 1 },
+  ], { listOpen: true })
+  const row = find(root, (n) => n.props['data-dag-ticket'] === 'X')
+  assert.match(text(row), /执行异常/)
+  assert.match(text(row), /Ticket must have a clean worktree and a new commit/)
+  assert.equal(find(row, (n) => n.props['data-dag-outcome'] !== undefined), undefined, 'no declaration, no outcome line')
+  assert.equal(text(find(root, (n) => n.props['data-dag-node-reason'] === 'X')),
+    '执行异常 · Ticket must have a clean worktree and a new commit')
+  assert.match(text(find(root, (n) => n.props['data-dag-detail'] !== undefined)), /本次提交报告 · 第 1 次尝试[\s\S]*提交 abc123/)
+  assert.match(text(find(root, (n) => n.props['data-dag-ticket'] === 'O')), /SOMETHING_OLD/)
+})
+
+// 04-plan-review-and-board-ui: dynamic read-only preview and REJECTED/BLOCKED supersession.
+function readOnlyPlan() {
+  const presets = ['reviewer', 'auditor', 'explorer', 'implementer'].map((id) =>
+    ({ id, name: id, description: '', provider: 'acme', model: 'deep-2', reasoningEffort: '' }))
+  const ticket = (id, agent, over = {}) => ({ id, title: id, status: 'PENDING', dependsOn: [], attempt: 0, agent,
+    route: { provider: 'acme', model: 'deep-2', reasoningEffort: '' }, ...over })
+  return { ...reviewRun(), presets, total: 5, counts: { PENDING: 5 }, tickets: [
+    ticket('R', 'reviewer'),
+    ticket('Q', 'auditor', { kind: 'audit', kindInferred: true, produces: ['report.md'] }),
+    ticket('X', 'explorer', { kind: 'explore' }),
+    ticket('I', 'implementer', { kind: 'review', kindInferred: false }),
+    ticket('F', 'reviewer', { files: ['src/a.mjs'] }),
+  ] }
+}
+function renderPlan(selected, owners = null, clones = []) {
+  const host = loadHost([{ runs: [selected], selected }, selected.key, '', null, owners, null, catalog, false, '', false,
+    new Set(), null, null, null, selected.revision, selected.tickets.map((t) => t.id), new Set(), new Map(), '', clones])
+  return host.renderSlot('sidebar.right.pane.tab', { sessionId: 'session-captain' })
+}
+const kindBadge = (pane, id) => {
+  const meta = find(find(pane, (n) => n.props['data-dag-ticket-route'] === id), (n) => n.props.className === 'dtd-ticket-meta')
+  const pill = find(meta, (n) => n.props['data-dag-kind'] !== undefined)
+  return pill && [pill.props['data-dag-kind'], text(pill)]
+}
+
+test('plan review previews inferred read-only kinds and follows owner changes; an explicit kind stays', () => {
+  const selected = readOnlyPlan()
+  const pane = renderPlan(selected)
+  assert.deepEqual(kindBadge(pane, 'R'), ['review', '审查'], 'an omitted kind is inferred from the reviewer owner')
+  assert.deepEqual(kindBadge(pane, 'Q'), ['audit', '审计'], 'kindInferred ignores the synthesized report.md')
+  assert.deepEqual(kindBadge(pane, 'X'), ['explore', '探索'])
+  assert.deepEqual(kindBadge(pane, 'I'), ['review', '审查'], 'an explicit kind on a coding preset is kept')
+  assert.equal(kindBadge(pane, 'F'), undefined, 'declared files keep a reviewer ticket in a worktree')
+
+  const moved = renderPlan(selected, { R: 'implementer', Q: 'explorer', X: 'implementer', I: 'auditor', F: 'auditor' })
+  assert.equal(kindBadge(moved, 'R'), undefined, 'moving an inferred ticket to a coding owner drops the badge')
+  assert.deepEqual(kindBadge(moved, 'Q'), ['explore', '探索'], 'an inferred kind follows the new owner')
+  assert.deepEqual(kindBadge(moved, 'X'), ['explore', '探索'], 'an explicit kind never follows the owner')
+  assert.deepEqual(kindBadge(moved, 'I'), ['review', '审查'])
+  assert.equal(kindBadge(moved, 'F'), undefined)
+  assert.equal(kindBadge(renderPlan(selected, { R: '' }), 'R'), undefined, 'the default member is not read-only')
+})
+
+test('the parallel-model notice follows the effective read-only kind of the selected owner', () => {
+  const selected = readOnlyPlan()
+  const clones = [{ id: 'R-m2', cloneOf: 'R', provider: 'acme', model: 'fast-1', reasoningEffort: '' }]
+  const notice = (pane) => text(find(pane, (n) => n.props['data-dag-clone-notice'] === 'R'))
+  assert.match(notice(renderPlan(selected, null, clones)), /^审查工单：各模型独立出具报告/)
+  assert.match(notice(renderPlan(selected, { R: 'implementer' }, clones)), /^这是会修改代码的工单/)
+  assert.match(notice(renderPlan(selected, { R: 'explorer' }, clones)), /^探索工单：/)
+})
+
+test('rejected and blocked leaf tickets can be superseded like execution errors; tickets with dependents cannot', () => {
+  const tip = 'c'.repeat(40)
+  const tickets = [
+    { id: 'A', title: '旧验收', status: 'REJECTED', dependsOn: [], attempt: 1 },
+    { id: 'B', title: '旧受阻', status: 'BLOCKED', dependsOn: [], attempt: 2 },
+    { id: 'N', title: '旧异常', status: 'NEEDS_ATTENTION', dependsOn: [], attempt: 1 },
+    { id: 'P', title: '有下游', status: 'BLOCKED', dependsOn: [], attempt: 1 },
+    { id: 'Z', title: '未开始', status: 'REJECTED', dependsOn: [], attempt: 0 },
+    { id: 'C', title: '复测', status: 'INTEGRATED', dependsOn: [], attempt: 1, landedSha: 'd'.repeat(40) },
+    { id: 'E', title: '等 P', status: 'PENDING', dependsOn: ['P'], attempt: 0 },
+  ]
+  const selected = { ...reviewRun(), mode: 'active', total: tickets.length, tickets, verifiedSha: tip,
+    counts: { REJECTED: 2, BLOCKED: 2, NEEDS_ATTENTION: 1, INTEGRATED: 1, PENDING: 1 } }
+  const card = find(renderCandidate(selected), (n) => n.props['data-dag-supersede'] !== undefined)
+  assert.ok(card, 'the supersede entry is shown')
+  assert.match(text(card), /用已集成工单替代旧失败工单/)
+  const oldSelect = find(card, (n) => n.props['aria-label'] === '旧失败工单')
+  const choices = findAll(oldSelect, (n) => n.type === 'option').map((n) => n.props.value).filter(Boolean)
+  assert.deepEqual(choices, ['A', 'B', 'N'])
+
+  const onlyRejected = { ...selected, tickets: [tickets[0], tickets[5]] }
+  const rejectedCard = find(renderCandidate(onlyRejected), (n) => n.props['data-dag-supersede'] !== undefined)
+  assert.ok(rejectedCard, 'a REJECTED leaf alone opens the entry')
+  const onlyBlocked = { ...selected, tickets: [tickets[1], tickets[5]] }
+  assert.ok(find(renderCandidate(onlyBlocked), (n) => n.props['data-dag-supersede'] !== undefined),
+    'a BLOCKED leaf alone opens the entry')
+  const withDependent = { ...selected, tickets: [tickets[3], tickets[5], tickets[6]] }
+  assert.equal(find(renderCandidate(withDependent), (n) => n.props['data-dag-supersede'] !== undefined), undefined)
 })

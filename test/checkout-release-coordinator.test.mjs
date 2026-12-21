@@ -292,3 +292,59 @@ test('dag_cleanup drops orphan pins whose commit is integrated, keeps the rest, 
     await co.close()
   }
 })
+
+for (const mode of ['end', 'worker', 'each', 'train']) {
+  test(mode + ': a check may not pass on a modified copy or restore it in a later command', { timeout: limit(90000) }, async (t) => {
+    const cwd = await repo(t)
+    const co = new Coordinator({
+      integrationMode: mode,
+      checks: {
+        fast: [script('process.exit(0)')],
+        format: [
+          script("fs.writeFileSync('A.txt', 'a')"),
+          script("if(fs.readFileSync('A.txt','utf8') !== 'a') process.exit(1); fs.writeFileSync('A.txt', 'A')"),
+        ],
+      },
+      checkMeta: { fast: { files: ['**'], fast: true }, format: { files: ['**'] } },
+      launch: async (job) => ({ dispose: async () => {}, result: commit(job).then(() => ({ ok: true })) }),
+    })
+    t.after(() => co.close())
+    const q = { cwd, parentId: 'captain', runId: 'modified-' + mode }
+    await co.start({ ...q, manifest: { spec_id: 'modified', tickets: [{ id: 'A', title: 'A', verify: ['fast', 'format'] }] } })
+    const [run] = co.runs.values()
+    const status = await until(async () => {
+      const s = await co.status(q)
+      return (s.complete || s.diagnostic || s.counts.NEEDS_ATTENTION) && !run.integration && !run.verifying.size && s
+    }, 'integrity verdict')
+    assert.equal(status.complete, false)
+    assert.match(status.diagnostic ?? status.tickets[0].message, /HEAD, index or tracked files changed/)
+    const events = run.db.events()
+    assert.equal(events.some((e) => ['final_verified', 'run_completed', 'worker_verify_finished', 'check_requeued'].includes(e.type)), false)
+    assert.equal(events.find((e) => e.type === 'check_finished' && e.details.checkId === 'format').details.ok, false)
+    const kept = events.find((e) => e.type === 'checkout_release_kept')
+    assert.equal(await readFile(join(kept.details.path, 'A.txt'), 'utf8'), 'a')
+    if (mode === 'end') assert.equal(await git(cwd, 'show', 'integration/' + q.runId + ':A.txt'), 'A')
+    else assert.equal(await git(cwd, 'rev-parse', 'integration/' + q.runId), await git(cwd, 'rev-parse', 'main'))
+  })
+}
+
+test('untracked check logs retain the checkout but do not invalidate the checked revision', { timeout: limit(90000) }, async (t) => {
+  const cwd = await repo(t)
+  const co = new Coordinator({
+    integrationMode: 'end',
+    checks: { log: [script("fs.writeFileSync('build.log', 'log')")] },
+    launch: async (job) => ({ dispose: async () => {}, result: commit(job).then(() => ({ ok: true })) }),
+  })
+  t.after(() => co.close())
+  const q = { cwd, parentId: 'captain', runId: 'logs' }
+  await co.start({ ...q, manifest: { spec_id: 'logs', tickets: [{ id: 'A', title: 'A', verify: ['log'] }] } })
+  const [run] = co.runs.values()
+  await until(async () => {
+    const s = await co.status(q)
+    if (s.diagnostic || s.counts.NEEDS_ATTENTION) throw Error(JSON.stringify(s.tickets))
+    return s.complete && !run.integration
+  }, 'completed despite cleanup warning')
+  const kept = run.db.events().filter((e) => e.type === 'checkout_release_kept')
+  assert.deepEqual(kept.map((e) => e.details.kind), ['candidate', 'probe'])
+  for (const e of kept) assert.equal(await readFile(join(e.details.path, 'build.log'), 'utf8'), 'log')
+})

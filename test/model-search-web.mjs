@@ -74,11 +74,18 @@ test('Chrome: search and select models in the staged sidebar', {
   const trigger = ' .dtd-model-trigger'
   const input = ' .dtd-model-popup input'
   const option = ' .dtd-model-option'
-  const scope = '[aria-label="成员与模型"]'
+  const scope = '[aria-label="Agent 模板与执行实例"]'
   await page.waitForSelector(member + trigger)
   const title = (row) => page.$eval(row + trigger, (el) => el.title)
   const options = (row) => page.$$eval(row + option, (els) => els.map((el) => el.dataset.dagModelOption))
   await page.waitForFunction((row) => document.querySelector(row + ' .dtd-model-trigger')?.title === 'Old', {}, member)
+  const summary = await page.$eval('[data-dag-plan-summary]', (el) => ({
+    text: el.textContent, fits: el.scrollWidth <= el.clientWidth + 1,
+  }))
+  assert.match(summary.text, /实现 10 票.*未安排独立验收.*自动命令 0 条.*无需人工签收/)
+  assert.ok(summary.fits, 'the approval summary wraps inside a 355px sidebar')
+  // The sticky action bar may cover the first model row at short viewport heights.
+  await page.$eval(member + trigger, (el) => el.scrollIntoView({ block: 'center' }))
   await page.click(member + trigger)
   assert.equal(await page.$eval(member + input, (el) => el === document.activeElement), true)
   await page.type(member + input, 'zzz')
