@@ -14,6 +14,7 @@ import {
   agentSpec,
   allowsNoChangesCompletion,
   approvedRouteOf,
+  DELIVERY_MODES,
   effectiveWorkerLimit,
   END_MODES,
   integrationOf,
@@ -25,6 +26,7 @@ import {
   normalizeManifest,
   OUTCOME_STATUS_MAP,
   parseWorkerOutcome,
+  PR_PROVIDERS,
   READ_ONLY_REPORT_ARTIFACT,
   reconcileInferredKind,
   RETRYABLE_STATUSES,
@@ -32,6 +34,7 @@ import {
   trainSizeOf,
   WORKER_MODES,
 } from './store.mjs'
+import { createDraftPr, mergeFastForward } from './delivery.mjs'
 import { runTiming } from './timing.mjs'
 import { repairAgent } from './agents.mjs'
 import { handoffContext, workerReportView } from './handoffs.mjs'
@@ -200,6 +203,20 @@ function eventText(meta, event, review = '') {
     body = tag + ticketPrefix + event.message
     if (details.reason && !event.message.includes(details.reason)) {
       actionHint = 'Worker 报告摘要: ' + details.reason
+    }
+  } else if (event.type === 'delivery_merged') {
+    body = '已快进合并到 ' + (details.targetBranch || meta.manifest.baseRef) +
+      (details.branchDeleted ? '，并已清理本地集成分支 ' + branch : '')
+  } else if (event.type === 'delivery_pr_created') {
+    const label = details.provider === 'gitlab' ? 'GitLab Draft MR' : 'GitHub Draft PR'
+    body = '已推送并创建 ' + label + (details.url ? '：' + details.url : '（分支 ' + (details.branch || branch) + '）')
+    if (details.fallbackFrom === 'merge-ff' && details.fallbackReason) {
+      actionHint = '快进合并未成功，已自动降级为 Draft PR / MR：' + details.fallbackReason
+    }
+  } else if (event.type === 'delivery_failed') {
+    body = '自动交付未完成：' + (details.error || event.message)
+    if (details.fallbackError) {
+      actionHint = '降级创建 Draft PR / MR 也失败：' + details.fallbackError
     }
   }
   if (event.type === 'run_completed' && !event.details.key && !meta.manifest.finalVerification) {
@@ -561,6 +578,8 @@ export class Coordinator {
     maxAutoRetries = 2,
     maxConflictRetries = 2,
     trackerWriteback = 'off',
+    onCompleteDelivery = 'manual',
+    prProvider = 'auto',
     reviewOnComplete = false,
     integrationMode = 'each',
     selectChecksByFiles = false,
@@ -569,6 +588,7 @@ export class Coordinator {
     trainSize = 4,
     validateRoutes,
     writeback,
+    deliverer = { mergeFastForward, createDraftPr },
   } = {}) {
     requireValue(typeof launch === 'function', 'A subagent launch adapter is required')
     requireValue(
@@ -579,6 +599,8 @@ export class Coordinator {
     for (const value of [workerTimeoutMs, workerIdleTimeoutMs, workerStopTimeoutMs])
       requireValue(Number.isInteger(value) && value >= 0 && value <= 2_147_483_647, 'Invalid worker timeout')
     requireValue(workerStopTimeoutMs > 0, 'Worker stop timeout must be positive')
+    requireValue(DELIVERY_MODES.includes(onCompleteDelivery), 'Invalid onCompleteDelivery: ' + onCompleteDelivery)
+    requireValue(PR_PROVIDERS.includes(prProvider), 'Invalid prProvider: ' + prProvider)
     Object.assign(this, {
       launch,
       notify,
@@ -601,6 +623,8 @@ export class Coordinator {
       maxAutoRetries,
       maxConflictRetries,
       trackerWriteback,
+      onCompleteDelivery,
+      prProvider,
       reviewOnComplete,
       integrationMode,
       selectChecksByFiles,
@@ -609,6 +633,7 @@ export class Coordinator {
       trainSize,
       validateRoutes,
       writeback,
+      deliverer,
     })
     this.runs = new Map()
     this.opening = new Map()
@@ -736,6 +761,8 @@ export class Coordinator {
     workerIdleTimeoutMs = this.workerIdleTimeoutMs,
     finalVerifyNoticeDelayMs = this.finalVerifyNoticeDelayMs,
     trackerWriteback = this.trackerWriteback,
+    onCompleteDelivery = this.onCompleteDelivery,
+    prProvider = this.prProvider,
     reviewOnComplete = this.reviewOnComplete,
     integrationMode = this.integrationMode,
     selectChecksByFiles = this.selectChecksByFiles,
@@ -755,6 +782,8 @@ export class Coordinator {
     for (const value of [workerTimeoutMs, workerIdleTimeoutMs])
       requireValue(Number.isInteger(value) && value >= 0 && value <= 2_147_483_647, 'Invalid worker timeout')
     requireValue(Number.isInteger(maxAppendedTickets) && maxAppendedTickets >= 0, 'Invalid maxAppendedTickets')
+    requireValue(DELIVERY_MODES.includes(onCompleteDelivery), 'Invalid onCompleteDelivery: ' + onCompleteDelivery)
+    requireValue(PR_PROVIDERS.includes(prProvider), 'Invalid prProvider: ' + prProvider)
     // Already-open runs retain their immutable verification command and agent
     // preset snapshots, and the integration settings frozen in their manifest.
     // A running worker or a verification process keeps its handle.
@@ -770,6 +799,8 @@ export class Coordinator {
       workerIdleTimeoutMs,
       finalVerifyNoticeDelayMs,
       trackerWriteback,
+      onCompleteDelivery,
+      prProvider,
       reviewOnComplete,
       integrationMode,
       selectChecksByFiles,
@@ -794,6 +825,8 @@ export class Coordinator {
       checkMeta: this.checkMeta,
       maxFinalRepairs: this.maxFinalRepairs,
       trainSize: this.trainSize,
+      onCompleteDelivery: this.onCompleteDelivery,
+      prProvider: this.prProvider,
     }
     const agents = this.agents
     const normalize = (raw) => normalizeManifest(raw, checks, agents, defaults)
@@ -921,6 +954,8 @@ export class Coordinator {
         work: new Map(),
         integration: null,
         cleaningTicket: null,
+        delivering: null,
+        deliveryPromise: null,
         // Worker-side checks in flight, by ticket ID; at most this._effectiveLimit(run) of them.
         verifying: new Map(),
         notifier: null,
@@ -1057,7 +1092,7 @@ export class Coordinator {
     return hash(JSON.stringify([
       [...run.work].map(([id, job]) => [id, job.phase]),
       [...run.verifying].map(([id, job]) => [id, job.phase]),
-      run.integration?.phase ?? null, run.cleaningTicket, run.haltError,
+      run.integration?.phase ?? null, run.cleaningTicket, run.delivering, run.haltError,
       this._concurrencySnapshot(run),
     ]))
   }
@@ -1263,8 +1298,21 @@ export class Coordinator {
     )
   }
   async _trustedTip(run) {
-    const m = run.db.meta(),
-      actual = await git.resolveRef(m.repo, m.ref)
+    const m = run.db.meta()
+    if (!(await git.localRefExists(m.repo, m.ref))) {
+      const delivery = run.db.deliveryState(m.tipSha)
+      if (delivery?.status === 'merged' && delivery.branchDeleted) {
+        const targetRef = await git.resolveBaseBranchRef(m.repo, m.manifest.baseRef)
+        if (
+          targetRef &&
+          (await git.localRefExists(m.repo, targetRef)) &&
+          (await git.isAncestor(m.repo, m.tipSha, await git.resolveRef(m.repo, targetRef)))
+        ) {
+          return m.tipSha
+        }
+      }
+    }
+    const actual = await git.resolveRef(m.repo, m.ref)
     requireValue(
       actual === m.tipSha,
       'Integration ref changed outside the verified ledger. Inspect ' +
@@ -1536,6 +1584,13 @@ export class Coordinator {
       // A merge train while it runs: { size, stage, checkId, index, total, step? }.
       trainPhase: run.integration?.train ? { size: run.integration.size, ...run.integration.phase } : null,
       integrationRef: m.ref,
+      baseRef: m.manifest.baseRef,
+      hasChanges: m.tipSha !== m.baseSha,
+      deliveryConfig: run.db.deliveryConfig(),
+      delivery: run.db.deliveryState(m.tipSha),
+      deliveryPending: m.mode !== 'cancelled' && (run.delivering !== null ||
+        (!this.stopping && complete && this._deliveryDue(run, tickets))),
+      ...(run.delivering ? { delivering: { action: run.delivering.action, startedAt: run.delivering.startedAt } } : {}),
       verifiedSha: m.tipSha,
       ...(supersessions.size ? { supersessions: Object.fromEntries(supersessions) } : {}),
       // The opaque version of the plan the review is showing. Sending it back
@@ -1960,7 +2015,12 @@ export class Coordinator {
   async add(q) {
     const run = await this._open(q)
     await serial(run, () => {
-      requireValue(run.db.meta().mode !== 'cancelled', 'A cancelled run cannot take more tickets; start a new run')
+      const m = run.db.meta()
+      requireValue(m.mode !== 'cancelled', 'A cancelled run cannot take more tickets; start a new run')
+      requireValue(
+        run.db.deliveryState(m.tipSha)?.status !== 'merged',
+        'This run has already been merged into ' + m.manifest.baseRef + '; start a new run for follow-up work',
+      )
       this._checkLedger(run)
       // Frozen commands win over the current settings for check IDs the run already uses.
       // A batch may reuse the manifest's own checks but cannot bring new commands:
@@ -2057,12 +2117,15 @@ export class Coordinator {
       else {
         run.cleaningTicket = t.id
         try {
+          const mergedDelivery = run.db.deliveryState(m.tipSha)?.status === 'merged'
+          const mergedInto = mergedDelivery ? await git.resolveBaseBranchRef(m.repo, m.manifest.baseRef) : null
           result = await git.cleanupWorktree(m.repo, {
             path: t.path,
             branch: t.branch,
             target: m.ref,
             baseRef: m.manifest.baseRef,
             root: run.root,
+            ...(mergedInto ? { mergedInto } : {}),
           })
         } catch (err) {
           result = { status: 'skipped', reason: 'refused: ' + message(err) }
@@ -2076,6 +2139,260 @@ export class Coordinator {
     // Leftover probes and candidates, whatever the tickets did; results stay per ticket.
     results.leftovers = await this._sweepCheckouts(run)
     return results
+  }
+
+  // Due once every ticket is integrated, completion notice reached the captain,
+  // auto-cleanup (if enabled) finished, review gates are settled, and delivery
+  // has not yet run for this verified tipSha.
+  _deliveryDue(run, rows) {
+    if (this.stopping || run.haltError || run.delivering || !rows.length || !run.db.complete()) return false
+    if (run.db.pendingNotifications().length) return false
+    if (this._cleanupDue(run, rows)) return false
+    const config = run.db.deliveryConfig()
+    if (config.mode === 'manual') return false
+    const m = run.db.meta()
+    if (run.db.deliveryState(m.tipSha)) return false
+    const review = run.db.reviewStatus()
+    if (m.manifest.reviewGate && review?.state !== 'approved') return false
+    const events = run.db.events()
+    if (this.reviewOnComplete && !m.manifest.reviewGate) {
+      const completedCount = events.filter((e) => e.type === 'run_completed').length
+      if (completedCount < 2) return false
+    }
+    return events.some(
+      (e) =>
+        e.type === 'run_completed' &&
+        e.details?.landedSha === m.tipSha &&
+        (!e.details.key || e.details.key === run.db.candidateKey()) &&
+        (!review || e.details?.reviewKey === review.key),
+    )
+  }
+
+  // Must be called inside serial(run). Validates preconditions, cleans up integrated
+  // ticket worktrees if needed before deleting integration/<runId>, and claims run.delivering.
+  async _prepareDelivery(run, { action, automatic, expectedTipSha }) {
+    requireValue(action === 'merge-ff' || action === 'pr', 'Invalid delivery action: ' + action)
+    this._checkLedger(run)
+    this._checkPolicy(run)
+    const m = run.db.meta()
+    requireValue(m.mode === 'active' && !run.haltError, 'Run is not active')
+    requireValue(run.db.complete(), 'Run is not complete yet')
+    requireValue(!run.delivering, 'Delivery is already in progress for this run')
+    if (expectedTipSha) {
+      requireValue(m.tipSha === expectedTipSha, 'Integrated candidate changed; refresh before delivering')
+    }
+    await this._trustedTip(run)
+    const config = run.db.deliveryConfig()
+    const tickets = run.db.tickets()
+    if (m.tipSha === m.baseSha) {
+      if (automatic) {
+        run.db.recordDelivery(
+          'skipped',
+          'No commits ahead of ' + m.manifest.baseRef + '; delivery skipped',
+          { tipSha: m.tipSha, baseRef: m.manifest.baseRef, mode: action, automatic: true, reason: 'no commits ahead of base' },
+          false,
+        )
+        return null
+      }
+      throw new Error('当前集成分支与基线提交相同，没有需要合并或创建 PR 的新提交')
+    }
+    if (action === 'merge-ff' && run.db.deliveryState(m.tipSha)?.status === 'merged') {
+      return null
+    }
+    // Clean up ticket worktrees while integration/<runId> still exists.
+    if (action === 'merge-ff' && this.autoCleanup && tickets.some(needsCleanup)) {
+      await this._cleanup(run, false)
+    }
+    run.delivering = { action, automatic, startedAt: Date.now() }
+    return { m, config, tickets }
+  }
+
+  // Runs outside serial(run) so network/git delivery never blocks reads or deadlocks _pump.
+  async _executeDelivery(run, { action, automatic, m, config, tickets }) {
+    const effectiveProvider = config.prProvider !== 'auto' ? config.prProvider : this.prProvider
+    const prArgs = {
+      targetRef: m.ref,
+      baseRef: m.manifest.baseRef,
+      tipSha: m.tipSha,
+      runId: m.runId,
+      specId: m.manifest.specId,
+      tickets,
+      prProvider: effectiveProvider,
+    }
+    let outcome = null
+    let manualError = null
+    try {
+      if (action === 'merge-ff') {
+        const mergeRes = await this.deliverer.mergeFastForward(m.repo, {
+          targetRef: m.ref,
+          baseRef: m.manifest.baseRef,
+          tipSha: m.tipSha,
+          deleteIntegrationBranch: true,
+        })
+        if (mergeRes?.ok) {
+          outcome = {
+            status: 'merged',
+            message:
+              'Merged ' +
+              m.ref.replace(/^refs\/heads\//, '') +
+              ' into ' +
+              mergeRes.targetBranch +
+              (mergeRes.branchDeleted ? ' and deleted integration branch' : ''),
+            details: {
+              tipSha: m.tipSha,
+              baseRef: m.manifest.baseRef,
+              targetBranch: mergeRes.targetBranch,
+              branchDeleted: Boolean(mergeRes.branchDeleted),
+              ...(mergeRes.branchDeleteSkippedReason && { branchDeleteSkippedReason: mergeRes.branchDeleteSkippedReason }),
+              alreadyMerged: Boolean(mergeRes.alreadyMerged),
+              automatic,
+            },
+          }
+        } else if (automatic && mergeRes?.fallbackEligible !== false) {
+          const fallbackReason = mergeRes?.reason || '无法快进合并'
+          const prRes = await this.deliverer.createDraftPr(m.repo, prArgs)
+          if (prRes?.ok) {
+            outcome = {
+              status: 'pr_created',
+              message:
+                'Fast-forward merge fell back to Draft ' +
+                (prRes.provider === 'gitlab' ? 'MR' : 'PR') +
+                (prRes.url ? ': ' + prRes.url : ''),
+              details: {
+                tipSha: m.tipSha,
+                baseRef: prRes.targetBranch || m.manifest.baseRef,
+                branch: prRes.branch || m.ref.replace(/^refs\/heads\//, ''),
+                remote: prRes.remote || 'origin',
+                provider: prRes.provider,
+                url: prRes.url ?? null,
+                number: prRes.number ?? null,
+                draft: prRes.draft !== false,
+                reused: Boolean(prRes.reused),
+                automatic,
+                fallbackFrom: 'merge-ff',
+                fallbackReason,
+              },
+            }
+          } else {
+            outcome = {
+              status: 'failed',
+              message: 'Fast-forward merge and Draft PR fallback both failed',
+              details: {
+                tipSha: m.tipSha,
+                baseRef: m.manifest.baseRef,
+                action,
+                automatic,
+                error: fallbackReason,
+                fallbackAttempted: true,
+                fallbackError: prRes?.error || '创建 Draft PR / MR 失败',
+              },
+            }
+          }
+        } else {
+          const reason = mergeRes?.reason || '无法快进合并'
+          outcome = {
+            status: 'failed',
+            message: 'Fast-forward merge failed: ' + reason,
+            details: {
+              tipSha: m.tipSha,
+              baseRef: m.manifest.baseRef,
+              action,
+              automatic,
+              error: reason,
+            },
+          }
+          if (!automatic) manualError = new Error(reason)
+        }
+      } else {
+        const prRes = await this.deliverer.createDraftPr(m.repo, prArgs)
+        if (prRes?.ok) {
+          outcome = {
+            status: 'pr_created',
+            message:
+              'Created Draft ' +
+              (prRes.provider === 'gitlab' ? 'MR' : 'PR') +
+              (prRes.url ? ': ' + prRes.url : ''),
+            details: {
+              tipSha: m.tipSha,
+              baseRef: prRes.targetBranch || m.manifest.baseRef,
+              branch: prRes.branch || m.ref.replace(/^refs\/heads\//, ''),
+              remote: prRes.remote || 'origin',
+              provider: prRes.provider,
+              url: prRes.url ?? null,
+              number: prRes.number ?? null,
+              draft: prRes.draft !== false,
+              reused: Boolean(prRes.reused),
+              automatic,
+            },
+          }
+        } else {
+          const errMsg = prRes?.error || '创建 Draft PR / MR 失败'
+          outcome = {
+            status: 'failed',
+            message: 'Draft PR / MR creation failed: ' + errMsg,
+            details: {
+              tipSha: m.tipSha,
+              baseRef: m.manifest.baseRef,
+              action,
+              automatic,
+              error: errMsg,
+            },
+          }
+          if (!automatic) manualError = new Error(errMsg)
+        }
+      }
+    } catch (err) {
+      const errMsg = message(err) || '交付执行失败'
+      outcome = {
+        status: 'failed',
+        message: 'Delivery failed: ' + errMsg,
+        details: {
+          tipSha: m.tipSha,
+          baseRef: m.manifest.baseRef,
+          action,
+          automatic,
+          error: errMsg,
+        },
+      }
+      if (!automatic) manualError = new Error(errMsg)
+    } finally {
+      await serial(run, () => {
+        run.delivering = null
+        run.deliveryPromise = null
+        if (outcome && !run.closed && !run.haltError && run.db.meta()?.tipSha === m.tipSha) {
+          run.db.recordDelivery(outcome.status, outcome.message, outcome.details, automatic)
+          if (automatic) this._drainOutbox(run)
+        }
+      })
+    }
+    if (manualError) throw manualError
+  }
+
+  // Called inside _pump (already inside serial(run)). Claims delivery synchronously
+  // and runs git/network work outside serial(run).
+  async _startAutoDelivery(run) {
+    const action = run.db.deliveryConfig().mode
+    if (action === 'manual') return
+    const prepared = await this._prepareDelivery(run, { action, automatic: true })
+    if (!prepared) return
+    const task = this._executeDelivery(run, { action, automatic: true, ...prepared })
+      .catch(() => {})
+      .finally(() => {
+        if (!this.stopping && !run.closed) this._wake(run)
+      })
+    run.deliveryPromise = task
+  }
+
+  /** Owner-only dashboard action: manually merge (ff-only + delete branch) or push & create Draft PR/MR. */
+  async deliver(file, action, { tipSha } = {}) {
+    const run = this.runs.get(file)
+    requireValue(run, 'Open the captain conversation of this run first')
+    const prepared = await serial(run, () => this._prepareDelivery(run, { action, automatic: false, expectedTipSha: tipSha }))
+    if (!prepared) return this._snapshot(run)
+    const task = this._executeDelivery(run, { action, automatic: false, ...prepared })
+    run.deliveryPromise = task
+    await task
+    return this._snapshot(run)
   }
 
   /**
@@ -2094,9 +2411,12 @@ export class Coordinator {
    * @param options.revision - the opaque plan revision the board showed the user.
    * @returns the run snapshot after approval.
    */
-  async approve(file, choices, { maxWorkers, revision, memberDefaults } = {}) {
+  async approve(file, choices, { maxWorkers, deliveryMode, revision, memberDefaults } = {}) {
     const run = this.runs.get(file)
     requireValue(run, 'Open the captain conversation of this run first')
+    if (deliveryMode !== undefined) {
+      requireValue(DELIVERY_MODES.includes(deliveryMode), 'Invalid deliveryMode: ' + deliveryMode)
+    }
     await serial(run, async () => {
       const m = run.db.meta()
       requireValue(m.mode === 'staged', 'This run is not waiting for approval')
@@ -2228,7 +2548,7 @@ export class Coordinator {
       if (this.validateRoutes) await this.validateRoutes([
         ...tickets, ...defaults.map((m) => ({ id: '成员默认 ' + (m.agent || '默认成员'), agentSpec: m.agentSpec })),
       ])
-      requireValue(run.db.approve(tickets, { maxWorkers, memberDefaults: defaults }), 'This run is not waiting for approval')
+      requireValue(run.db.approve(tickets, { maxWorkers, deliveryMode, memberDefaults: defaults }), 'This run is not waiting for approval')
       run.limit = run.db.workerLimit()
       const after = ledgerDigest(run.db)
       run.trust = { ...run.trust, mode: after.mode, approval: after.approval, approved: true }
@@ -2493,6 +2813,13 @@ export class Coordinator {
     }
     if (this._cleanupDue(run, rows)) {
       await this._cleanup(run, false)
+      if (this._deliveryDue(run, run.db.tickets())) {
+        await this._startAutoDelivery(run)
+      }
+      return
+    }
+    if (this._deliveryDue(run, rows)) {
+      await this._startAutoDelivery(run)
       return
     }
     // Worker modes: the lane only takes a submission whose own commit passed its
@@ -3900,7 +4227,7 @@ export class Coordinator {
         await Promise.allSettled(
           [...r.work.values(), ...r.verifying.values()]
             .map((j) => j.promise)
-            .concat([r.integration?.promise, r.notifier, r.writebacks]),
+            .concat([r.integration?.promise, r.notifier, r.writebacks, r.deliveryPromise]),
         )
         await r.serial
       } catch (err) {

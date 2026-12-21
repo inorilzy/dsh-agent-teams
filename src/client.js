@@ -441,7 +441,28 @@ window.__ModuleLoader__.load({
 .dtd-panel .dtd-preset select,.dtd-panel .dtd-rule .dtd-model-trigger {min-height:2.7em}
 .dtd-rule .dtd-model-popup {inset-inline-start:0;inset-inline-end:auto;width:100%;z-index:20}
 .dtd-fallback-row .dtd-model-search {position:static}
+.dtd-delivery {display:grid;gap:.45rem;padding:.55rem .65rem;border:1px solid var(--border,rgba(127,127,127,.26));border-radius:.45rem;background:rgba(127,127,127,.05)}
+.dtd-delivery-head {display:flex;align-items:center;justify-content:space-between;gap:.4rem;font-size:.82rem}
+.dtd-delivery-head strong {min-width:0;overflow-wrap:anywhere}
+.dtd-delivery-head .dtd-pill {white-space:nowrap;flex-shrink:0}
+.dtd-delivery code {overflow-wrap:anywhere;font-size:.78rem}
+.dtd-delivery-actions {display:flex;gap:.4rem;flex-wrap:wrap;align-items:center}
+.dtd-delivery-actions button {padding:.3rem .62rem;font-size:.8rem}
+.dtd-delivery-link {color:var(--accent,#0b5fff);text-decoration:underline;word-break:break-all;font-size:.82rem}
+.dtd-plan-delivery {display:grid;gap:.35rem}
+.dtd-plan-delivery select {width:100%;max-width:100%}
 `
+
+    const deliveryModes = [
+      ['manual', '仅保留集成分支（手动交付）'],
+      ['pr', '自动推送并创建 Draft PR / MR'],
+      ['merge-ff', '尝试快进合并并清理分支（失败自动建 Draft PR / MR）'],
+    ]
+    const prProviders = [
+      ['auto', '自动识别（GitHub 用 gh，GitLab / 局域网用纯 git）'],
+      ['github', 'GitHub（使用 gh CLI）'],
+      ['gitlab', 'GitLab（纯 git push options，无需额外 CLI）'],
+    ]
 
     function draftFor(value) {
       return {
@@ -449,6 +470,8 @@ window.__ModuleLoader__.load({
         maxConcurrentChecks: String(value.maxConcurrentChecks ?? 4),
         requireApproval: value.requireApproval ?? true,
         trackerWriteback: ['comment', 'close'].includes(value.trackerWriteback) ? value.trackerWriteback : 'off',
+        onCompleteDelivery: deliveryModes.some(([id]) => id === value.onCompleteDelivery) ? value.onCompleteDelivery : 'manual',
+        prProvider: prProviders.some(([id]) => id === value.prProvider) ? value.prProvider : 'auto',
         reviewOnComplete: value.reviewOnComplete === true,
         integrationMode: integrationModes.some(([id]) => id === value.integrationMode) ? value.integrationMode : 'end',
         selectChecksByFiles: value.selectChecksByFiles !== false,
@@ -544,6 +567,12 @@ window.__ModuleLoader__.load({
       }
       if (base.trackerWriteback !== draft.trackerWriteback) {
         changed.push({ op: 'set', path: ['trackerWriteback'], value: draft.trackerWriteback })
+      }
+      if (base.onCompleteDelivery !== draft.onCompleteDelivery) {
+        changed.push({ op: 'set', path: ['onCompleteDelivery'], value: draft.onCompleteDelivery })
+      }
+      if (base.prProvider !== draft.prProvider) {
+        changed.push({ op: 'set', path: ['prProvider'], value: draft.prProvider })
       }
       if (base.reviewOnComplete !== draft.reviewOnComplete) {
         changed.push({ op: 'set', path: ['reviewOnComplete'], value: draft.reviewOnComplete })
@@ -1323,6 +1352,52 @@ window.__ModuleLoader__.load({
             h(
               'label',
               null,
+              h('span', null, '完成后自动交付'),
+              h(
+                'select',
+                {
+                  'aria-label': '完成后自动交付',
+                  value: draft.onCompleteDelivery,
+                  onChange: (e) =>
+                    change((d) => {
+                      d.onCompleteDelivery = e.target.value
+                    }),
+                },
+                ...deliveryModes.map(([id, label]) => h('option', { key: id, value: id }, label)),
+              ),
+              h(
+                'small',
+                null,
+                '整轮工单（含终验与审查）完成后对集成分支的默认动作，在“执行前计划审查”中也可按单次运行覆盖。选“快进合并”会在主工作区干净且可快进时合入基线并删除本地集成分支；若工作区有改动或分支分叉，则自动降级为推送并创建 Draft PR / MR。',
+              ),
+            ),
+          !agentsOnly &&
+            h(
+              'label',
+              null,
+              h('span', null, 'PR / MR 托管平台'),
+              h(
+                'select',
+                {
+                  'aria-label': 'PR / MR 托管平台',
+                  value: draft.prProvider,
+                  onChange: (e) =>
+                    change((d) => {
+                      d.prProvider = e.target.value
+                    }),
+                },
+                ...prProviders.map(([id, label]) => h('option', { key: id, value: id }, label)),
+              ),
+              h(
+                'small',
+                null,
+                '默认按 origin 远端地址自动识别：GitHub（github.com）调用 gh CLI 创建 Draft PR；局域网或自建 GitLab 直接用 git push --push-option=merge_request.* 创建 Draft MR，无需安装额外命令行工具。',
+              ),
+            ),
+          !agentsOnly &&
+            h(
+              'label',
+              null,
               h('span', null, '集成模式'),
               h(
                 'select',
@@ -2025,7 +2100,126 @@ window.__ModuleLoader__.load({
       ].filter(Boolean).join(' · '))
     }
 
-    function RunProgress({ run, openChild, initialTicket, openTicket }) {
+    const safeHttpUrl = (value) => typeof value === 'string' && /^https?:\/\/\S+$/i.test(value) ? value : null
+
+    function deliveryBadgeLabel(run) {
+      if (!run?.complete || isSafetyHalted(run) || run.deliveryUnconfirmed) return null
+      if (run.delivering || run.deliveryPending) return '交付中'
+      const d = run.delivery
+      if (d?.status === 'merged') return '已合并'
+      if (d?.status === 'pr_created') {
+        const tag = d.provider === 'gitlab' ? 'Draft MR' : 'Draft PR'
+        return d.number ? tag + (d.provider === 'gitlab' ? ' !' : ' #') + d.number : tag
+      }
+      if (d?.status === 'failed') return '交付失败'
+      if (d?.status === 'skipped' || run.hasChanges === false) return '无需合并'
+      return '待合并'
+    }
+
+    function DeliveryCard({ run, refresh }) {
+      const [busy, setBusy] = useState('')
+      const [error, setError] = useState('')
+      const inFlight = useRef(false)
+      const branch = run.integrationRef.replace(/^refs\/heads\//, '')
+      const baseRef = run.baseRef || 'main'
+      const d = run.delivery
+      const activeDelivering = Boolean(run.delivering || run.deliveryPending)
+      const validSha = typeof run.verifiedSha === 'string' && /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(run.verifiedSha)
+      const noChanges = run.hasChanges === false || d?.status === 'skipped'
+      const prUrl = safeHttpUrl(d?.url)
+
+      async function trigger(action) {
+        if (inFlight.current || !validSha) return
+        inFlight.current = true
+        setBusy(action)
+        setError('')
+        try {
+          const response = await fetch('api/agent-teams.approve', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'x-dsh-agent-teams': '1' },
+            body: JSON.stringify({ key: run.key, action, tipSha: run.verifiedSha }),
+          })
+          if (!response.ok) {
+            const raw = ((await response.text()) || '').trim()
+            let detail = raw
+            try { detail = JSON.parse(raw).message ?? raw } catch {}
+            if (response.status === 409) refresh?.()
+            throw new Error(detail || 'HTTP ' + response.status)
+          }
+          try {
+            await withFetchTimeout(refresh?.())
+          } catch (err) {
+            setError(refreshFailureMessage(err))
+          }
+        } catch (err) {
+          setError(err.message || '交付失败，请重试。')
+        } finally {
+          inFlight.current = false
+          setBusy('')
+        }
+      }
+
+      const statusLabel = activeDelivering
+        ? (run.delivering?.action === 'pr' ? '正在推送并创建 Draft PR / MR…' : '正在快进合并…')
+        : d?.status === 'merged'
+          ? '已快进合并到 ' + (d.targetBranch || baseRef) + (d.branchDeleted ? '（已清理集成分支）' : '')
+          : d?.status === 'pr_created'
+            ? (d.provider === 'gitlab' ? '已创建 GitLab Draft MR' : '已创建 GitHub Draft PR') +
+              (d.number ? (d.provider === 'gitlab' ? ' !' : ' #') + d.number : '')
+            : d?.status === 'failed'
+              ? '自动交付失败'
+              : noChanges
+                ? '无代码提交，无需合并或创建 PR'
+                : '尚未合并到 ' + baseRef
+      const canAct = run.attached !== false && validSha && !noChanges && d?.status !== 'merged'
+      const disabled = Boolean(busy) || activeDelivering
+
+      return h(
+        'div',
+        { className: 'dtd-delivery', 'data-dag-branch': '', 'data-dag-delivery': d?.status ?? (activeDelivering ? 'running' : 'pending') },
+        h(
+          'div',
+          { className: 'dtd-delivery-head' },
+          h('strong', null, '集成分支：' + branch),
+          h('span', { className: 'dtd-pill' }, deliveryBadgeLabel(run) || '待合并'),
+        ),
+        h('p', { className: 'dtd-hint', 'data-dag-delivery-status': '' }, statusLabel),
+        d?.status === 'merged' && d.branchDeleteSkippedReason &&
+          h('p', { className: 'dtd-hint' }, d.branchDeleteSkippedReason),
+        d?.status === 'pr_created' && d.fallbackFrom === 'merge-ff' && d.fallbackReason &&
+          h('p', { className: 'dtd-hint', 'data-dag-delivery-fallback': '' }, '快进合并未成功，已自动降级为 Draft PR / MR：' + d.fallbackReason),
+        prUrl &&
+          h('a', { className: 'dtd-delivery-link', href: prUrl, target: '_blank', rel: 'noreferrer', 'data-dag-pr-url': '' }, prUrl),
+        d?.status === 'failed' &&
+          h(
+            'p',
+            { className: 'dtd-alert', role: 'alert', 'data-dag-delivery-error': '' },
+            (d.error || '交付失败') + (d.fallbackError ? '；降级创建 Draft PR / MR 也失败：' + d.fallbackError : ''),
+          ),
+        canAct && !d &&
+          h('code', { style: { display: 'block' } }, 'git merge --ff-only ' + run.verifiedSha),
+        canAct &&
+          h(
+            'div',
+            { className: 'dtd-delivery-actions', 'data-dag-delivery-actions': '' },
+            button(
+              busy === 'deliver_merge' ? '合并中…' : '合并到 ' + baseRef + '（快进）',
+              () => trigger('deliver_merge'),
+              { className: 'dtd-primary', disabled, 'data-dag-deliver-merge': '' },
+            ),
+            button(
+              busy === 'deliver_pr' ? '创建中…' : d?.status === 'pr_created' ? '重新推送 Draft PR / MR' : '创建 Draft PR / MR',
+              () => trigger('deliver_pr'),
+              { disabled, 'data-dag-deliver-pr': '' },
+            ),
+          ),
+        run.finalVerification?.state === 'skipped' &&
+          h('span', { className: 'dtd-hint' }, '独立验收已跳过：' + run.finalVerification.reason),
+        error && h('p', { className: 'dtd-alert', role: 'alert' }, error),
+      )
+    }
+
+    function RunProgress({ run, openChild, initialTicket, openTicket, refresh }) {
       const [filter, setFilter] = useState('all')
       const byId = new Map(run.tickets.map((t) => [t.id, t]))
       const rows = run.tickets.map((ticket) => ({ ticket, view: ticketView(ticket, byId, run.mode, run) }))
@@ -2168,6 +2362,8 @@ window.__ModuleLoader__.load({
             'div',
             { className: 'dtd-run-head' },
             h('span', { className: 'dtd-badge ' + badgeTone }, runMode(run)),
+            deliveryBadgeLabel(run) &&
+              h('span', { className: 'dtd-pill', 'data-dag-delivery-pill': '' }, deliveryBadgeLabel(run)),
             h(
               'span',
               { className: 'dtd-summary-captain', 'data-dag-captain': '' },
@@ -2232,15 +2428,7 @@ window.__ModuleLoader__.load({
           run.finalPhase && h(FinalPhaseBanner, { phase: run.finalPhase, serverNow: run.now, receivedAt: run.receivedAt }),
           run.complete && !halted &&
             run.integrationRef &&
-            h(
-              'p',
-              { className: 'dtd-hint', 'data-dag-branch': '' },
-              '集成分支：' + run.integrationRef.replace(/^refs\/heads\//, ''),
-              run.attached !== false && /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(run.verifiedSha) &&
-                h('code', { style: { display: 'block' } }, 'git merge --ff-only ' + run.verifiedSha),
-              run.finalVerification?.state === 'skipped' &&
-                h('span', null, '独立验收已跳过：' + run.finalVerification.reason),
-            ),
+            h(DeliveryCard, { run, refresh }),
           run.trainPhase &&
             h('p', { className: 'dtd-hint', 'data-dag-train': run.trainPhase.bisect ? 'bisect' : run.trainPhase.stage, role: 'status' }, trainText(run.trainPhase)),
           cleanupSummary(run.tickets) &&
@@ -3029,6 +3217,33 @@ window.__ModuleLoader__.load({
 
     // A staged run waits for the user. Members are the presets that own tasks:
     // each member supplies defaults; work orders may override them independently. Approve starts dispatch; discard cancels the plan.
+    function PlanDeliveryBlock({ plannedMode, baseRef, disabled, onChange }) {
+      const [mode, setMode] = useState(plannedMode)
+      return h(
+        'section',
+        { className: 'dtd-block dtd-plan-delivery', 'aria-label': '完成后交付', 'data-dag-plan-delivery': '' },
+        h('h4', null, '完成后交付'),
+        h(
+          'select',
+          {
+            'aria-label': '本轮完成后交付方式',
+            value: mode,
+            disabled,
+            onChange: (e) => {
+              setMode(e.target.value)
+              onChange(e.target.value)
+            },
+          },
+          ...deliveryModes.map(([id, label]) => h('option', { key: id, value: id }, label)),
+        ),
+        h(
+          'p',
+          { className: 'dtd-hint' },
+          '目标基线：' + (baseRef || 'main') + '。可在本次启动前临时覆盖插件默认设置。',
+        ),
+      )
+    }
+
     function PlanReview({ run, refresh }) {
       const [owners, setOwners] = useState(null)
       const [routes, setRoutes] = useState(null)
@@ -3054,6 +3269,10 @@ window.__ModuleLoader__.load({
       const [effortNotice, setEffortNotice] = useState('')
       // Parallel Worker instances added here: the source ticket's task and template on another model.
       const [clones, setClones] = useState(() => [])
+      const plannedDeliveryMode = deliveryModes.some(([id]) => id === run.deliveryConfig?.mode)
+        ? run.deliveryConfig.mode
+        : 'manual'
+      const deliveryModeRef = useRef(null)
       const isMemberOpen = (id) => !(typeof collapsedMembers?.has === 'function' && collapsedMembers.has(id))
       const toggleMemberGroup = (id) => setCollapsedMembers((old) => {
         const next = new Set(typeof old?.has === 'function' ? old : [])
@@ -3292,6 +3511,8 @@ window.__ModuleLoader__.load({
           // polled one; the host refuses a different version with a 409 so
           // nothing unseen is started.
           revision: pinnedRevision,
+          ...(deliveryModeRef.current !== null &&
+            deliveryModeRef.current !== plannedDeliveryMode && { deliveryMode: deliveryModeRef.current }),
           // Each clone follows its source ticket and runs on its own model.
           choices: run.tickets.flatMap((t) => [
             { id: t.id, agent: currentOwners[t.id], ...ticketRoute(t).route },
@@ -3645,6 +3866,14 @@ window.__ModuleLoader__.load({
               : '悬停节点查看它的依赖和被依赖关系',
           ),
         ),
+        h(PlanDeliveryBlock, {
+          plannedMode: plannedDeliveryMode,
+          baseRef: run.baseRef,
+          disabled: busy,
+          onChange: (value) => {
+            deliveryModeRef.current = value
+          },
+        }),
         error && h('p', { className: 'dtd-alert', role: 'alert' }, error),
         h(
           'div',
@@ -4126,7 +4355,7 @@ window.__ModuleLoader__.load({
         verificationBlocked(run) ? h(VerificationBlock, { run, openTicket })
           : h(RunDiagnosisCard, { diagnosis: run.runDiagnosis, tickets: run.tickets, openTicket, run }),
         h('div', { ref: progress },
-          h(RunProgress, { key: jump?.seq ?? 0, run, openChild, initialTicket: jump?.id, openTicket })),
+          h(RunProgress, { key: jump?.seq ?? 0, run, openChild, initialTicket: jump?.id, openTicket, refresh })),
         eligible.length > 0 && h(SupersedeTicket, { run, refresh, eligible,
           key: JSON.stringify([run.verifiedSha, eligible.map((t) => [t.id,t.attempt])]) }),
       )
@@ -4232,6 +4461,7 @@ window.__ModuleLoader__.load({
           settled = false,
           staged = false,
           cleanupPending = false,
+          deliveryPending = false,
           cursor = null,
           cursorKey = '',
           livePhaseRevision = null,
@@ -4280,7 +4510,7 @@ window.__ModuleLoader__.load({
             }
           }
           try {
-            if (!force && eventPolling && !staged && !cleanupPending && key && key === cursorKey && cursor &&
+            if (!force && eventPolling && !staged && !cleanupPending && !deliveryPending && key && key === cursorKey && cursor &&
                 Date.now() - initialized < 12000) {
               try {
                 const changes = await read(dashboardUrl(key, sessionId, cursor))
@@ -4332,7 +4562,8 @@ window.__ModuleLoader__.load({
             if (key !== target.current) return tabPollMs
             const selected = view.selected?.key ?? ''
             cleanupPending = Boolean(view.selected?.cleanupPending)
-            settled = Boolean((view.selected?.complete && !cleanupPending) || view.selected?.mode === 'cancelled')
+            deliveryPending = Boolean(view.selected?.deliveryPending)
+            settled = Boolean((view.selected?.complete && !cleanupPending && !deliveryPending) || view.selected?.mode === 'cancelled')
             staged = view.selected?.mode === 'staged'
             cursor = view.selected?.eventCursor ?? null
             livePhaseRevision = view.selected?.livePhaseRevision ?? null

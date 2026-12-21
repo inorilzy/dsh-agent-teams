@@ -111,13 +111,13 @@ function git(repo, ...args) {
   return runGit(repo, args)
 }
 
-async function runGit(repo, args, beforeStart) {
+async function runGitOutput(repo, args, beforeStart) {
   if (typeof repo === 'object' && repo?.commonDir) await checkIdentity(repo)
   const env = envForCheckout()
   const program = await gitProgram(env)
   // No await between the coordinator's last admission check and starting Git.
   beforeStart?.()
-  const { stdout } = await exec(program, args, {
+  const { stdout, stderr } = await exec(program, args, {
     cwd: rootOf(repo),
     env,
     encoding: 'utf8',
@@ -125,7 +125,11 @@ async function runGit(repo, args, beforeStart) {
     windowsHide: true,
     maxBuffer: maxOutput,
   })
-  return stdout.replace(/\r?\n$/, '')
+  return { stdout: stdout.replace(/\r?\n$/, ''), stderr: stderr.replace(/\r?\n$/, '') }
+}
+
+async function runGit(repo, args, beforeStart) {
+  return (await runGitOutput(repo, args, beforeStart)).stdout
 }
 
 async function exists(path) {
@@ -944,6 +948,151 @@ async function baseBranch(repo, baseRef) {
   return 'refs/heads/' + baseRef.replace(/^refs\/heads\//, '')
 }
 
+export { baseBranch as resolveBaseBranchRef }
+
+const remoteNamePattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/
+
+/** Read the configured URL for a Git remote (or null if unset). */
+export async function remoteUrl(repo, remote = 'origin') {
+  verify(typeof remote === 'string' && remoteNamePattern.test(remote), 'Invalid Git remote name: ' + remote)
+  return optionalGit(repo, 'remote', 'get-url', remote)
+}
+
+/** Read a remote's default branch name from refs/remotes/<remote>/HEAD, or null if unknown. */
+export async function remoteDefaultBranch(repo, remote = 'origin') {
+  verify(typeof remote === 'string' && remoteNamePattern.test(remote), 'Invalid Git remote name: ' + remote)
+  const short = await optionalGit(repo, 'symbolic-ref', '--quiet', '--short', 'refs/remotes/' + remote + '/HEAD')
+  if (!short) return null
+  return short.startsWith(remote + '/') ? short.slice(remote.length + 1) : short
+}
+
+/**
+ * Push a verified integration branch ref to a remote, with optional Git push options
+ * (e.g. GitLab merge_request.* options). Returns both stdout and stderr so remote
+ * banners (such as GitLab MR links) can be parsed.
+ */
+export async function pushBranch(repo, { remote = 'origin', ref, pushOptions = [] }) {
+  verify(typeof remote === 'string' && remoteNamePattern.test(remote), 'Invalid Git remote name: ' + remote)
+  await checkedRef(repo, ref, targetPattern)
+  verify(Array.isArray(pushOptions), 'pushOptions must be an array')
+  const args = ['push', '-u']
+  for (const opt of pushOptions) {
+    verify(
+      typeof opt === 'string' && opt.length > 0 && !/[\r\n\0]/.test(opt),
+      'Invalid Git push option',
+    )
+    args.push('--push-option=' + opt)
+  }
+  args.push('--', remote, ref + ':' + ref)
+  return runGitOutput(repo, args)
+}
+
+/**
+ * Safely fast-forward baseRef to expectedSha (the verified tip of targetRef).
+ * Never force-merges or overwrites dirty tracked changes. When baseRef is checked
+ * out in a worktree, runs `git merge --ff-only` inside that worktree only if tracked
+ * files are clean and no Git operation is in progress; when baseRef is not checked
+ * out anywhere, atomically fast-forwards the ref with CAS `update-ref`.
+ * When deleteTarget is true, atomically removes targetRef after verifying ancestry.
+ */
+export async function fastForwardToBase(repo, { targetRef, baseRef, expectedSha, deleteTarget = true }) {
+  await checkedRef(repo, targetRef, targetPattern)
+  const tip = oid(expectedSha)
+  if (!(await localRefExists(repo, targetRef))) {
+    return { ok: false, fallbackEligible: false, reason: '集成分支不存在：' + targetRef.replace(/^refs\/heads\//, '') }
+  }
+  const actual = await resolveRef(repo, targetRef)
+  if (actual !== tip) {
+    return {
+      ok: false,
+      fallbackEligible: false,
+      reason: '集成分支指向已变化（期望 ' + tip.slice(0, 12) + '，实际 ' + actual.slice(0, 12) + '）',
+    }
+  }
+  const baseBranchRef = await baseBranch(repo, baseRef)
+  if (!baseBranchRef) {
+    return { ok: false, fallbackEligible: true, reason: '基线 ' + baseRef + ' 不是本地分支，无法快进合并' }
+  }
+  const targetBranch = baseBranchRef.replace(/^refs\/heads\//, '')
+  if (!(await localRefExists(repo, baseBranchRef))) {
+    return { ok: false, fallbackEligible: true, reason: '目标本地分支 ' + targetBranch + ' 不存在' }
+  }
+  const baseTip = await resolveRef(repo, baseBranchRef)
+  const alreadyMerged = baseTip === tip || (await isAncestor(repo, tip, baseTip))
+  const worktrees = parseWorktreeList(await git(repo, 'worktree', 'list', '--porcelain', '-z'))
+  if (!alreadyMerged) {
+    if (!(await isAncestor(repo, baseTip, tip))) {
+      return {
+        ok: false,
+        fallbackEligible: true,
+        reason: '目标分支 ' + targetBranch + ' 已有新提交，无法快进合并（non-ff）',
+      }
+    }
+    const checkedOut = worktrees.find((w) => w.branch === baseBranchRef)
+    if (checkedOut) {
+      const state = await workState(checkedOut.path, { trackedOnly: true })
+      if (state.inProgress) {
+        return { ok: false, fallbackEligible: true, reason: '工作区存在未完成的 Git 操作，无法快进合并' }
+      }
+      if (!state.clean) {
+        return { ok: false, fallbackEligible: true, reason: '工作区存在未提交改动，无法快进合并' }
+      }
+      if (state.head !== baseTip) {
+        return { ok: false, fallbackEligible: true, reason: '工作区 HEAD 与目标分支不一致，无法快进合并' }
+      }
+      try {
+        await git(checkedOut.path, 'merge', '--ff-only', tip)
+      } catch (err) {
+        const detail = String(err?.stderr || err?.stdout || err?.message || '').trim().replace(/\s+/g, ' ').slice(0, 240)
+        return { ok: false, fallbackEligible: true, reason: '快进合并失败：' + (detail || '工作区存在冲突文件') }
+      }
+    } else {
+      try {
+        await git(
+          repo,
+          'update-ref',
+          '--create-reflog',
+          '-m',
+          'dsh-agent-teams: fast-forward merge ' + targetRef,
+          baseBranchRef,
+          tip,
+          baseTip,
+        )
+      } catch (err) {
+        const detail = String(err?.stderr || err?.message || '').trim().replace(/\s+/g, ' ').slice(0, 240)
+        return { ok: false, fallbackEligible: true, reason: '目标分支 ' + targetBranch + ' 更新失败：' + detail }
+      }
+    }
+  }
+  const afterTip = await resolveRef(repo, baseBranchRef)
+  verify(await isAncestor(repo, tip, afterTip), 'Fast-forward merge verification failed for ' + targetBranch)
+
+  let branchDeleted = false
+  let branchDeleteSkippedReason = null
+  if (deleteTarget) {
+    const freshWorktrees = parseWorktreeList(await git(repo, 'worktree', 'list', '--porcelain', '-z'))
+    if (freshWorktrees.some((w) => w.branch === targetRef)) {
+      branchDeleteSkippedReason = '集成分支正在其他工作树中检出，已保留'
+    } else {
+      try {
+        await git(repo, 'update-ref', '-d', targetRef, tip)
+        branchDeleted = true
+      } catch (err) {
+        branchDeleteSkippedReason = '清理集成分支失败：' + String(err?.stderr || err?.message || '').trim().slice(0, 200)
+      }
+    }
+  }
+  return {
+    ok: true,
+    targetBranch,
+    targetRef,
+    tipSha: tip,
+    alreadyMerged,
+    branchDeleted,
+    ...(branchDeleteSkippedReason ? { branchDeleteSkippedReason } : {}),
+  }
+}
+
 // Ignored output that installs, builds and test runs recreate. Workers build in
 // their worktrees, so treating these as local data would keep every worktree.
 // Matched by whole path segment; anything else ignored (.env, data dirs) still blocks.
@@ -1185,10 +1334,11 @@ async function localFilesReason(wt) {
  * branch -d against the integration branch as its upstream, then git worktree
  * prune. Repeating it is harmless.
  */
-export async function cleanupWorktree(repo, { path, branch, target, baseRef, root }) {
+export async function cleanupWorktree(repo, { path, branch, target, baseRef, root, mergedInto = null }) {
   await checkedRef(repo, target, targetPattern)
   const ref = 'refs/heads/' + String(branch ?? '').replace(/^refs\/heads\//, '')
-  const protectedRefs = [target, await baseBranch(repo, baseRef)].filter(Boolean)
+  const baseBranchRef = await baseBranch(repo, baseRef)
+  const protectedRefs = [target, baseBranchRef].filter(Boolean)
   verify(!protectedRefs.includes(ref), 'Refusing to delete protected branch: ' + ref)
   const name = await ticketBranch(repo, branch)
   const wt = checkoutPath(path)
@@ -1212,16 +1362,22 @@ export async function cleanupWorktree(repo, { path, branch, target, baseRef, roo
     await git(repo, 'worktree', 'prune')
     return { status: 'cleaned' }
   }
-  if (hasBranch && !(await isAncestor(repo, await resolveRef(repo, ref), await resolveRef(repo, target))))
-    return { status: 'skipped', reason: 'ticket branch is not merged into ' + target }
+  const hasTarget = await localRefExists(repo, target)
+  const ancestorRef = hasTarget
+    ? target
+    : mergedInto && (await localRefExists(repo, mergedInto))
+      ? mergedInto
+      : target
+  if (hasBranch && !(await isAncestor(repo, await resolveRef(repo, ref), await resolveRef(repo, ancestorRef))))
+    return { status: 'skipped', reason: 'ticket branch is not merged into ' + ancestorRef }
   if (own) {
     const reason = await localFilesReason(wt)
     if (reason) return { status: 'skipped', reason }
     await git(repo, 'worktree', 'remove', '--', wt)
   }
   if (hasBranch) {
-    // -d checks a branch against its upstream; the integration branch is the one it merged into.
-    await git(repo, 'branch', '--set-upstream-to=' + target.replace(/^refs\/heads\//, ''), name)
+    // -d checks a branch against its upstream; the integration branch (or merged base branch) is the one it merged into.
+    await git(repo, 'branch', '--set-upstream-to=' + ancestorRef.replace(/^refs\/heads\//, ''), name)
     await git(repo, 'branch', '-d', name)
   }
   await git(repo, 'worktree', 'prune')
