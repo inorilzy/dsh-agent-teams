@@ -433,9 +433,14 @@ window.__ModuleLoader__.load({
 .dtd-fallbacks-head {display:grid;gap:.15rem}
 .dtd-fallbacks-head span {font-size:.9rem;font-weight:500}
 .dtd-fallback-row {display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:.5rem}
-.dtd-fallback-row .dtd-route {display:grid;grid-template-columns:minmax(0,1.4fr) minmax(0,1fr);gap:.5rem;min-width:0}
+.dtd-fallback-row .dtd-route {position:relative;display:grid;grid-template-columns:minmax(0,1.4fr) minmax(0,1fr);gap:.5rem;min-width:0}
 .dtd-fallback-index {font-size:.82rem;opacity:.78;white-space:nowrap;min-width:3.2rem}
 .dtd-fallback-row .dtd-actions button {padding:.28rem .5rem;font-size:.84rem}
+.dtd-panel .dtd-model-field {display:grid;gap:.3rem;min-width:0;font-size:.9rem}
+.dtd-panel .dtd-rule .dtd-model-trigger {font-size:inherit;padding:.4rem;border-color:color-mix(in srgb,currentColor 30%,transparent);border-radius:.4rem;background:var(--dsw-alias-bg-layer-1,Canvas)}
+.dtd-panel .dtd-preset select,.dtd-panel .dtd-rule .dtd-model-trigger {min-height:2.7em}
+.dtd-rule .dtd-model-popup {inset-inline-start:0;inset-inline-end:auto;width:100%;z-index:20}
+.dtd-fallback-row .dtd-model-search {position:static}
 `
 
     function draftFor(value) {
@@ -744,24 +749,65 @@ window.__ModuleLoader__.load({
 
     const routeKey = (provider, model) => (model ? JSON.stringify([provider, model]) : '')
 
-    // Used only in the staged plan review, for both member and bulk routes.
-    // Opening or filtering never changes the draft; only choosing a route does.
+    const searchText = (value) => String(value ?? '').normalize('NFKC').toLowerCase()
+    const boundaryAt = (text, i) => i === 0 || '-_/.·: '.includes(text[i - 1])
+
+    // How well one normalized query term matches one normalized text; 0 is no match.
+    // Exact > prefix > contiguous substring > ordered subsequence. A subsequence is
+    // aligned like DSH rankByName: word-start and consecutive characters earn a
+    // bonus, every skipped character costs a little.
+    function fuzzyScore(term, text) {
+      if (!text) return 0
+      if (text === term) return 10000
+      if (text.startsWith(term)) return 9000 - Math.min(text.length - term.length, 500)
+      const at = text.indexOf(term)
+      if (at >= 0) return (boundaryAt(text, at) ? 8000 : 7000) - Math.min(at, 500)
+      let prev = null
+      for (const ch of term) {
+        const row = new Array(text.length).fill(-Infinity)
+        // carry: best previous score already charged for the gap up to j - 1.
+        let carry = -Infinity
+        for (let j = 0; j < text.length; j++) {
+          if (prev && j > 1) carry = Math.max(carry - 1, prev[j - 2] - 3)
+          if (text[j] !== ch) continue
+          const base = 16 + (boundaryAt(text, j) ? 8 : 0)
+          row[j] = prev ? base + Math.max(j > 0 ? prev[j - 1] + 12 : -Infinity, carry) : base
+        }
+        prev = row
+      }
+      const best = Math.max(...prev)
+      return best === -Infinity ? 0 : Math.max(1, Math.min(best, 6000))
+    }
+
+    // Shared by the staged plan review (member, ticket and bulk routes) and the
+    // preset settings (primary and fallback models). Opening or filtering never
+    // changes the draft; only choosing a route does.
     function SearchableModelSelect({ label, catalog, current, currentLabel, disabled, onSelect, emptyLabel = '宿主默认' }) {
       const [open, setOpen] = useState(false)
       const [query, setQuery] = useState('')
       const trigger = useRef(null)
       const providers = catalog?.providers ?? []
       const known = current && current !== '__pick' && providers.some((p) => p.models.some((m) => routeKey(p.id, m.id) === current))
-      const terms = query.normalize('NFKC').trim().toLowerCase().split(/\s+/u).filter(Boolean)
-      const matches = (...fields) => {
-        const haystack = fields.join(' ').normalize('NFKC').toLowerCase()
-        return terms.every((word) => haystack.includes(word))
-      }
-      const groups = open ? providers.map((p) => ({
-        ...p, models: p.models.filter((m) => matches(p.name, p.id, m.name, m.id)),
-      })).filter((p) => p.models.length) : []
-      const showDefault = matches(emptyLabel)
-      const showSaved = current && current !== '__pick' && !known && matches(currentLabel)
+      const terms = searchText(query).trim().split(/\s+/u).filter(Boolean)
+      // Every term must match one field, or (scored lower) the provider and model
+      // together. Without terms everything scores 1, so catalog order stays.
+      const score = (fields, combined = []) => terms.reduce((sum, term) => {
+        if (!sum) return 0
+        const best = Math.max(
+          ...fields.map((f) => fuzzyScore(term, searchText(f))),
+          ...combined.map((f) => fuzzyScore(term, searchText(f)) / 2),
+        )
+        return best > 0 ? sum + best : 0
+      }, 1)
+      const byScore = (a, b) => b.score - a.score || a.index - b.index
+      const groups = open ? providers.map((p, index) => {
+        const models = p.models.map((m, i) => ({ m, index: i,
+          score: score([m.name, m.id, p.name, p.id], [p.name + ' ' + m.name, p.id + ' ' + m.id]) }))
+          .filter((x) => x.score > 0).sort(byScore)
+        return { p, index, models: models.map((x) => x.m), score: models[0]?.score ?? 0 }
+      }).filter((g) => g.models.length).sort(byScore) : []
+      const showDefault = score([emptyLabel]) > 0
+      const showSaved = current && current !== '__pick' && !known && score([currentLabel]) > 0
       const close = (restoreFocus) => {
         setOpen(false)
         setQuery('')
@@ -808,7 +854,8 @@ window.__ModuleLoader__.load({
           'aria-label': label, 'aria-description': currentLabel, 'aria-expanded': open && !disabled, 'data-dag-model-value': current,
           onClick: () => open ? close(true) : setOpen(true),
         }, h('span', null, currentLabel), h('span', { 'aria-hidden': true }, '⌄')),
-        open && !disabled && h('div', { className: 'dtd-model-popup' },
+        // Focusable, so a click on its padding or a provider heading keeps focus inside.
+        open && !disabled && h('div', { className: 'dtd-model-popup', tabIndex: -1 },
           h('input', {
             type: 'search', value: query, autoFocus: true,
             'aria-label': label + '搜索', placeholder: '搜索模型或提供商',
@@ -817,9 +864,9 @@ window.__ModuleLoader__.load({
           h('div', { className: 'dtd-model-results' },
             showDefault && option('', emptyLabel),
             showSaved && option(current, currentLabel),
-            ...groups.map((p) => h('div', { key: p.id, className: 'dtd-model-group' },
+            ...groups.map(({ p, models }) => h('div', { key: p.id, className: 'dtd-model-group' },
               h('div', { className: 'dtd-model-provider' }, p.name),
-              ...p.models.map((m) => option(routeKey(p.id, m.id), m.name, m.id)),
+              ...models.map((m) => option(routeKey(p.id, m.id), m.name, m.id)),
             )),
             !showDefault && !showSaved && !groups.length &&
               h('p', { className: 'dtd-hint', role: 'status' }, '没有匹配的模型'),
@@ -889,7 +936,10 @@ window.__ModuleLoader__.load({
       return h(
         'div',
         { className: 'dtd-grid' },
-        h('label', null, h('span', null, '模型'), modelSelect),
+        // A <label> would forward clicks inside the open popup to the trigger and close it.
+        searchable
+          ? h('div', { className: 'dtd-model-field' }, h('span', null, '模型'), modelSelect)
+          : h('label', null, h('span', null, '模型'), modelSelect),
         h('label', null, h('span', null, effortLabel), effortSelect),
       )
     }
@@ -977,7 +1027,7 @@ window.__ModuleLoader__.load({
           }),
           h('small', null, '会写进使用该预设的工单提示词。'),
         ),
-        h(ModelPicker, { agent, catalog, modify }),
+        h(ModelPicker, { agent, catalog, modify, searchable: true }),
         h(
           'div',
           { className: 'dtd-fallbacks', 'aria-label': (agent.id || '未命名') + ' 的备选模型' },
@@ -996,6 +1046,7 @@ window.__ModuleLoader__.load({
                 agent: fb,
                 catalog,
                 bare: true,
+                searchable: true,
                 emptyLabel: '请选择模型…',
                 label: (agent.id || '未命名') + ' 的备选模型 ' + (j + 1),
                 modify: (fn) =>

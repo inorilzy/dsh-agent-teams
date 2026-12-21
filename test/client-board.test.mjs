@@ -205,8 +205,9 @@ function loadHost(seeds, { expanded = false, config = { status: 'loading' }, res
 
 // Editor state order: edit draft, notice, busy, model catalog, expanded preset rows.
 // By default every preset row is seeded open so its fields can be inspected.
-function editorFor(value, catalog, open = new Set([0, 1, 2, 3, 4, 5, 6, 7, 8])) {
-  const Panel = loadSlots([null, null, false, catalog, open])['plugins.row.config']
+// search seeds the model pickers that follow, in render order: [open, query] each.
+function editorFor(value, catalog, open = new Set([0, 1, 2, 3, 4, 5, 6, 7, 8]), search = []) {
+  const Panel = loadSlots([null, null, false, catalog, open, ...search])['plugins.row.config']
   const form = { state: { status: 'ready', value, writable: true, revision: 1 }, mutate: async () => true }
   return render({ type: Panel, props: { view: 'detail', form }, children: [] })
 }
@@ -872,26 +873,146 @@ test('config page lists agent presets with model and effort pickers from the hos
       },
     },
     catalog,
+    undefined,
+    [true, ''],
   )
   const section = find(root, (n) => n.props['aria-label'] === 'Agent 模板列表')
   const select = (label) => find(section, (n) => n.type === 'select' && n.props['aria-label'] === label)
-  const model = select('docs 的模型')
-  assert.equal(model.props.value, JSON.stringify(['acme', 'deep-2']))
-  for (const label of ['宿主默认', 'Fast 1', 'Deep 2']) assert.match(text(model), new RegExp(label))
-  assert.equal(find(model, (n) => n.type === 'optgroup').props.label, 'Acme')
+  const trigger = (label) => find(section, (n) => n.props.className === 'dtd-model-trigger' && n.props['aria-label'] === label)
+  assert.equal(select('docs 的模型'), undefined, 'the preset model is a searchable picker, not a native select')
+  const model = trigger('docs 的模型')
+  assert.equal(model.props['data-dag-model-value'], JSON.stringify(['acme', 'deep-2']))
+  assert.equal(text(model), 'Deep 2⌄')
+  const popup = find(section, (n) => n.props.className === 'dtd-model-search' && find(n, (c) => c === model))
+  assert.ok(find(popup, (n) => n.type === 'input' && n.props['aria-label'] === 'docs 的模型搜索'))
+  for (const label of ['宿主默认', 'Fast 1', 'Deep 2']) assert.match(text(popup), new RegExp(label))
+  assert.equal(text(find(popup, (n) => n.props.className === 'dtd-model-provider')), 'Acme')
   const effort = select('docs 的推理强度')
   assert.equal(effort.props.value, 'high')
   assert.match(text(effort), /模型默认/)
   assert.match(text(effort), /High/)
-  assert.equal(select('plain 的模型').props.value, '')
+  assert.equal(trigger('plain 的模型').props['data-dag-model-value'], '')
+  assert.equal(trigger('plain 的模型').props['aria-expanded'], false)
   assert.equal(select('plain 的推理强度').props.disabled, true)
 })
 
 test('a saved model missing from the catalog stays selectable and is flagged', () => {
-  const root = editorFor({ agents: { docs: { instructions: 'x', provider: 'gone', model: 'old-1' } } }, catalog)
-  const model = find(root, (n) => n.type === 'select' && n.props['aria-label'] === 'docs 的模型')
-  assert.equal(model.props.value, JSON.stringify(['gone', 'old-1']))
-  assert.match(text(model), /gone\/old-1（当前目录中没有）/)
+  const root = editorFor({ agents: { docs: { instructions: 'x', provider: 'gone', model: 'old-1' } } }, catalog, undefined, [true, 'gold1'])
+  const model = find(root, (n) => n.props.className === 'dtd-model-trigger' && n.props['aria-label'] === 'docs 的模型')
+  assert.equal(model.props['data-dag-model-value'], JSON.stringify(['gone', 'old-1']))
+  assert.equal(model.props.title, 'gone/old-1（当前目录中没有）')
+  const options = findAll(root, (n) => n.props['data-dag-model-option'] !== undefined)
+  assert.deepEqual(options.map((n) => n.props['data-dag-model-option']), [JSON.stringify(['gone', 'old-1'])],
+    'a fuzzy query still finds the saved route the catalog no longer lists')
+  assert.equal(options[0].props['aria-pressed'], true)
+})
+
+const fuzzyCatalog = {
+  providers: [
+    { id: 'deepseek', name: 'DeepSeek', models: [
+      { id: 'deepseek-v4.1-flash', name: 'DeepSeek-V4.1-Flash', efforts: [] },
+      { id: 'deepseek-v4.1-pro', name: 'DeepSeek-V4.1-Pro', efforts: [] },
+    ] },
+    { id: 'magpie', name: 'Magpie', models: [
+      { id: 'claude-opus-4.5', name: 'Claude Opus 4.5', efforts: [] },
+      { id: 'claude-opus-5.5', name: 'Claude Opus 5.5 · Claude Code', efforts: [] },
+      { id: 'gemini-3.1-flash-image', name: 'Gemini 3.1 Flash Image', efforts: [] },
+      { id: 'gpt-6.2-sol', name: 'gpt-6.2-sol', efforts: [] },
+      { id: 'o4-mini', name: 'o4 Mini', efforts: [] },
+    ] },
+    { id: 'magpie-responses', name: 'Magpie · Responses', models: [
+      { id: 'gpt-6.2-sol', name: 'GPT-6.2 Sol · ChatGPT', efforts: [] },
+      { id: 'gpt-6-mini', name: 'GPT-6 Mini', efforts: [] },
+    ] },
+  ],
+  failures: [],
+}
+
+// Opens the primary model picker of one preset with query typed and returns what it lists.
+function presetSearch(query, agent = { instructions: 'x' }) {
+  const root = editorFor({ agents: { docs: agent } }, fuzzyCatalog, new Set([0]), [true, query])
+  const popup = find(root, (n) => n.props.className === 'dtd-model-popup')
+  return {
+    popup,
+    keys: findAll(popup, (n) => n.props['data-dag-model-option'] !== undefined).map((n) => n.props['data-dag-model-option']),
+    providers: findAll(popup, (n) => n.props.className === 'dtd-model-provider').map(text),
+  }
+}
+const key = (provider, model) => JSON.stringify([provider, model])
+
+test('preset model search keeps the catalog order when the query is empty', () => {
+  const { keys, providers } = presetSearch('   ')
+  assert.deepEqual(keys, ['', ...fuzzyCatalog.providers.flatMap((p) => p.models.map((m) => key(p.id, m.id)))])
+  assert.deepEqual(providers, ['DeepSeek', 'Magpie', 'Magpie · Responses'])
+})
+
+test('preset model search matches ordered subsequences such as gpt62, opus55 and ds41f', () => {
+  assert.deepEqual(presetSearch('gpt62').keys, [key('magpie', 'gpt-6.2-sol'), key('magpie-responses', 'gpt-6.2-sol')])
+  assert.deepEqual(presetSearch('opus55').keys, [key('magpie', 'claude-opus-5.5')])
+  assert.deepEqual(presetSearch('ds41f').keys, [key('deepseek', 'deepseek-v4.1-flash')])
+  // Only provider and model together contain "resp…mini".
+  assert.deepEqual(presetSearch('respmini').keys, [key('magpie-responses', 'gpt-6-mini')])
+})
+
+test('preset model search ANDs NFKC-normalized, case-insensitive terms', () => {
+  assert.deepEqual(presetSearch('ＤＥＥＰＳＥＥＫ　ｐｒｏ').keys, [key('deepseek', 'deepseek-v4.1-pro')])
+  assert.deepEqual(presetSearch(' magpie·RESPONSES  Gpt-6.2 ').keys, [key('magpie-responses', 'gpt-6.2-sol')])
+  assert.deepEqual(presetSearch('opus 4.5').keys, [key('magpie', 'claude-opus-4.5')])
+})
+
+test('preset model search ranks the best match first, within and across provider groups', () => {
+  // Both providers match "flash", but Gemini's word sits earlier, so Magpie moves above DeepSeek.
+  const flash = presetSearch('flash')
+  assert.deepEqual(flash.providers, ['Magpie', 'DeepSeek'])
+  assert.deepEqual(flash.keys, [key('magpie', 'gemini-3.1-flash-image'), key('deepseek', 'deepseek-v4.1-flash')])
+  // A word-start match beats a match inside "gemini" in the same group.
+  const mini = presetSearch('mini')
+  assert.deepEqual(mini.keys, [key('magpie', 'o4-mini'), key('magpie', 'gemini-3.1-flash-image'), key('magpie-responses', 'gpt-6-mini')])
+  // An exact model ID outranks a loose subsequence elsewhere.
+  assert.equal(presetSearch('gpt-6-mini').keys[0], key('magpie-responses', 'gpt-6-mini'))
+})
+
+test('preset model search fuzzy-matches the host default and shows an empty state', () => {
+  assert.deepEqual(presetSearch('宿默').keys, [''])
+  const none = presetSearch('zzz')
+  assert.deepEqual(none.keys, [])
+  const status = find(none.popup, (n) => n.props.role === 'status')
+  assert.equal(status.props.className, 'dtd-hint')
+  assert.equal(text(status), '没有匹配的模型')
+  const saved = presetSearch('gone old', { instructions: 'x', provider: 'gone', model: 'old-1' })
+  assert.deepEqual(saved.keys, [key('gone', 'old-1')])
+})
+
+test('preset primary and fallback models use searchable pickers outside any label', () => {
+  const value = { agents: { arch: { instructions: 'x', provider: 'magpie', model: 'gpt-6.2-sol',
+    fallbackModels: [{ provider: '', model: '' }, { provider: 'gone', model: 'old-1' }] } } }
+  // Seeds: primary closed, first fallback searching "请选", second fallback searching "old-1".
+  const root = editorFor(value, fuzzyCatalog, new Set([0]), [false, '', true, '请选', true, 'old-1'])
+  const preset = find(root, (n) => n.props['data-dag-preset'] === 'arch')
+  const searches = findAll(preset, (n) => n.props.className === 'dtd-model-search')
+  assert.deepEqual(searches.map((s) => s.children[0].props['aria-label']),
+    ['arch 的模型', 'arch 的备选模型 1 的模型', 'arch 的备选模型 2 的模型'])
+  assert.deepEqual(searches.map((s) => s.children[0].props['data-dag-model-value']),
+    [key('magpie', 'gpt-6.2-sol'), '', key('gone', 'old-1')])
+  for (const label of findAll(preset, (n) => n.type === 'label'))
+    assert.equal(find(label, (n) => n.props.className === 'dtd-model-search'), undefined, 'no picker sits inside a label')
+  const field = find(preset, (n) => n.props.className === 'dtd-model-field')
+  assert.equal(text(field.children[0]), '模型')
+  assert.equal(field.children[1], searches[0])
+  const listed = (search) => findAll(search, (n) => n.props['data-dag-model-option'] !== undefined)
+  assert.deepEqual(listed(searches[1]).map(text), ['请选择模型…'])
+  assert.deepEqual(listed(searches[2]).map((n) => n.props['data-dag-model-option']), [key('gone', 'old-1')])
+  assert.equal(text(listed(searches[2])[0]), 'gone/old-1（当前目录中没有）')
+  // The effort select beside each picker is unchanged.
+  assert.equal(find(preset, (n) => n.type === 'select' && n.props['aria-label'] === 'arch 的推理强度').type, 'select')
+})
+
+test('settings CSS aligns the preset model trigger and keeps its popup under the trigger', () => {
+  const root = editorFor({}, { providers: [], failures: [] })
+  assert.deepEqual(cssFor(root, '.dtd-panel .dtd-model-field'), ['display:grid;gap:.3rem;min-width:0;font-size:.9rem'])
+  assert.match(cssFor(root, '.dtd-panel .dtd-rule .dtd-model-trigger')[0], /font-size:inherit;.*padding:\.4rem/)
+  assert.match(cssFor(root, '.dtd-rule .dtd-model-popup')[0], /inset-inline-start:0;inset-inline-end:auto;width:100%;z-index:20/)
+  assert.deepEqual(cssFor(root, '.dtd-fallback-row .dtd-model-search'), ['position:static'])
 })
 
 test('without saved presets the config page starts from the built-in presets', async () => {
@@ -3265,10 +3386,12 @@ test('preset editor displays, adds, reorders, validates, and saves fallback mode
   const meta = find(row, (n) => n.props.className === 'dtd-preset-meta' && n.props.title)
   assert.equal(meta.props.title, 'Deep 2 · High → Fast 1')
 
-  const expanded = editorFor(value, catalog, new Set([0]))
-  const fbModel = find(expanded, (n) => n.type === 'select' && n.props['aria-label'] === 'arch 的备选模型 1 的模型')
-  assert.equal(fbModel.props.value, JSON.stringify(['acme', 'fast-1']))
-  assert.equal(text(findAll(fbModel, (n) => n.type === 'option')[0]), '请选择模型…')
+  // Seeds: the primary picker stays closed, the first fallback picker is open.
+  const expanded = editorFor(value, catalog, new Set([0]), [false, '', true, ''])
+  const fbModel = find(expanded, (n) => n.props.className === 'dtd-model-trigger' && n.props['aria-label'] === 'arch 的备选模型 1 的模型')
+  assert.equal(fbModel.props['data-dag-model-value'], JSON.stringify(['acme', 'fast-1']))
+  const fbRow = find(expanded, (n) => n.props['data-dag-fallback'] === 0)
+  assert.equal(text(findAll(fbRow, (n) => n.props['data-dag-model-option'] !== undefined)[0]), '请选择模型…')
   assert.ok(find(expanded, (n) => n.type === 'button' && text(n) === '添加备选模型'))
 
   // Saving an empty fallback model row is rejected with a clear message; valid rows persist.

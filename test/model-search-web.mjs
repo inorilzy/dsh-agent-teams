@@ -100,6 +100,9 @@ test('Chrome: search and select models in the staged sidebar', {
     return { left: bounds.left >= sidebar.left, right: bounds.right <= sidebar.right }
   })
   assert.deepEqual(popupBounds, { left: true, right: true }, 'popup stays in a narrow sidebar')
+  await page.type(member + input, 'opus55')
+  assert.deepEqual(await options(member), ['["routing-group","opus-latest"]'], 'an ordered subsequence matches')
+  await page.click(member + input, { clickCount: 3 })
   await page.type(member + input, 'ROUTING-GROUP 5.5')
   assert.deepEqual(await options(member), ['["routing-group","opus-latest"]'])
   if (process.env.DSH_TEST_MODEL_SEARCH_SCREENSHOT)
@@ -183,4 +186,166 @@ test('Chrome: search and select models in the staged sidebar', {
   assert.deepEqual(get('A2'), { id: 'A2', agent: 'impl', provider: 'acme', model: 'old-1', reasoningEffort: 'high' })
   assert.deepEqual(get('A3'), { id: 'A3', agent: 'impl', provider: 'routing-group', model: 'opus-latest', reasoningEffort: 'low' })
   assert.deepEqual(posts[0].memberDefaults, [{ agent: 'impl', provider: 'acme', model: 'old-1', reasoningEffort: 'high' }])
+})
+
+test('Chrome: fuzzy-search preset Agent models in the settings page', {
+  skip: !(chrome && driver && reactRoot) && 'Set DSH_TEST_CHROME, DSH_TEST_PUPPETEER and DSH_TEST_REACT_UMD_ROOT',
+  timeout: 45000,
+}, async (t) => {
+  const puppeteer = (await import(pathToFileURL(resolve(driver)).href)).default
+  const browser = await puppeteer.launch({
+    executablePath: chrome, headless: true,
+    args: process.getuid?.() === 0 ? ['--no-sandbox'] : [],
+  })
+  t.after(() => browser.close())
+  const page = await browser.newPage()
+  page.setDefaultTimeout(8000)
+  // Render the real 「预设 Agent」 page with a fixed config snapshot and catalog; nothing is saved.
+  await page.setViewport({ width: 1280, height: 1000 })
+  await page.setContent('<div id="root" style="width:900px;padding:1rem"></div>')
+  await page.addScriptTag({ path: join(reactRoot, 'react/umd/react.production.min.js') })
+  await page.addScriptTag({ path: join(reactRoot, 'react-dom/umd/react-dom.production.min.js') })
+  await page.evaluate(() => {
+    window.__ModuleLoader__ = { load: (definition) => { window.plugin = definition } }
+    const efforts = [{ id: 'high', name: 'High' }]
+    const catalog = { providers: [
+      { id: 'deepseek', name: 'DeepSeek', models: [
+        { id: 'deepseek-v4.1-pro', name: 'DeepSeek-V4.1-Pro', efforts },
+        { id: 'deepseek-v4.1-flash', name: 'DeepSeek-V4.1-Flash', efforts },
+        ...Array.from({ length: 40 }, (_, i) => ({ id: 'extra-' + i, name: 'Extra ' + i, efforts: [] }))] },
+      { id: 'magpie', name: 'Magpie', models: [
+        { id: 'claude-opus-4.5', name: 'Claude Opus 4.5', efforts },
+        { id: 'claude-opus-5.5', name: 'Claude Opus 5.5 · Claude Code', efforts },
+        { id: 'gemini-3.1-flash-image', name: 'Gemini 3.1 Flash Image', efforts: [] },
+        { id: 'gpt-6.2-sol', name: 'gpt-6.2-sol', efforts } ] },
+      { id: 'magpie-responses', name: 'Magpie · Responses', models: [
+        { id: 'gpt-6.2-sol', name: 'GPT-6.2 Sol · ChatGPT', efforts }] },
+    ], failures: [] }
+    const agents = {
+      arch: { name: '架构', instructions: 'Design.', provider: 'deepseek', model: 'deepseek-v4.1-pro', reasoningEffort: 'high',
+        fallbackModels: [{ provider: 'magpie', model: 'gpt-6.2-sol', reasoningEffort: '' },
+          { provider: 'legacy', model: 'gone-1', reasoningEffort: '' }], maxConcurrent: 0 },
+      impl: { name: '实现者', instructions: 'Build.', provider: '', model: '', reasoningEffort: '', maxConcurrent: 0 },
+    }
+    const config = { status: 'ready', revision: 1, writable: true, value: { agents } }
+    window.fixturePosts = []
+    window.fetch = async (url, init) => {
+      if (init?.method === 'POST') window.fixturePosts.push(JSON.parse(init.body))
+      return Response.json(String(url).includes('.models') ? catalog : { runs: [] })
+    }
+    window.form = { getSnapshot: () => config, subscribe: () => () => {}, mutate: async () => false }
+  })
+  await page.addScriptTag({ path: resolve(import.meta.dirname, '../src/client.js') })
+  await page.evaluate(() => {
+    const slots = { inject: (_, fn) => fn(), register: (meta, component) => {
+      if (meta.name === 'plugins.bundle.config') window.Page = { meta, component }
+    } }
+    const ctx = { effect: (fn) => fn(), slots, inject: (deps, fn) => {
+      if (deps.includes('configForms')) fn({ ...ctx, configForms: { get: () => window.form } })
+    } }
+    window.plugin.factory(() => window.React).apply(ctx)
+    window.ReactDOM.createRoot(document.getElementById('root')).render(
+      window.React.createElement(window.Page.component, window.Page.meta.inject()),
+    )
+  })
+  const arch = '[data-dag-preset="arch"]'
+  await page.waitForSelector(arch)
+  await page.evaluate((card) => [...document.querySelectorAll(card + ' button')].find((el) => el.textContent === '编辑').click(), arch)
+  const primary = arch + ' .dtd-model-field'
+  const fallback = (i) => arch + ` [data-dag-fallback="${i}"]`
+  const trigger = ' .dtd-model-trigger'
+  const input = ' .dtd-model-popup input'
+  const option = ' .dtd-model-option'
+  await page.waitForFunction((sel) => document.querySelector(sel)?.title === 'DeepSeek-V4.1-Pro', {}, primary + trigger)
+  const title = (scope) => page.$eval(scope + trigger, (el) => el.title)
+  const options = (scope) => page.$$eval(scope + option, (els) => els.map((el) => el.dataset.dagModelOption))
+  assert.equal(await page.$(arch + ' label .dtd-model-search'), null, 'no picker sits inside a <label>')
+  // The searchable trigger lines up with the 「推理强度」 select beside it.
+  const align = (scope, effort) => page.evaluate((t, e) => {
+    const a = document.querySelector(t), b = document.querySelector(e)
+    const [ra, rb] = [a.getBoundingClientRect(), b.getBoundingClientRect()]
+    return { top: Math.abs(ra.top - rb.top) <= 1, height: Math.abs(ra.height - rb.height) <= 1,
+      font: getComputedStyle(a).fontSize === getComputedStyle(b).fontSize }
+  }, scope + trigger, effort)
+  const aligned = { top: true, height: true, font: true }
+  assert.deepEqual(await align(primary, arch + ' select[aria-label="arch 的推理强度"]'), aligned)
+  assert.deepEqual(await align(fallback(0), fallback(0) + ' select'), aligned)
+  // The popup opens under its trigger, inside the panel, above later rows, without page overflow.
+  const contained = (scope) => page.evaluate((s) => {
+    const popup = document.querySelector(s + ' .dtd-model-popup').getBoundingClientRect()
+    const button = document.querySelector(s + ' .dtd-model-trigger').getBoundingClientRect()
+    const panel = document.querySelector('.dtd-panel').getBoundingClientRect()
+    const hit = document.elementFromPoint(popup.left + popup.width / 2, popup.bottom - 4)
+    return { start: Math.abs(popup.left - button.left) <= 1, below: popup.top >= button.bottom,
+      inside: popup.left >= panel.left - 1 && popup.right <= panel.right + 1,
+      top: !!hit?.closest(s + ' .dtd-model-popup'),
+      overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth }
+  }, scope)
+  const fits = { start: true, below: true, inside: true, top: true, overflow: false }
+  const open = async (scope) => {
+    await page.$eval(scope + trigger, (el) => el.scrollIntoView({ block: 'start' }))
+    await page.click(scope + trigger)
+    await page.waitForSelector(scope + input)
+  }
+
+  await open(primary)
+  assert.equal(await page.$eval(primary + input, (el) => el === document.activeElement), true)
+  assert.deepEqual(await contained(primary), fits)
+  await page.type(primary + input, 'opus55')
+  assert.deepEqual(await options(primary), ['["magpie","claude-opus-5.5"]'])
+  await page.click(primary + input, { clickCount: 3 })
+  await page.type(primary + input, 'gpt62')
+  assert.deepEqual(await options(primary), ['["magpie","gpt-6.2-sol"]', '["magpie-responses","gpt-6.2-sol"]'])
+  await page.click(primary + input, { clickCount: 3 })
+  await page.type(primary + input, 'ＦＬＡＳＨ')
+  assert.deepEqual(await options(primary), ['["magpie","gemini-3.1-flash-image"]', '["deepseek","deepseek-v4.1-flash"]'],
+    'the closer match ranks first, and its provider group moves up')
+  assert.deepEqual(await page.$$eval(primary + ' .dtd-model-provider', (els) => els.map((el) => el.textContent)), ['Magpie', 'DeepSeek'])
+  if (process.env.DSH_TEST_PRESET_MODEL_SCREENSHOT)
+    await (await page.$(arch)).screenshot({ path: process.env.DSH_TEST_PRESET_MODEL_SCREENSHOT })
+  // Clicks on a provider heading or the popup padding keep it open.
+  await page.click(primary + ' .dtd-model-provider')
+  await page.evaluate((s) => {
+    const box = document.querySelector(s).getBoundingClientRect()
+    return { x: box.left + 2, y: box.top + 2 }
+  }, primary + ' .dtd-model-popup').then(({ x, y }) => page.mouse.click(x, y))
+  assert.ok(await page.$(primary + input), 'the popup stays open')
+  await page.click(primary + input, { clickCount: 3 })
+  await page.type(primary + input, 'zzz')
+  assert.equal(await page.$eval(primary + ' [role=status]', (el) => el.textContent), '没有匹配的模型')
+  await page.click(primary + ' [role=status]')
+  assert.ok(await page.$(primary + input), 'clicking the empty state keeps the popup open')
+  await page.keyboard.press('Escape')
+  assert.equal(await page.$(primary + input), null)
+  assert.equal(await page.$eval(primary + trigger, (el) => el === document.activeElement), true)
+  await page.click(primary + trigger)
+  await page.type(primary + input, 'ds41f')
+  await page.keyboard.press('ArrowDown')
+  await page.keyboard.press('Enter')
+  assert.equal(await title(primary), 'DeepSeek-V4.1-Flash')
+
+  await open(fallback(0))
+  assert.deepEqual(await contained(fallback(0)), fits)
+  await page.type(fallback(0) + input, '请选')
+  assert.deepEqual(await options(fallback(0)), [''])
+  await page.click(fallback(0) + input, { clickCount: 3 })
+  await page.type(fallback(0) + input, 'magpie opus45')
+  await page.keyboard.press('Enter')
+  assert.equal(await title(fallback(0)), 'Claude Opus 4.5')
+  await open(fallback(1))
+  await page.type(fallback(1) + input, 'lgcy gone')
+  assert.deepEqual(await options(fallback(1)), ['["legacy","gone-1"]'], 'a saved route the catalog lacks stays findable')
+  await page.keyboard.press('Escape')
+
+  // A narrow settings column keeps both popups inside the panel.
+  await page.setViewport({ width: 400, height: 900 })
+  await page.$eval('#root', (el) => { el.style.width = '355px'; el.style.padding = '0' })
+  for (const scope of [primary, fallback(0)]) {
+    await open(scope)
+    assert.deepEqual(await contained(scope), fits, scope)
+    if (scope === primary && process.env.DSH_TEST_PRESET_MODEL_NARROW_SCREENSHOT)
+      await (await page.$(arch)).screenshot({ path: process.env.DSH_TEST_PRESET_MODEL_NARROW_SCREENSHOT })
+    await page.keyboard.press('Escape')
+  }
+  assert.equal(await page.evaluate(() => window.fixturePosts.length), 0, 'searching never saves')
 })
