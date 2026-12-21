@@ -18,8 +18,8 @@ const idPattern = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$/
 // Local statuses that mean the ticket needs no more work.
 const doneStatus = /^(?:done|closed|resolved|merged|completed|wontfix)$/i
 
-/** Run gh without a shell and parse its JSON output. */
-export async function runGh(cwd, args) {
+/** Run gh without a shell and return raw stdout text. */
+export async function runGhText(cwd, args) {
   let stdout
   try {
     ;({ stdout } = await exec('gh', args, {
@@ -37,7 +37,13 @@ export async function runGh(cwd, args) {
     error.notFound = /HTTP 404|Not Found/.test(detail)
     throw error
   }
-  return stdout.trim() ? JSON.parse(stdout) : null
+  return stdout.trim()
+}
+
+/** Run gh without a shell and parse its JSON output. */
+export async function runGh(cwd, args) {
+  const out = await runGhText(cwd, args)
+  return out ? JSON.parse(out) : null
 }
 
 /**

@@ -73,6 +73,11 @@ export const Config = z.object({
   workerIdleTimeoutMs: z.natural().max(2_147_483_647).default(0).volatile(),
   // What an integrated ticket imported from GitHub reports on its issue.
   trackerWriteback: z.union(['off', 'comment', 'close']).default('off').volatile(),
+  // Post-completion delivery for the integration branch: manual (keep branch),
+  // pr (push + create Draft PR/MR), or merge-ff (fast-forward + delete branch, falling back to Draft PR/MR).
+  onCompleteDelivery: z.union(['manual', 'pr', 'merge-ff']).default('manual').volatile(),
+  // PR/MR hosting platform: auto (github.com -> gh CLI, GitLab/LAN -> pure git push options), github, or gitlab.
+  prProvider: z.union(['auto', 'github', 'gitlab']).default('auto').volatile(),
   // Ask the captain for one code-review round when a run first completes.
   reviewOnComplete: z.boolean().default(false).volatile(),
   // How submitted tickets are verified and merged. Every value is accepted here so
@@ -200,6 +205,7 @@ export function captainSection({
   checks,
   agents,
   trackerWriteback,
+  onCompleteDelivery,
   reviewOnComplete,
   checkTimeoutMs,
   maxWorkers,
@@ -245,6 +251,11 @@ export function captainSection({
     reviewOnComplete === true
       ? 'This profile reviews each run once: the first completion notice asks you to append a separate reviewer ticket with dag_add. Put any fixes in further tickets; do not repeat the optional review after they land.'
       : '',
+    onCompleteDelivery === 'pr'
+      ? 'Post-completion delivery is set to pr: after final verification completes, the plugin automatically pushes the integration branch and creates a Draft PR/MR (unless overridden in Plan Review); do not push or open a duplicate PR yourself.'
+      : onCompleteDelivery === 'merge-ff'
+        ? 'Post-completion delivery is set to merge-ff: after final verification completes, the plugin automatically tries a fast-forward merge into base_ref and cleans up the integration branch, falling back to a Draft PR/MR if fast-forward is blocked (unless overridden in Plan Review); do not merge or push manually yourself.'
+        : '',
     'Only the top-level captain may use dag_* run-control tools (dag_run, dag_status, dag_pause, dag_resume, dag_retry, dag_cancel, dag_cleanup, dag_add, dag_import). Keep the runId. When dag_run returns mode staged, tell the user to review and approve the plan in the 「工单 · <runId>」 tab of the right sidebar, then end the turn; after starting, end the turn when only waiting remains. The host schedules work and notifies you. Use dag_status for inspection, dag_resume after a host restart, and dag_retry only after addressing the specified ticket blocker. dag_cleanup removes the worktrees and branches of integrated tickets in a run. dag_add appends tickets to a run: they need no user approval, may use profile checks or the checks already in the run manifest, and cannot add new commands. Never make repairs depend on a final verifier or add duplicate verification stages. Workers complete their own assignment and leave orchestration to the captain.',
   ]
     .filter(Boolean)
@@ -365,7 +376,7 @@ function setting(field, fallback) {
   return typeof field?.get === 'function' ? field.get() : (field ?? fallback)
 }
 
-export function apply(ctx, config = {}, { importer = importTickets, reporter = writeback } = {}) {
+export function apply(ctx, config = {}, { importer = importTickets, reporter = writeback, deliverer } = {}) {
   const settings = () => ({
     checks: setting(config.checks, {}),
     agents: setting(config.agents, builtinAgents),
@@ -378,6 +389,12 @@ export function apply(ctx, config = {}, { importer = importTickets, reporter = w
     workerTimeoutMs: setting(config.workerTimeoutMs, 0),
     workerIdleTimeoutMs: setting(config.workerIdleTimeoutMs, 0),
     trackerWriteback: writebackMode(setting(config.trackerWriteback, 'off')),
+    onCompleteDelivery: ['pr', 'merge-ff'].includes(setting(config.onCompleteDelivery, 'manual'))
+      ? setting(config.onCompleteDelivery, 'manual')
+      : 'manual',
+    prProvider: ['github', 'gitlab'].includes(setting(config.prProvider, 'auto'))
+      ? setting(config.prProvider, 'auto')
+      : 'auto',
     reviewOnComplete: setting(config.reviewOnComplete, false) === true,
     integrationMode: setting(config.integrationMode, 'end'),
     selectChecksByFiles: setting(config.selectChecksByFiles, true) === true,
@@ -635,6 +652,7 @@ export function apply(ctx, config = {}, { importer = importTickets, reporter = w
     rememberRun,
     haltDirectory: profileDir ? join(profileDir, 'dsh-agent-teams', 'halts') : undefined,
     writeback: reporter,
+    ...(deliverer ? { deliverer } : {}),
     // Approving a staged plan resolves every effective route before dispatch.
     validateRoutes: (tickets) => validateTicketRoutes(tickets, () => ctx.get('llm')),
     ...settings(),

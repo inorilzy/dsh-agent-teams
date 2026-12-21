@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { routeKey } from './agents.mjs'
 import { classifyTicketWait } from './run-diagnostics.mjs'
 import { fileOverlaps, isReadOnlyTicket } from './selection.mjs'
-import { approvedRouteOf, effectiveWorkerLimit, END_MODES, integrationOf, latestModelRoutes, latestUndeclared, latestWorkerReports, latestWorkerResults, planRevision, readIntegrity, readSupersessions, readWorkerLimit } from './store.mjs'
+import { approvedRouteOf, DELIVERY_MODES, effectiveWorkerLimit, END_MODES, integrationOf, latestModelRoutes, latestUndeclared, latestWorkerReports, latestWorkerResults, planRevision, readDeliveryConfig, readDeliveryState, readIntegrity, readSupersessions, readWorkerLimit } from './store.mjs'
 import { runTiming } from './timing.mjs'
 import { workerReportView } from './handoffs.mjs'
 import { publicWorkerLifecycle, readWorkerLifecycles } from './lifecycle.mjs'
@@ -374,10 +374,16 @@ export class RunCatalog {
       if (detail)
         selected = {
           ...summaryRow,
+          baseRef: data.baseRef ?? null,
+          ...(data.hasChanges !== undefined && { hasChanges: Boolean(data.hasChanges) }),
+          ...(data.deliveryConfig && { deliveryConfig: data.deliveryConfig }),
+          ...(data.delivery !== undefined && { delivery: data.delivery }),
           ...(cursor ? { eventCursor: cursor } : {}),
           verificationActivity,
           livePhaseRevision: coordinator.livePhaseRevision?.(file) ?? null,
           ...(data.cleanupPending ? { cleanupPending: true } : {}),
+          ...(data.deliveryPending ? { deliveryPending: true } : {}),
+          ...(data.delivering ? { delivering: data.delivering } : {}),
           reviewGate: Boolean(data.reviewGate || data.runReview),
           ...(data.runReview ? { runReview: data.runReview } : {}),
           ...(data.finalVerification ? { finalVerification: verificationView(data.finalVerification) } : {}),
@@ -482,7 +488,9 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
     db.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; BEGIN')
     const run = db
       .prepare(
-        `SELECT mode,diagnostic,ref AS integrationRef,tipSha AS verifiedSha,
+        `SELECT mode,diagnostic,ref AS integrationRef,baseSha,tipSha AS verifiedSha,
+        json_extract(manifest, '$.baseRef') AS baseRef,
+        json_extract(manifest, '$.delivery') AS deliveryJson,
         json_extract(manifest, '$.maxWorkers') AS maxWorkers,
         json_extract(manifest, '$.integration.mode') AS integrationMode, CASE WHEN json_type(manifest,'$.reviewGate') IS NOT NULL THEN manifest END AS manifestJson, policyHash FROM run
         WHERE singleton=1 AND runId=? AND parentId=?`,
@@ -502,7 +510,9 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
       counts.CANCELLED -= supersessions.size
     }
     // Use the writer's current-candidate rules; a historical verification or a Git receipt alone is insufficient.
-    const { integrationMode, manifestJson, policyHash, ...fields } = run
+    const { integrationMode, manifestJson, policyHash, baseSha, deliveryJson, ...fields } = run
+    const deliveryConfig = readDeliveryConfig(db, deliveryJson ? JSON.parse(deliveryJson) : undefined)
+    const delivery = readDeliveryState(db, run.verifiedSha)
     const finalVerification = readFinalVerification(db)
     const needsChecks = END_MODES.has(integrationMode) || Boolean(finalVerification)
     const ready = run.mode !== 'cancelled' && !run.diagnostic && total > 0 &&
@@ -514,6 +524,9 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
     const rawMaxWorkers = readWorkerLimit(db, run.maxWorkers)
     const result = {
       ...fields,
+      hasChanges: Boolean(run.verifiedSha && baseSha && run.verifiedSha !== baseSha),
+      deliveryConfig,
+      delivery,
       ...(runReview ? { runReview } : {}),
       maxWorkers: effectiveWorkerLimit(rawMaxWorkers, globalLimit),
       // Kept raw so a later host-limit change re-applies without reopening the ledger.
@@ -1008,8 +1021,9 @@ export function mountApproval(ctx, catalog, coordinator, getLlm = () => undefine
       } catch {
         return new Response('Invalid approval request', { status: 400, headers: noStore })
       }
-      const { key, action, choices, memberDefaults, maxWorkers, revision, candidateKey, findings } = body ?? {}
+      const { key, action, choices, memberDefaults, maxWorkers, deliveryMode, revision, candidateKey, findings } = body ?? {}
       const supersede = action === 'supersede'
+      const deliver = action === 'deliver_merge' || action === 'deliver_pr'
       const { id, attempt, replacementId, replacementSha, tipSha, reason } = body ?? {}
       const validId = (value) => typeof value === 'string' && /^[A-Za-z0-9_.-]{1,80}$/.test(value)
       const validSha = (value) => typeof value === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value)
@@ -1017,13 +1031,15 @@ export function mountApproval(ctx, catalog, coordinator, getLlm = () => undefine
       if (
         typeof key !== 'string' ||
         !/^[0-9a-f]{64}$/.test(key) ||
-        (!review && !supersede && !['approve', 'discard'].includes(action)) ||
+        (!review && !supersede && !deliver && !['approve', 'discard'].includes(action)) ||
+        (deliver && !validSha(tipSha)) ||
         (supersede && (!validId(id) || !validId(replacementId) || id === replacementId ||
           !Number.isSafeInteger(attempt) || attempt < 1 || !validSha(replacementSha) || !validSha(tipSha) ||
           typeof reason !== 'string' || !reason.trim() || reason.length > 2000)) ||
         (review && (typeof candidateKey !== 'string' || !/^[0-9a-f]{64}$/.test(candidateKey) ||
           typeof findings !== 'string' || findings.length > 2000)) ||
         (action === 'approve' && (!Array.isArray(choices) || (memberDefaults !== undefined && !Array.isArray(memberDefaults)))) ||
+        (deliveryMode !== undefined && !DELIVERY_MODES.includes(deliveryMode)) ||
         (maxWorkers !== undefined && (!Number.isInteger(maxWorkers) || maxWorkers < 1 || maxWorkers > 32)) ||
         // An old client sends no revision; the coordinator answers with a
         // refresh/upgrade diagnostic. A non-string or oversized one is malformed.
@@ -1054,14 +1070,17 @@ export function mountApproval(ctx, catalog, coordinator, getLlm = () => undefine
           action === 'approve'
             ? await coordinator.approve(entry.file, choices, {
                 ...(maxWorkers !== undefined && { maxWorkers }),
+                ...(deliveryMode !== undefined && { deliveryMode }),
                 ...(memberDefaults !== undefined && { memberDefaults }),
                 ...(revision !== undefined && { revision }),
               })
-            : review
-              ? await coordinator.review(entry.file, candidateKey, action === 'review_approve' ? 'approved' : 'changes_requested', findings)
-              : supersede
-                ? await coordinator.supersede(entry.file, { id, attempt, replacementId, replacementSha, tipSha, reason })
-                : await coordinator.discard(entry.file)
+            : deliver
+              ? await coordinator.deliver(entry.file, action === 'deliver_merge' ? 'merge-ff' : 'pr', { tipSha })
+              : review
+                ? await coordinator.review(entry.file, candidateKey, action === 'review_approve' ? 'approved' : 'changes_requested', findings)
+                : supersede
+                  ? await coordinator.supersede(entry.file, { id, attempt, replacementId, replacementSha, tipSha, reason })
+                  : await coordinator.discard(entry.file)
         return Response.json(snapshot, { headers: noStore })
       } catch (error) {
         const message = displayDiagnostic(error?.message) || 'Approval failed'

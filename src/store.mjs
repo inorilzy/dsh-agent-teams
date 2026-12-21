@@ -16,8 +16,18 @@ import {
   candidateKey, finalCriteria, parseVerifierReceipt, readFinalChecks, readFinalVerification,
 } from './final-verification.mjs'
 import { normalizeReviewGate, reviewCandidate } from './review-gate.mjs'
+import { DELIVERY_MODES, PR_PROVIDERS } from './delivery.mjs'
 
-export { AUTO_READ_ONLY_AGENT_KINDS, inferTicketKind, isReadOnlyTicket, READ_ONLY_KINDS, WORKER_OUTCOMES, parseWorkerOutcome }
+export {
+  AUTO_READ_ONLY_AGENT_KINDS,
+  DELIVERY_MODES,
+  PR_PROVIDERS,
+  inferTicketKind,
+  isReadOnlyTicket,
+  READ_ONLY_KINDS,
+  WORKER_OUTCOMES,
+  parseWorkerOutcome,
+}
 export const READ_ONLY_REPORT_ARTIFACT = 'report.md'
 export const READ_ONLY_REPORT_LIMIT = 64 * 1024
 const CODE_KINDS = Object.freeze(new Set(['code', 'coding', 'implementation', 'work']))
@@ -866,6 +876,98 @@ function integrationMode(value, field) {
   return value
 }
 
+function normalizeDelivery(raw, defaults) {
+  let mode
+  let prProvider
+  if (typeof raw === 'string') {
+    mode = raw
+  } else if (raw !== undefined) {
+    record(raw, 'delivery')
+    mode = raw.mode
+    prProvider = raw.prProvider ?? raw.pr_provider
+  }
+  mode ??= defaults.onCompleteDelivery ?? 'manual'
+  prProvider ??= defaults.prProvider ?? 'auto'
+  if (!DELIVERY_MODES.includes(mode))
+    throw new TypeError('delivery.mode must be one of ' + DELIVERY_MODES.join(', '))
+  if (!PR_PROVIDERS.includes(prProvider))
+    throw new TypeError('delivery.prProvider must be one of ' + PR_PROVIDERS.join(', '))
+  return { mode, prProvider }
+}
+
+/**
+ * Read a ledger's effective post-completion delivery config:
+ * approval-time `deliveryMode` override (when chosen in Plan Review) > manifest delivery > defaults.
+ */
+export function readDeliveryConfig(db, manifestDelivery) {
+  const row = db
+    .prepare("SELECT details FROM events WHERE type='run_approved' ORDER BY rowid DESC LIMIT 1")
+    .get()
+  const chosen = row ? JSON.parse(row.details).deliveryMode : undefined
+  const base = manifestDelivery !== undefined
+    ? manifestDelivery
+    : JSON.parse(db.prepare('SELECT manifest FROM run WHERE singleton=1').get()?.manifest ?? '{}').delivery
+  const mode = DELIVERY_MODES.includes(chosen)
+    ? chosen
+    : DELIVERY_MODES.includes(base?.mode)
+      ? base.mode
+      : 'manual'
+  const prProvider = PR_PROVIDERS.includes(base?.prProvider) ? base.prProvider : 'auto'
+  return { mode, prProvider }
+}
+
+const DELIVERY_EVENT_TYPES = Object.freeze([
+  'delivery_merged',
+  'delivery_pr_created',
+  'delivery_failed',
+  'delivery_skipped',
+])
+
+/**
+ * Read the latest post-completion delivery outcome recorded for a specific verified tipSha.
+ * Returns null if no delivery has been recorded for this tipSha (including older ledgers).
+ */
+export function readDeliveryState(db, tipSha) {
+  if (!tipSha) return null
+  const row = db
+    .prepare(
+      `SELECT type, message, details, createdAt FROM events
+       WHERE type IN ('delivery_merged','delivery_pr_created','delivery_failed','delivery_skipped')
+       ORDER BY rowid DESC LIMIT 1`,
+    )
+    .get()
+  if (!row) return null
+  let details
+  try { details = JSON.parse(row.details) ?? {} } catch { return null }
+  if (details.tipSha !== tipSha) return null
+  const status = row.type.slice('delivery_'.length)
+  return {
+    status,
+    tipSha: details.tipSha,
+    ...(details.baseRef !== undefined && { baseRef: details.baseRef }),
+    ...(details.targetBranch !== undefined && { targetBranch: details.targetBranch }),
+    ...(details.branch !== undefined && { branch: details.branch }),
+    ...(details.branchDeleted !== undefined && { branchDeleted: Boolean(details.branchDeleted) }),
+    ...(details.branchDeleteSkippedReason && { branchDeleteSkippedReason: details.branchDeleteSkippedReason }),
+    ...(details.alreadyMerged !== undefined && { alreadyMerged: Boolean(details.alreadyMerged) }),
+    ...(details.remote && { remote: details.remote }),
+    ...(details.provider && { provider: details.provider }),
+    ...(details.url !== undefined && { url: details.url }),
+    ...(details.number !== undefined && { number: details.number }),
+    ...(details.draft !== undefined && { draft: Boolean(details.draft) }),
+    ...(details.reused !== undefined && { reused: Boolean(details.reused) }),
+    ...(details.automatic !== undefined && { automatic: Boolean(details.automatic) }),
+    ...(details.action && { action: details.action }),
+    ...(details.fallbackFrom && { fallbackFrom: details.fallbackFrom }),
+    ...(details.fallbackReason && { fallbackReason: details.fallbackReason }),
+    ...(details.fallbackAttempted !== undefined && { fallbackAttempted: Boolean(details.fallbackAttempted) }),
+    ...(details.fallbackError && { fallbackError: details.fallbackError }),
+    ...(details.error && { error: details.error }),
+    ...(details.reason && { reason: details.reason }),
+    at: row.createdAt,
+  }
+}
+
 function normalizeIntegration(raw, defaults) {
   if (raw !== undefined) record(raw, 'integration')
   const mode = integrationMode(raw?.mode ?? defaults.integrationMode ?? 'each', 'integration.mode')
@@ -979,6 +1081,7 @@ export function normalizeManifest(input, checkRegistry = {}, agentRegistry = {},
   const usagePrices = normalizePrices(input.usagePrices ?? input.usage_prices)
   const specSnapshot = normalizeSpecSnapshot(input.specSnapshot ?? input.spec_snapshot)
   const integration = normalizeIntegration(input.integration, defaults)
+  const delivery = normalizeDelivery(input.delivery ?? input.onCompleteDelivery ?? input.on_complete_delivery, defaults)
   const used = new Set(tickets.flatMap((t) => t.verify))
   const checkMeta = normalizeCheckMeta(input.check_meta ?? input.checkMeta, defaults.checkMeta, used)
   // Optional fields (including maxWorkers) are written only when explicitly set,
@@ -996,6 +1099,9 @@ export function normalizeManifest(input, checkRegistry = {}, agentRegistry = {},
     ...(externalInputs.length ? { externalInputs } : {}),
     ...(Object.keys(checks).length ? { checks } : {}),
     ...(integration.mode !== 'each' || integration.selectChecksByFiles ? { integration } : {}),
+    ...(delivery.mode !== 'manual' || delivery.prProvider !== 'auto'
+      ? { delivery: { mode: delivery.mode, ...(delivery.prProvider !== 'auto' ? { prProvider: delivery.prProvider } : {}) } }
+      : {}),
     ...(Object.keys(checkMeta).length ? { checkMeta } : {}),
   }
 }
@@ -1335,9 +1441,11 @@ export class RunStore {
    * @param tickets - every ticket definition of the run, with its approved agent fields.
    * @returns true when the run was staged and is now active.
    */
-  approve(tickets, { maxWorkers, memberDefaults } = {}) {
+  approve(tickets, { maxWorkers, memberDefaults, deliveryMode } = {}) {
     if (maxWorkers !== undefined && !isWorkerLimit(maxWorkers))
       throw new TypeError('maxWorkers must be an integer from 1 to 32')
+    if (deliveryMode !== undefined && !DELIVERY_MODES.includes(deliveryMode))
+      throw new TypeError('deliveryMode must be one of ' + DELIVERY_MODES.join(', '))
     if (!Array.isArray(tickets))
       throw new TypeError('approval must list the run ticket set in order')
     return this.#transaction(() => {
@@ -1459,9 +1567,20 @@ export class RunStore {
       const details = maxWorkers === undefined ? { planChecks } : { planChecks, maxWorkers }
       if (memberDefaults?.length) details.memberDefaults = memberDefaults
       if (expansions.length) details.expansions = expansions
+      if (deliveryMode !== undefined) details.deliveryMode = deliveryMode
       this.#event('run_approved', null, 'Plan approved by the user; dispatch started', details, true)
       return true
     })
+  }
+
+  /** Effective post-completion delivery config (approval override, else manifest, else default). */
+  deliveryConfig() {
+    return readDeliveryConfig(this.#db, this.meta()?.manifest?.delivery)
+  }
+
+  /** Latest delivery outcome recorded for tipSha, or null if undelivered. */
+  deliveryState(tipSha = this.meta()?.tipSha) {
+    return readDeliveryState(this.#db, tipSha)
   }
 
   /** Explicit per-run worker cap (approval override, else manifest maxWorkers), or null when omitted. */
@@ -2880,6 +2999,15 @@ export class RunStore {
       })
       return true
     })
+  }
+
+  /** Record the result of post-completion delivery (merged, pr_created, failed, skipped). */
+  recordDelivery(status, message, details = {}, notify = false) {
+    const type = 'delivery_' + status
+    if (!DELIVERY_EVENT_TYPES.includes(type)) throw new TypeError('invalid delivery status: ' + status)
+    text(message, 'delivery message')
+    record(details, 'delivery details')
+    this.#transaction(() => this.#event(type, null, message, details, notify))
   }
 
   /** Record the result of reporting an integrated ticket back to its tracker issue. */
