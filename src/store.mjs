@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { formatRoute, normalizeFallbackModels } from './agents.mjs'
-import { compileGlob, isReadOnlyTicket, READ_ONLY_KINDS } from './selection.mjs'
+import { AUTO_READ_ONLY_AGENT_KINDS, compileGlob, inferTicketKind, isReadOnlyTicket, READ_ONLY_KINDS } from './selection.mjs'
 import { decodeWorkerReport, normalizeWorkerReport, parseWorkerOutcome, WORKER_OUTCOMES, WORKER_REPORT_LIMIT } from './handoffs.mjs'
 import { readWorkerLifecycles } from './lifecycle.mjs'
 import { dispatchForTicket, dispatchPhases, latestDispatches } from './dispatch.mjs'
@@ -17,7 +17,7 @@ import {
 } from './final-verification.mjs'
 import { normalizeReviewGate, reviewCandidate } from './review-gate.mjs'
 
-export { isReadOnlyTicket, READ_ONLY_KINDS, WORKER_OUTCOMES, parseWorkerOutcome }
+export { AUTO_READ_ONLY_AGENT_KINDS, inferTicketKind, isReadOnlyTicket, READ_ONLY_KINDS, WORKER_OUTCOMES, parseWorkerOutcome }
 export const READ_ONLY_REPORT_ARTIFACT = 'report.md'
 export const READ_ONLY_REPORT_LIMIT = 64 * 1024
 const CODE_KINDS = Object.freeze(new Set(['code', 'coding', 'implementation', 'work']))
@@ -25,15 +25,40 @@ const MAX_FANOUT_MODELS = 32
 
 /** Whether a ticket uses the verifier/acceptance role. */
 export function isVerifierTicket(ticket) {
-  return Boolean(
-    ticket?.agent === 'verifier' ||
-      /read_image|screenshot/i.test(ticket?.agentSpec?.instructions ?? ''),
-  )
+  return ticket?.agent === 'verifier'
+}
+
+/**
+ * Re-evaluate automatic read-only kind inference when an omitted or inferred
+ * ticket's owner changes at plan approval (including cloneOf siblings).
+ * Explicit kinds (`Boolean(oldTicket?.kind) && !oldTicket?.kindInferred`) are never overwritten.
+ */
+export function reconcileInferredKind(oldTicket, nextTicket) {
+  if (oldTicket?.kind && !oldTicket?.kindInferred) return nextTicket
+  const inferred = inferTicketKind({
+    ...nextTicket,
+    kind: oldTicket?.kind,
+    kindInferred: Boolean(oldTicket?.kindInferred),
+  })
+  const out = { ...nextTicket }
+  if (inferred.kindInferred && inferred.kind) {
+    out.kind = inferred.kind
+    out.kindInferred = true
+  } else {
+    delete out.kind
+    delete out.kindInferred
+    if (oldTicket?.kindInferred && Array.isArray(out.produces)) {
+      const filtered = out.produces.filter((p) => (typeof p === 'string' ? p : p?.name) !== READ_ONLY_REPORT_ARTIFACT)
+      if (filtered.length) out.produces = filtered
+      else delete out.produces
+    }
+  }
+  return out
 }
 
 /** Tickets permitted to complete without a Git commit when declaring `no_changes`. */
 export function allowsNoChangesCompletion(ticket) {
-  return isReadOnlyTicket(ticket) || isVerifierTicket(ticket)
+  return !ticket?.finalVerifier && (isReadOnlyTicket(ticket) || isVerifierTicket(ticket))
 }
 
 // Only an explicit owner receipt resolves a cancelled leaf for completion.
@@ -423,13 +448,29 @@ function normalizeTickets(list, checkRegistry, agentRegistry) {
     const rawKey = origId.toLowerCase()
     if (rawNames.has(rawKey)) throw new TypeError('duplicate ticket ID (case-insensitive): ' + origId)
     rawNames.add(rawKey)
-    if (raw.kind !== undefined && !CODE_KINDS.has(raw.kind) && !READ_ONLY_KINDS.has(raw.kind)) {
-      throw new TypeError(
-        origId +
-          ': unsupported ticket kind ' +
-          raw.kind +
-          ' (supported kinds: code, coding, implementation, work, readonly, read-only, review, audit, explore)',
-      )
+    let explicitKind
+    if (raw.kind !== undefined) {
+      if (typeof raw.kind !== 'string') {
+        throw new TypeError(
+          origId +
+            ': unsupported ticket kind ' +
+            raw.kind +
+            ' (supported kinds: code, coding, implementation, work, readonly, read-only, review, audit, explore)',
+        )
+      }
+      const trimmedKind = raw.kind.trim()
+      if (trimmedKind) {
+        const lowerKind = trimmedKind.toLowerCase()
+        if (!CODE_KINDS.has(lowerKind) && !READ_ONLY_KINDS.has(lowerKind)) {
+          throw new TypeError(
+            origId +
+              ': unsupported ticket kind ' +
+              raw.kind +
+              ' (supported kinds: code, coding, implementation, work, readonly, read-only, review, audit, explore)',
+          )
+        }
+        explicitKind = lowerKind
+      }
     }
     const title = text(raw.title, origId + '.title')
     const prompt = text(raw.prompt ?? raw.description ?? title, origId + '.prompt')
@@ -438,8 +479,8 @@ function normalizeTickets(list, checkRegistry, agentRegistry) {
     // already integrated still run on its candidate.
     const verify = strings(raw.verify, origId + '.verify', safeId)
     verify.forEach((name) => commandExists(checkRegistry, name))
-    if (isReadOnlyTicket(raw) && verify.length > 0) {
-      throw new TypeError(origId + ': read-only ticket (' + raw.kind + ') cannot declare verify checks')
+    if (explicitKind && !raw.kindInferred && isReadOnlyTicket(explicitKind) && verify.length > 0) {
+      throw new TypeError(origId + ': read-only ticket (' + explicitKind + ') cannot declare verify checks')
     }
     const acceptance = strings(raw.acceptance, origId + '.acceptance')
     const final = raw.finalVerifier ?? raw.final_verifier
@@ -486,6 +527,18 @@ function normalizeTickets(list, checkRegistry, agentRegistry) {
               : baseSpec?.model
                 ? formatRoute(baseSpec)
                 : (entryAgent ?? '#' + (index + 1))
+        const inferred = inferTicketKind({
+          kind: explicitKind,
+          kindInferred: raw.kindInferred === true,
+          finalVerifier: Boolean(final),
+          files,
+          produces,
+          verify,
+          agent: entryAgent,
+        })
+        if (isReadOnlyTicket(inferred) && verify.length > 0) {
+          throw new TypeError(siblingId + ': read-only ticket (' + inferred.kind + ') cannot declare verify checks')
+        }
         siblingIds.push(siblingId)
         drafts.push({
           base: {
@@ -496,7 +549,8 @@ function normalizeTickets(list, checkRegistry, agentRegistry) {
             verify: [...verify],
             acceptance: [...acceptance],
             ...(final && { finalVerifier: true }),
-            ...(raw.kind !== undefined && { kind: raw.kind }),
+            ...(inferred.kind !== undefined && { kind: inferred.kind }),
+            ...(inferred.kindInferred && { kindInferred: true }),
             ...(files.length && { files: [...files] }),
             ...(produces !== undefined && { produces: [...produces] }),
             ...(consumes !== undefined && { consumes: [...consumes] }),
@@ -534,6 +588,18 @@ function normalizeTickets(list, checkRegistry, agentRegistry) {
     const fanoutFrom = raw.fanoutFrom !== undefined ? safeId(raw.fanoutFrom, origId + '.fanoutFrom') : undefined
     const instanceLabel =
       raw.instanceLabel !== undefined ? text(raw.instanceLabel, origId + '.instanceLabel').trim() : undefined
+    const inferred = inferTicketKind({
+      kind: explicitKind,
+      kindInferred: raw.kindInferred === true,
+      finalVerifier: Boolean(final),
+      files,
+      produces,
+      verify,
+      agent,
+    })
+    if (isReadOnlyTicket(inferred) && verify.length > 0) {
+      throw new TypeError(origId + ': read-only ticket (' + inferred.kind + ') cannot declare verify checks')
+    }
 
     drafts.push({
       base: {
@@ -544,7 +610,8 @@ function normalizeTickets(list, checkRegistry, agentRegistry) {
         verify,
         acceptance,
         ...(final && { finalVerifier: true }),
-        ...(raw.kind !== undefined && { kind: raw.kind }),
+        ...(inferred.kind !== undefined && { kind: inferred.kind }),
+        ...(inferred.kindInferred && { kindInferred: true }),
         // Kept only when non-empty, so a manifest without files keeps its exact JSON and run identity.
         ...(files.length && { files }),
         ...(produces !== undefined && { produces }),
@@ -1113,8 +1180,25 @@ export class RunStore {
     }
   }
 
+  #savepoint = 0
+
   #transaction(work) {
-    return sqliteTransaction(this.#db, work)
+    if (!this.#db.isTransaction) return sqliteTransaction(this.#db, work)
+    const name = 'sp_' + ++this.#savepoint
+    this.#db.exec('SAVEPOINT ' + name)
+    try {
+      const value = work()
+      this.#db.exec('RELEASE SAVEPOINT ' + name)
+      return value
+    } catch (error) {
+      try {
+        if (this.#db.isTransaction) {
+          this.#db.exec('ROLLBACK TO SAVEPOINT ' + name)
+          this.#db.exec('RELEASE SAVEPOINT ' + name)
+        }
+      } catch {}
+      throw error
+    }
   }
 
   #event(type, ticket, message, details = {}, notify = false) {
@@ -1300,11 +1384,12 @@ export class RunStore {
       const approvedExisting = plan.map((old, i) => {
         const entry = baseEntries[i]
         const { agent, agentSpec: _spec, route: _route, ...rest } = old
-        const next = { ...rest }
+        let next = { ...rest }
         // A staged append also extends the terminal barrier.
         if (old.finalVerifier) next.dependsOn = this.get(old.id).dependsOn
         if (entry.agent !== undefined) next.agent = safeId(entry.agent, old.id + '.agent')
         if (entry.agentSpec !== undefined) next.agentSpec = record(entry.agentSpec, old.id + '.agentSpec')
+        next = reconcileInferredKind(old, next)
         if (entry.fanoutFrom !== undefined) next.fanoutFrom = safeId(entry.fanoutFrom, old.id + '.fanoutFrom')
         else if (clonesBySource.has(old.id)) next.fanoutFrom = old.fanoutFrom ?? old.id
         if (entry.instanceLabel !== undefined)
@@ -1318,6 +1403,7 @@ export class RunStore {
 
       const expansions = []
       if (!cloneEntries.length) {
+        checkGraph(approvedExisting, run.manifest.externalInputs ?? [])
         const update = this.#db.prepare('UPDATE tickets SET definition=? WHERE id=?')
         for (const t of approvedExisting) update.run(JSON.stringify(t), t.id)
       } else {
@@ -1328,9 +1414,10 @@ export class RunStore {
           const src = planById.get(existing.id)
           for (const c of clones) {
             const { agent: _a, agentSpec: _s, route: _r, ...rest } = src
-            const next = { ...rest, id: c.id }
+            let next = { ...rest, id: c.id }
             if (c.agent !== undefined) next.agent = safeId(c.agent, c.id + '.agent')
             if (c.agentSpec !== undefined) next.agentSpec = record(c.agentSpec, c.id + '.agentSpec')
+            next = reconcileInferredKind(src, next)
             next.fanoutFrom =
               c.fanoutFrom !== undefined ? safeId(c.fanoutFrom, c.id + '.fanoutFrom') : (src.fanoutFrom ?? src.id)
             const derived = formatRoute(next.agentSpec)
@@ -1560,12 +1647,13 @@ export class RunStore {
     return this.#db.prepare("SELECT createdAt FROM events WHERE type='run_started' ORDER BY rowid LIMIT 1").get().createdAt
   }
 
-  claim(id, { baseSha, childId, path, branch, dispatchVersion, maxWorkers }) {
+  claim(id, { baseSha, childId, path, branch, dispatchVersion, maxWorkers, refreshBase = false }) {
     for (const [field, value] of Object.entries({ baseSha, childId, path })) text(value, field)
     if (branch !== null) text(branch, 'branch')
     if (dispatchVersion !== undefined && dispatchVersion !== 1) throw new TypeError('unsupported dispatch version')
     if (maxWorkers !== undefined && !isWorkerLimit(maxWorkers))
       throw new RangeError('maxWorkers must be an integer between 1 and 32')
+    if (typeof refreshBase !== 'boolean') throw new TypeError('refreshBase must be a boolean')
     return this.#transaction(() => {
       const run = this.meta()
       if (!run || run.mode !== 'active') return null
@@ -1581,7 +1669,11 @@ export class RunStore {
       if (!previous.finalVerifier && previous.attempt === 0) {
         if (baseSha !== run.tipSha) return null
       } else if (!previous.finalVerifier) {
-        if (previous.baseSha !== baseSha) return null
+        if (readOnly || previous.path === null || refreshBase) {
+          if (baseSha !== run.tipSha) return null
+        } else if (previous.baseSha !== baseSha) {
+          return null
+        }
         if (!readOnly && previous.path !== null && (previous.branch !== branch || previous.path !== path)) return null
       }
       const retired = this.#db.prepare('SELECT 1 FROM retired_resources WHERE kind=? AND value=?')
@@ -1882,9 +1974,10 @@ export class RunStore {
     })
   }
 
-  move(id, lease, from, to, patch = {}, details = {}) {
+  move(id, lease, from, to, patch = {}, eventDetails = {}) {
     if (!MOVES[from]?.includes(to)) throw new TypeError('invalid ticket transition: ' + from + ' -> ' + to)
     const entries = Object.entries(record(patch, 'patch'))
+    const extra = eventDetails === undefined ? {} : record(eventDetails, 'eventDetails')
     for (const [field, value] of entries) {
       if (!EDITABLE.has(field)) throw new TypeError('unsupported ticket field: ' + field)
       if (value !== null && typeof value !== 'string') throw new TypeError('invalid value for ' + field)
@@ -1917,7 +2010,7 @@ export class RunStore {
         to.toLowerCase(),
         ticket,
         patch.message ?? id + ' ' + to,
-        { from, to, lease, ...patch, ...details },
+        { ...extra, from, to, lease, ...patch },
         RETRYABLE_STATUSES.has(to),
       )
       return true
@@ -1927,10 +2020,11 @@ export class RunStore {
   // Stage a bounded declaration before reading the inbox. It is not an accepted
   // report and is never exposed to consumers. One slot per producer; the exact
   // execution identity and Git source must still match on adoption.
-  stageHandoff(row, sourceSha, { detail, detailTruncated }) {
+  stageHandoff(row, sourceSha, { detail, detailTruncated, parsedOutcome }) {
     const report = JSON.stringify({
       detail: typeof detail === 'string' ? detail.slice(0, WORKER_REPORT_LIMIT) : undefined,
       detailTruncated: detailTruncated === true || detail?.length > WORKER_REPORT_LIMIT,
+      ...(parsedOutcome && { parsedOutcome }),
     })
     return this.#db.prepare(`INSERT OR REPLACE INTO pending_handoffs
       SELECT id,attempt,childId,lease,?,? FROM tickets
@@ -1945,7 +2039,7 @@ export class RunStore {
     return pending ? JSON.parse(pending.report) : null
   }
 
-  #storeHandoff(ticket, run, sourceSha, { detail, detailTruncated, parsedOutcome = null, artifacts = [] }) {
+  #storeHandoff(ticket, run, sourceSha, { detail, detailTruncated, parsedOutcome, artifacts = [] }) {
     const { id, attempt, childId, lease } = ticket
     const report = normalizeWorkerReport(detail, detailTruncated, parsedOutcome)
     if (artifacts.length) {
@@ -1995,7 +2089,7 @@ export class RunStore {
   completeReadOnly(
     id,
     lease,
-    { attempt, childId, reviewedSha, message, detail, detailTruncated, parsedOutcome = null, artifacts = [], complete = true },
+    { attempt, childId, reviewedSha, message, detail, detailTruncated, parsedOutcome, artifacts = [], complete = true },
   ) {
     return this.#completeWithoutCommit(id, lease, {
       attempt,
@@ -2019,7 +2113,7 @@ export class RunStore {
   completeNoChanges(
     id,
     lease,
-    { attempt, childId, reviewedSha, message, detail, detailTruncated, parsedOutcome = null, artifacts = [], complete = true },
+    { attempt, childId, reviewedSha, message, detail, detailTruncated, parsedOutcome, artifacts = [], complete = true },
   ) {
     return this.#completeWithoutCommit(id, lease, {
       attempt,
@@ -2146,7 +2240,7 @@ export class RunStore {
       message,
       detail,
       detailTruncated = false,
-      parsedOutcome = null,
+      parsedOutcome,
     },
   ) {
     if (!RETRYABLE_STATUSES.has(status)) throw new TypeError('invalid worker outcome status: ' + status)
@@ -2169,13 +2263,20 @@ export class RunStore {
         return false
       }
       if (run.mode === 'cancelled' && status !== 'NEEDS_ATTENTION') return false
-      const changed = this.#db
-        .prepare("UPDATE tickets SET status=?, message=? WHERE id=? AND status='RUNNING' AND lease=?")
-        .run(status, message, id, lease)
-      if (changed.changes !== 1) return false
-      const updated = this.get(id)
+      const moved = this.move(
+        id,
+        lease,
+        'RUNNING',
+        status,
+        { message },
+        {
+          ...(effectiveOutcome && { outcome: effectiveOutcome }),
+          ...(effectiveReason && { reason: effectiveReason }),
+        },
+      )
+      if (!moved) return false
       if (report) {
-        this.#event('worker_report', updated, 'Worker final report recorded', {
+        this.#event('worker_report', this.get(id), 'Worker final report recorded', {
           ...report,
           ...(effectiveOutcome && { outcome: effectiveOutcome }),
           ...(effectiveReason && { reason: effectiveReason }),
@@ -2187,20 +2288,6 @@ export class RunStore {
           sourceSha: null,
         })
       }
-      this.#event(
-        status.toLowerCase(),
-        updated,
-        message,
-        {
-          from: 'RUNNING',
-          to: status,
-          lease,
-          message,
-          ...(effectiveOutcome && { outcome: effectiveOutcome }),
-          ...(effectiveReason && { reason: effectiveReason }),
-        },
-        true,
-      )
       return true
     })
   }
@@ -2220,7 +2307,7 @@ export class RunStore {
       detailTruncated = false,
       outcome = null,
       reason = null,
-      parsedOutcome = null,
+      parsedOutcome,
     },
   ) {
     const report = normalizeWorkerReport(detail, detailTruncated, parsedOutcome)
@@ -2434,7 +2521,7 @@ export class RunStore {
     if (!reason.trim() || reason.length > 2000) throw new Error('A reason of 1 to 2000 characters is required')
     return this.#transaction(() => {
       const run = this.meta(), old = this.get(id), next = this.get(replacementId)
-      if (run?.mode !== 'active' || run.tipSha !== tipSha || old?.status !== 'NEEDS_ATTENTION' ||
+      if (run?.mode !== 'active' || run.tipSha !== tipSha || !RETRYABLE_STATUSES.has(old?.status) ||
           old.attempt !== attempt || old.attempt < 1 || old.landedSha || next?.status !== 'INTEGRATED' ||
           !replacementSha || next.landedSha !== replacementSha ||
           old.finalVerifier || next.finalVerifier ||
@@ -2734,7 +2821,8 @@ export class RunStore {
   retry(id, { isolated = false } = {}) {
     if (typeof isolated !== 'boolean') throw new TypeError('isolated must be a boolean')
     return this.#transaction(() => {
-      if (this.meta()?.mode === 'cancelled') return false
+      const run = this.meta()
+      if (!run || run.mode === 'cancelled') return false
       const ticket = this.get(id)
       if (!ticket || !RETRYABLE_STATUSES.has(ticket.status) || this.#hasIntent(id)) return false
       if (isolated) {
@@ -2742,10 +2830,10 @@ export class RunStore {
         for (const [kind, value] of resourceKeys(ticket)) reserve.run(kind, value)
         this.#db
           .prepare(
-            `UPDATE tickets SET status='PENDING',lease=NULL,path=NULL,branch=NULL,childId=NULL,
+            `UPDATE tickets SET status='PENDING',lease=NULL,baseSha=?,path=NULL,branch=NULL,childId=NULL,
           sourceSha=NULL,retryAt=0,autoRetries=0 WHERE id=?`,
           )
-          .run(id)
+          .run(run.tipSha, id)
         const { path, branch, childId, attempt, lease, baseSha, sourceSha } = ticket
         this.#event(
           'isolated_retry_requested',
@@ -2753,6 +2841,11 @@ export class RunStore {
           'Retry in a new isolated worktree; original checkout preserved',
           { path, branch, childId, attempt, lease, baseSha, sourceSha },
         )
+      } else if (isReadOnlyTicket(ticket)) {
+        this.#db
+          .prepare("UPDATE tickets SET status='PENDING', lease=NULL, baseSha=?, retryAt=0, autoRetries=0 WHERE id=?")
+          .run(run.tipSha, id)
+        this.#event('retry_requested', ticket, 'Ticket retry requested', { oldLease: ticket.lease })
       } else {
         this.#db
           .prepare("UPDATE tickets SET status='PENDING', lease=NULL, retryAt=0, autoRetries=0 WHERE id=?")

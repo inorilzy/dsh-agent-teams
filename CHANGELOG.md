@@ -9,6 +9,9 @@
 - **派工与导入恢复**（#84）：修复账本写入故障后任务假运行、停机后的发布保护和重试漏收交接产物；批准并发不会被重复提交覆盖，追加及自动修复沿用已批准的成员默认路由。导入支持补票及保留父 spec 与附件补充。
 - **按主会话隔离并发与精准等待原因**：全局配置统一为「每个会话最大并发 Worker 数量」与「每个会话该模板最大并发 Worker 数量」，调度器按顶层主会话（`parentId`）独立统计并发与模板名额并在同会话内唤醒；看板在工单运行期间也明确展示依赖进度、会话名额、模板名额、宿主冷却、退避重试与预算等待原因。
 - **大团队图形化协作、只读工单与多模型并行**：团队协作取消 6 人与窄栏下拉退化，自适应支持 17+ 成员与短模型胶囊；新增只读工单类型（`review`/`audit`/`explore`/`readonly`），走只读检出与工具白名单并自动落盘 `report.md`；支持清单 `models` 扇出与执行前计划审查「+ 添加并行模型」克隆兄弟实例。
+- **`worker-outcome` 显式结果协议与全路径报告持久化**：普通与只读 worker 支持通过 `DAG-Outcome: done|no_changes|failed|blocked` 或结构化 JSON `outcome` 显式声明结果（兼容 Markdown 加粗/斜体/列表/引用/反引号与占位示例行过滤；显式填写非法值时 fail-closed 转入 `NEEDS_ATTENTION` 并保留报告与原始值诊断）；新增独立的 `REJECTED`（验收未通过）与 `BLOCKED`（已受阻）状态并自动迁移历史账本；只读工单与非终验 `verifier` 工单支持 `no_changes` 无提交完成并落盘 `report.md`（导入的 `verifier` 无提交完成同步触发 GitHub issue 回写），所有结束路径均持久化最终报告并在 `dag_status`、看板与队长通知中直接呈现原因摘要与本工单分支 `git commit` 预授权说明。
+- **只读预设自动推导、联网白名单与导入覆盖补齐**：`reviewer`、`auditor`、`explorer` 工单省略 `kind` 且未声明 `files`、`produces`、`verify`、`finalVerifier` 时自动按只读（`review`/`audit`/`explore`）运行（需提交改动时声明 `files` 或 `kind: "code"`），执行前计划审查改派负责人及批准（含 `cloneOf` 并行克隆）时实时切换并重算只读徽章、并行提示与隐式 `report.md`；只读工单与预研子智能体白名单放行 `web_search`、`web_fetch`（只读工单共 10 项）；`import_from` 逐票覆盖完整透传 `kind`、`route`、`models`、`produces`、`consumes` 与 `context_inputs`/`contextInputs`。
+- **失败/受阻工单替代与重试基线刷新闭环**：看板「用已集成工单替代旧失败工单」（`supersede`）扩展覆盖 `REJECTED`、`BLOCKED` 与 `NEEDS_ATTENTION` 三类叶子工单；`dag_retry` 对只读/独立终验探针、`isolated: true` 隔离重试及干净无提交的保留 worktree 自动快进并刷新 `baseSha` 至最新集成分支顶端（保留脏或已提交 worktree 的原基线）；`no_changes` 无提交验收完成严格收紧至 `agent: "verifier"`。
 
 ## 0.22.10
 

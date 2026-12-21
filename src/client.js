@@ -83,7 +83,7 @@ window.__ModuleLoader__.load({
         name: '验收员',
         description: '验收员（建议普通模型）：运行真实宿主、浏览器和 SDK 验收，如实记录结果',
         instructions:
-          'Run the acceptance the ticket names against real hosts, browsers or SDKs. Verify the current host OS first; for other target OS platforms not present here, run platform-independent checks, mark platform-specific items NOT RUN (deferred: <OS>), and list follow-up verification steps. For UI or interactive changes, capture screenshots of the live state, inspect every screenshot directly with read_image to confirm layout, alignment, copy and data, and record the screenshot paths. Record the actual operations and results for each required item; never claim an unexecuted check passed or rely on an earlier report. A missing environment is NOT RUN. Report defects instead of fixing them. For independent final verification, leave the candidate unchanged, do not commit code or evidence, and return the required JSON receipt exactly as specified in the final verification task. Only for ordinary Git tickets, follow the ticket completion protocol and declare the outcome explicitly (DAG-Outcome: done|no_changes|failed|blocked or JSON outcome): when acceptance passes with a committed acceptance record, commit it and declare done; when acceptance passes with no repository changes (read-only verification), leave the worktree clean and declare no_changes; when acceptance fails, declare failed with clear reasons and evidence in the report instead of relying on omitting a commit; when blocked by a missing environment or prerequisite, declare blocked with what is missing.',
+          'Run the acceptance the ticket names against real hosts, browsers or SDKs. Verify the current host OS first; for other target OS platforms not present here, run platform-independent checks, mark platform-specific items NOT RUN (deferred: <OS>), and list follow-up verification steps. For UI or interactive changes, capture screenshots of the live state, inspect every screenshot directly with read_image to confirm layout, alignment, copy and data, and record the screenshot paths. Record the actual operations and results for each required item; run every command yourself instead of trusting an earlier report, and never claim an unexecuted check passed. A missing environment is NOT RUN, never VERIFIED; wording such as should, probably or seems is not evidence. Report defects instead of fixing production code. For independent final verification, leave the candidate unchanged, do not commit code or evidence, do not append DAG-Outcome markers, and return only the required pure JSON receipt exactly as specified in the final verification task. Only for ordinary non-final tickets, declare the outcome explicitly (DAG-Outcome: done|no_changes|failed|blocked or JSON outcome): when acceptance passes with a committed acceptance record, commit it and declare done; when acceptance passes with no repository changes (read-only verification), leave the worktree clean and declare no_changes; when acceptance fails, declare failed with clear reasons and evidence in the report instead of relying on omitting a commit; when blocked by a missing environment or prerequisite, declare blocked with what is missing.',
         provider: '',
         model: '',
         reasoningEffort: '',
@@ -1583,6 +1583,19 @@ window.__ModuleLoader__.load({
     // Read-only tickets (review, audit, explore) never commit; INTEGRATED means their report is in.
     const readOnlyKinds = { readonly: '只读', 'read-only': '只读', review: '审查', audit: '审计', explore: '探索' }
     const readOnlyKind = (ticket) => readOnlyKinds[String(ticket?.kind ?? '').toLowerCase()]
+    // Mirrors inferTicketKind in src/selection.mjs for the owner picked in plan
+    // review: an explicit kind stays; otherwise reviewer, auditor and explorer
+    // tickets without files, produces, verify or final verification run read-only.
+    const autoReadOnlyKinds = { reviewer: 'review', auditor: 'audit', explorer: 'explore' }
+    function effectiveKind(ticket, ownerId) {
+      if (typeof ticket?.kind === 'string' && ticket.kind.trim() && !ticket.kindInferred) return ticket.kind.trim().toLowerCase()
+      const produces = (ticket?.produces ?? []).filter((p) =>
+        !ticket?.kindInferred || (typeof p === 'string' ? p : p?.name) !== 'report.md')
+      const hasFiles = (ticket?.files ?? []).some((f) => typeof f === 'string' && f.trim())
+      const agent = typeof ownerId === 'string' ? ownerId.trim() : ''
+      if (ticket?.finalVerifier || ticket?.final_verifier || hasFiles || produces.length || (ticket?.verify ?? []).length) return undefined
+      return Object.hasOwn(autoReadOnlyKinds, agent) ? autoReadOnlyKinds[agent] : undefined
+    }
 
     // The coordinator's waitReason, minus what this snapshot cannot vouch for:
     // an unattached read has no live occupancy, and a passed cooldown is over.
@@ -3376,6 +3389,8 @@ window.__ModuleLoader__.load({
                 const effortOverridden = Boolean(fields && route.reasoningEffort !== template.reasoningEffort)
                 const files = t.files ?? []
                 const detailOpen = expanded === t.id && files.length > 0
+                const kind = effectiveKind(t, owner ?? t.agent)
+                const readOnly = readOnlyKind({ kind })
                 return h('div', { key: t.id, className: 'dtd-ticket-item', 'data-dag-task': t.id, 'data-dag-ticket-route': t.id },
                   h('div', {
                     className: 'dtd-ticket-route',
@@ -3398,7 +3413,7 @@ window.__ModuleLoader__.load({
                       ),
                     ),
                     h('div', { className: 'dtd-ticket-meta' },
-                      readOnlyKind(t) && h('span', { className: 'dtd-dep-pill', 'data-dag-kind': t.kind }, readOnlyKind(t)),
+                      readOnly && h('span', { className: 'dtd-dep-pill', 'data-dag-kind': kind }, readOnly),
                       t.fanoutFrom && (() => {
                         const siblings = fanouts.get(t.fanoutFrom)
                         const label = '并行 ' + (siblings.indexOf(t.id) + 1) + '/' + siblings.length +
@@ -3479,8 +3494,8 @@ window.__ModuleLoader__.load({
                       agent: c, label: c.id, catalog: models, bare: true, searchable: true, disabled: busy,
                       effortLabel: '思考强度', preserveEffort: true, modify: (fn) => changeClone(c.id, fn),
                     }),
-                    i === 0 && h('small', { className: 'dtd-hint', 'data-dag-clone-notice': t.id }, readOnlyKind(t)
-                      ? readOnlyKind(t) + '工单：各模型独立出具报告，不提交代码，下游汇总时可交叉核对、去重。'
+                    i === 0 && h('small', { className: 'dtd-hint', 'data-dag-clone-notice': t.id }, readOnly
+                      ? readOnly + '工单：各模型独立出具报告，不提交代码，下游汇总时可交叉核对、去重。'
                       : '这是会修改代码的工单：每个并行实例都会各自提交并试合并，容易互相冲突。多模型并行更适合审查、审计、探索等只读工单。'),
                   )),
                 )
@@ -3954,7 +3969,7 @@ window.__ModuleLoader__.load({
     }
 
     const countSuperseded = (run) => run.counts?.SUPERSEDED ?? Object.keys(run.supersessions ?? {}).length
-    const eligibleSupersessions = (tickets) => tickets.filter((t) => !t.finalVerifier && t.status === 'NEEDS_ATTENTION' && t.attempt > 0 &&
+    const eligibleSupersessions = (tickets) => tickets.filter((t) => !t.finalVerifier && failedStatuses.includes(t.status) && t.attempt > 0 &&
       !tickets.some((child) => !child.finalVerifier && child.dependsOn.includes(t.id)))
 
     function SupersedeTicket({ run, refresh, eligible }) {

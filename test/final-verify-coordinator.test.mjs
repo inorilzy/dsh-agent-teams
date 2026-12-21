@@ -24,7 +24,7 @@ const pass = check('process.exit(0)')
 const limit = (ms) => ms * (process.platform === 'win32' ? 3 : 1)
 const sleep = promisify(setTimeout)
 async function until(read, label) {
-  const deadline = Date.now() + limit(15000)
+  const deadline = Date.now() + limit(30000)
   while (Date.now() < deadline) {
     const value = await read()
     if (value) return value

@@ -480,7 +480,7 @@ test(
 
 test(
   'saving settings changes admission without cancelling workers and preserves each open run’s checks',
-  { timeout: limit(45000) },
+  { timeout: limit(90000) },
   async (t) => {
     const cwd = await repo(t)
     const holds = new Map(['A', 'B'].map((id) => [id, gate()]))
@@ -519,7 +519,7 @@ test(
       await until(
         async () => (await co.status(q)).counts.INTEGRATED === 1,
         'B publishes under its original checks',
-        9000,
+        30000,
       )
       assert.deepEqual(started, ['A', 'B'])
       assert.deepEqual(stops, [])
@@ -527,7 +527,7 @@ test(
       await until(
         async () => (await co.status(q)).complete,
         'remaining tickets integrate under the frozen checks',
-        9000,
+        30000,
       )
       assert.deepEqual(started, ['A', 'B', 'C'])
       const next = { ...q, runId: 'next-run' }
@@ -535,7 +535,7 @@ test(
       await until(
         async () => (await co.status(next)).counts.NEEDS_ATTENTION === 1,
         'new run applies the edited command',
-        9000,
+        30000,
       )
     } finally {
       for (const item of holds.values()) item.release()

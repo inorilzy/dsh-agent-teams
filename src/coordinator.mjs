@@ -26,6 +26,7 @@ import {
   OUTCOME_STATUS_MAP,
   parseWorkerOutcome,
   READ_ONLY_REPORT_ARTIFACT,
+  reconcileInferredKind,
   RETRYABLE_STATUSES,
   RunStore,
   trainSizeOf,
@@ -184,10 +185,7 @@ function eventText(meta, event, review = '') {
       : ''
   const details = event.details ?? {}
   const ticketPrefix = event.ticketId ? event.ticketId + ': ' : ''
-  let body =
-    event.type === 'run_completed' && !details.key && !meta.manifest.finalVerification
-      ? 'Legacy run integrated at ' + details.landedSha + '; independent verification not recorded. Check dag_status before delivery.'
-      : event.message
+  let body = event.message
   let actionHint = ''
   if (event.type === 'rejected') {
     const summary = details.reason || event.message
@@ -203,6 +201,9 @@ function eventText(meta, event, review = '') {
     if (details.reason && !event.message.includes(details.reason)) {
       actionHint = 'Worker 报告摘要: ' + details.reason
     }
+  }
+  if (event.type === 'run_completed' && !event.details.key && !meta.manifest.finalVerification) {
+    body = 'Legacy run integrated at ' + event.details.landedSha + '; independent verification not recorded. Check dag_status before delivery.'
   }
   return (
     '[dsh-agent-teams ' +
@@ -453,7 +454,9 @@ function specPrompt(meta, row, upstream, handoffs = '', evidence = '', diffConte
     'Before the final commit, run git merge ' +
       branch +
       ' so your branch contains the latest integrated work, resolve any conflict, and recheck the affected behavior; the coordinator trial-merges against that branch.',
-    'When work is complete with repository changes, commit all intended changes on this branch and leave git status clean. The final commit message must end with these four separate Git trailers (in a final paragraph). A WIP commit is not a completion receipt:',
+    'When work is complete with repository changes, commit all intended changes on ' +
+      row.branch +
+      ' and leave git status clean. The final commit message must end with these four separate Git trailers (in a final paragraph). A WIP commit is not a completion receipt:',
     stamp.join('\n'),
     'Explicit outcome declaration (required in your final response):\n' +
       '- `done`: work completed with a clean worktree and a new commit on ' +
@@ -959,9 +962,9 @@ export class Coordinator {
     if (!row.produces?.length) return {}
     const pending = run.db.pendingHandoff(row, sourceSha)
     if (!pending) return null
-    const { detail, detailTruncated } = pending
+    const { detail, detailTruncated, parsedOutcome } = pending
     const artifacts = await collectArtifacts(dirname(run.file), row, detail, detailTruncated)
-    return { detail, detailTruncated, artifacts }
+    return { detail, detailTruncated, ...(parsedOutcome && { parsedOutcome }), artifacts }
   }
 
   async _recoverDispatch(run, { resuming = false } = {}) {
@@ -1616,6 +1619,7 @@ export class Coordinator {
           ...(finalVerifier && { finalVerifier: true }),
           title,
           kind: kind ?? null,
+          kindInferred: Boolean(t.kindInferred),
           readOnly: isReadOnlyTicket(t),
           status,
           waitReason,
@@ -2188,7 +2192,7 @@ export class Coordinator {
           )
           next.instanceLabel = c.instanceLabel.trim()
         }
-        return next
+        return reconcileInferredKind(baseTicket, next)
       }
       const baseTickets = plan.map((t) => {
         const c = baseChoicesById.get(t.id)
@@ -2244,7 +2248,7 @@ export class Coordinator {
       this._checkPolicy(run)
       const m = run.db.meta(), old = run.db.get(choice.id), next = run.db.get(choice.replacementId)
       requireValue(m.mode === 'active' && !run.haltError, 'Run is not active')
-      requireValue(old?.status === 'NEEDS_ATTENTION' && old.attempt === choice.attempt &&
+      requireValue(RETRYABLE_STATUSES.has(old?.status) && old.attempt === choice.attempt &&
         !run.work.has(old.id) && !run.integration, 'Ticket or run changed; refresh before replacing it')
       requireValue(next?.status === 'INTEGRATED' && next.landedSha === choice.replacementSha &&
         m.tipSha === choice.tipSha, 'Integrated candidate changed; refresh before replacing it')
@@ -2640,7 +2644,20 @@ export class Coordinator {
         continue
       }
       tip ??= await this._trustedTip(run)
-      const base = old.finalVerifier ? tip : old.baseSha ?? tip
+      const isFinal = Boolean(old.finalVerifier)
+      const readOnly = !isFinal && isReadOnlyTicket(old)
+      const effectiveLimit = this._effectiveLimit(run)
+      if (this.stopping || run.haltError || this._sessionActive(run.parentId) >= this.maxWorkers || run.work.size >= effectiveLimit) break
+      if (this._presetFull(run.parentId, old.agent)) continue
+      if (m.manifest.budget && run.db.budgetStatus(m.manifest.budget)?.blocked) break
+      let refreshBase = isFinal || readOnly || !old.path
+      let base = refreshBase ? tip : (old.baseSha ?? tip)
+      if (!refreshBase && old.attempt > 0 && old.path && old.branch && old.baseSha && old.baseSha !== tip) {
+        if (await git.fastForwardCleanWorktree(m.repo, old.path, old.branch, old.baseSha, tip)) {
+          base = tip
+          refreshBase = true
+        }
+      }
       for (const dep of old.dependsOn) {
         if (old.finalVerifier && run.db.supersessions().has(dep)) continue
         requireValue(
@@ -2648,8 +2665,6 @@ export class Coordinator {
           'Frozen base misses accepted dependency ' + dep,
         )
       }
-      const isFinal = Boolean(old.finalVerifier)
-      const readOnly = !isFinal && isReadOnlyTicket(old)
       const isolatedSuffix = old.attempt > 0 && !old.path ? '-r' + (old.attempt + 1) : ''
       const key = keyOf(old.id) + isolatedSuffix,
         childId = randomUUID()
@@ -2659,12 +2674,12 @@ export class Coordinator {
           ? join(run.root, 'probes', 'ro-' + keyOf(old.id) + (old.attempt > 0 ? '-a' + (old.attempt + 1) : ''))
           : (old.path ?? join(run.root, 'tickets', key))
       const claimBranch = isFinal || readOnly ? null : (old.branch ?? 'ticket/' + m.runId + '/' + key)
-      const effectiveLimit = this._effectiveLimit(run)
       if (this.stopping || run.haltError || this._sessionActive(run.parentId) >= this.maxWorkers || run.work.size >= effectiveLimit) break
       if (this._presetFull(run.parentId, old.agent)) continue
       const row = run.db.claim(old.id, {
         dispatchVersion: 1,
         baseSha: base,
+        refreshBase,
         childId,
         path: claimPath,
         branch: claimBranch,
@@ -2777,7 +2792,9 @@ export class Coordinator {
       if (row.finalVerifier) requireValue(job.key === run.db.candidateKey(), 'Candidate changed before verification')
       requireValue(run.db.recordDispatch(row.id, dispatch, 'launch_requested'), 'Stale dispatch before activation')
       launching = true
-      const launchingTask = Promise.resolve().then(() => this.launch({
+      const launchingTask = Promise.resolve().then(() => {
+        job.launched = true
+        return this.launch({
         parentId: m.parentId,
         childId: row.childId,
         cwd: row.path,
@@ -2793,14 +2810,15 @@ export class Coordinator {
         }, details),
         ...(row.agentSpec?.fallbackModels?.length && { fallbackModels: row.agentSpec.fallbackModels }),
         ...(readOnly && { readOnly: true }),
-        ...(isVerifierTicket(row) && { verifier: true }),
+        ...(!isFinal && isVerifierTicket(row) && { verifier: true }),
         signal: job.ctrl.signal,
         runId: m.runId,
         ticketId: row.id,
         attempt: row.attempt,
         baseSha: row.baseSha,
         branch: row.branch,
-      })).then((handle) => {
+      })
+      }).then((handle) => {
         // Stop/shutdown may already have won the launch race. Observe this
         // detached completion too; the normal path still awaits its rejection.
         void Promise.resolve(handle.result).catch(() => {})
@@ -2856,8 +2874,19 @@ export class Coordinator {
         if (accepted && run.db.get(row.id).status === 'INTEGRATED') this._writeback(run, row.id)
         return
       }
+
       const parsedOutcome = result.parsedOutcome ?? parseWorkerOutcome(result.detail)
       job.parsedOutcome = parsedOutcome
+      const settleOutcome = (payload) => {
+        let recorded
+        try {
+          recorded = run.db.recordOutcome(row.id, row.lease, payload)
+        } catch (err) {
+          job.ledgerFailed = true
+          throw err
+        }
+        requireValue(recorded, 'Stale worker outcome')
+      }
 
       if (parsedOutcome.outcome === 'failed' || parsedOutcome.outcome === 'blocked') {
         if (readOnly && probeCreated && !probeReleased) {
@@ -2869,24 +2898,47 @@ export class Coordinator {
         job.ctrl.signal.throwIfAborted()
         if (run.db.meta().mode === 'cancelled') throw new Error('Run cancelled')
         const status = OUTCOME_STATUS_MAP[parsedOutcome.outcome]
-        requireValue(
-          run.db.recordOutcome(row.id, row.lease, {
+        settleOutcome({
+          attempt: row.attempt,
+          childId: row.childId,
+          status,
+          outcome: parsedOutcome.outcome,
+          reason: parsedOutcome.reason,
+          message: outcomeMessage(row, parsedOutcome),
+          detail: result.detail,
+          detailTruncated: result.detailTruncated,
+          parsedOutcome,
+        })
+        return
+      }
+      if (readOnly) {
+        if (parsedOutcome.invalid) {
+          if (probeCreated && !probeReleased) {
+            probeReleased = true
+            await git
+              .releaseProbe(m.repo, row.path, row.baseSha)
+              .catch((err) => this._releaseKept(run, 'probe', row.path, err))
+          }
+          job.ctrl.signal.throwIfAborted()
+          if (run.db.meta().mode === 'cancelled') throw new Error('Run cancelled')
+          const rawLabel = JSON.stringify(String(parsedOutcome.rawOutcome ?? 'unknown').slice(0, 80))
+          settleOutcome({
             attempt: row.attempt,
             childId: row.childId,
-            status,
-            outcome: parsedOutcome.outcome,
+            status: 'NEEDS_ATTENTION',
+            outcome: null,
             reason: parsedOutcome.reason,
-            message: outcomeMessage(row, parsedOutcome),
+            message:
+              'Read-only worker declared unrecognized DAG-Outcome ' +
+              rawLabel +
+              ' (expected done, no_changes, failed, or blocked)' +
+              (parsedOutcome.reason ? ': ' + parsedOutcome.reason : ''),
             detail: result.detail,
             detailTruncated: result.detailTruncated,
             parsedOutcome,
-          }),
-          'Stale worker outcome',
-        )
-        return
-      }
-
-      if (readOnly) {
+          })
+          return
+        }
         const artifacts = row.produces?.length
           ? await collectArtifacts(dirname(run.file), row, result.detail, result.detailTruncated)
           : []
@@ -2940,23 +2992,21 @@ export class Coordinator {
             }),
             'Stale no-changes worker completion',
           )
+          if (run.db.get(row.id)?.status === 'INTEGRATED') this._writeback(run, row.id)
         } else {
           job.ctrl.signal.throwIfAborted()
           if (run.db.meta().mode === 'cancelled') throw new Error('Run cancelled')
-          requireValue(
-            run.db.recordOutcome(row.id, row.lease, {
-              attempt: row.attempt,
-              childId: row.childId,
-              status: 'NEEDS_ATTENTION',
-              outcome: 'no_changes',
-              reason: parsedOutcome.reason,
-              message: outcomeMessage(row, parsedOutcome),
-              detail: result.detail,
-              detailTruncated: result.detailTruncated,
-              parsedOutcome,
-            }),
-            'Stale worker outcome',
-          )
+          settleOutcome({
+            attempt: row.attempt,
+            childId: row.childId,
+            status: 'NEEDS_ATTENTION',
+            outcome: 'no_changes',
+            reason: parsedOutcome.reason,
+            message: outcomeMessage(row, parsedOutcome),
+            detail: result.detail,
+            detailTruncated: result.detailTruncated,
+            parsedOutcome,
+          })
         }
       } else {
         let sourceSha
@@ -2970,10 +3020,22 @@ export class Coordinator {
             wrapped.noAutoRetry = true
             throw wrapped
           }
+          if (parsedOutcome.invalid) {
+            const rawLabel = JSON.stringify(String(parsedOutcome.rawOutcome ?? 'unknown').slice(0, 80))
+            const wrapped = new Error(
+              'Worker declared unrecognized DAG-Outcome ' +
+                rawLabel +
+                ' (expected done, no_changes, failed, or blocked) without a valid completion commit: ' +
+                message(err),
+              { cause: err },
+            )
+            wrapped.noAutoRetry = true
+            throw wrapped
+          }
           throw err
         }
         if (row.produces?.length)
-          requireValue(run.db.stageHandoff(row, sourceSha, result), 'Stale worker handoff')
+          requireValue(run.db.stageHandoff(row, sourceSha, { ...result, parsedOutcome }), 'Stale worker handoff')
         const artifacts = await collectArtifacts(dirname(run.file), row, result.detail, result.detailTruncated)
         job.ctrl.signal.throwIfAborted()
         if (run.db.meta().mode === 'cancelled') throw new Error('Run cancelled')
@@ -3045,14 +3107,21 @@ export class Coordinator {
   }
 
   async _failed(run, row, job, err) {
+    if (job.ledgerFailed) throw err
     const note = message(err),
       m = run.db.meta(),
       patch = { message: note }
-    const hasWorkerText = typeof job.completionReport?.detail === 'string' && job.completionReport.detail.trim().length > 0
+    const isFinal = Boolean(row.finalVerifier)
+    const hasWorkerText =
+      !isFinal && typeof job.completionReport?.detail === 'string' && job.completionReport.detail.trim().length > 0
+    const canRecordReport = !isFinal && (Boolean(job.launched) || hasWorkerText)
     const reportDetail = hasWorkerText ? job.completionReport.detail : note
     const reportTruncated = Boolean(hasWorkerText && job.completionReport?.detailTruncated)
-    const parsed = job.parsedOutcome ?? (hasWorkerText ? parseWorkerOutcome(job.completionReport.detail) : null)
+    const parsed = isFinal
+      ? null
+      : (job.parsedOutcome ?? (hasWorkerText ? parseWorkerOutcome(job.completionReport.detail) : null))
     const saveReport = () => {
+      if (!canRecordReport) return
       try {
         run.db.recordWorkerReport(row.id, {
           attempt: row.attempt,
@@ -3127,14 +3196,22 @@ export class Coordinator {
         return
       }
     }
-    // Save the report first, then move through the ledger CAS so a ledger
-    // failure here still holds the run.
-    saveReport()
-    const reason = parsed?.reason?.trim().slice(0, 600)
-    run.db.move(row.id, row.lease, 'RUNNING', 'NEEDS_ATTENTION', patch, {
-      ...(parsed?.outcome && { outcome: parsed.outcome }),
-      ...(reason && { reason }),
+    if (!canRecordReport) {
+      run.db.move(row.id, row.lease, 'RUNNING', 'NEEDS_ATTENTION', patch)
+      return
+    }
+    const recorded = run.db.recordOutcome(row.id, row.lease, {
+      attempt: row.attempt,
+      childId: row.childId,
+      status: 'NEEDS_ATTENTION',
+      outcome: parsed?.outcome ?? null,
+      reason: parsed?.reason ?? null,
+      message: note,
+      detail: reportDetail,
+      detailTruncated: reportTruncated,
+      parsedOutcome: parsed,
     })
+    if (!recorded) run.db.move(row.id, row.lease, 'RUNNING', 'NEEDS_ATTENTION', patch)
   }
 
   // Report an integrated imported ticket on its GitHub issue, once, when the

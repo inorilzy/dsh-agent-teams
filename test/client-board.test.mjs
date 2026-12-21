@@ -3609,6 +3609,83 @@ test('plan review shows the same retry button when the model catalog is unavaila
   assert.equal(host.urls.filter((u) => u === 'api/agent-teams.models').length, before + 1)
 })
 
+function renderCandidate(selected) {
+  return loadHost([{ runs: [selected], selected }, selected.key])
+    .renderSlot('sidebar.right.pane.tab', { sessionId: selected.parentId })
+}
+
+test('approval separates referenced commands, verifier slots and manual sign-off from spare check definitions', () => {
+  const selected = { ...reviewRun(), hostMaxWorkers: 2, maxWorkers: 4, reviewGate: true,
+    checks: { spare: [['unused']] } }
+  selected.presets.push({ id: 'verifier', name: '验收员', maxConcurrent: 1 })
+  selected.tickets = selected.tickets.map((t, i) => i < 2 ? t :
+    { ...t, agent: 'verifier', finalVerifier: true, dependsOn: ['C'] })
+  const line = () => text(find(renderCandidate(selected), n => n.props['data-dag-plan-summary'] !== undefined))
+  assert.match(line(), /实现 2 票 → 最终验收 3 人（最多并发 1）｜自动命令 0 条（未配置）｜需人工签收/)
+  assert.doesNotMatch(text(renderCandidate(selected)), /累计回归检查/)
+  selected.presets.at(-1).maxConcurrent = 0
+  selected.checks.unit = [['node', 'tests/a'], ['node', 'tests/b']]
+  for (const t of selected.tickets.slice(0, 2)) t.verify = ['unit']
+  assert.match(line(), /最多并发 2.*自动命令 2 条/)
+  selected.maxWorkers = 1
+  assert.match(line(), /最多并发 1/)
+  selected.tickets = selected.tickets.slice(0, 2)
+  selected.reviewGate = false
+  selected.finalVerification = { state: 'skipped', reason: '用户指定不验收' }
+  assert.match(line(), /跳过独立验收：用户指定不验收.*无需人工签收/)
+})
+
+test('only a whole-run verifier block gets a warning, linked to its candidate, evidence and next action', () => {
+  const tip = 'f'.repeat(40)
+  const product = { id: 'A', status: 'INTEGRATED', dependsOn: [], attempt: 1 }
+  const verifier = { id: 'V', status: 'NEEDS_ATTENTION', finalVerifier: true, dependsOn: ['A'], attempt: 1 }
+  const selected = { ...reviewRun(), mode: 'active', total: 2, tickets: [product, verifier],
+    counts: { INTEGRATED: 1, NEEDS_ATTENTION: 1 }, verifiedSha: tip,
+    runDiagnosis: { kind: 'blocked', roots: [{ id: 'V', status: 'NEEDS_ATTENTION' }] } }
+  const alert = run => find(renderCandidate(run), n => n.props['data-dag-verification-block'])
+  const result = (state, verdict, evidence) => ({
+    state, tipSha: tip, ids: ['V'], receipts: [{ ticketId: 'V', attempt: 1, candidateSha: tip, verdict,
+      results: [{ criterion: '桌面测试', status: verdict, evidence }] }],
+  })
+  selected.finalVerification = result('not_run', 'NOT_RUN', '缺少 Windows 环境')
+  const block = alert(selected)
+  assert.match(text(block), /待验证.*ffffffffffff.*缺少 Windows 环境.*dag_retry/)
+  assert.ok(find(block, n => n.props['aria-label'] === '定位工单 V'))
+  const pane = renderCandidate(selected)
+  assert.equal(find(pane, n => n.props['data-dag-diagnosis']), undefined)
+  assert.equal(find(pane, n => n.props['data-dag-supersede'] !== undefined), undefined)
+  assert.equal(find(pane, n => n.props['data-dag-step'] === 'publish'), undefined)
+  assert.match(text(find(pane, n => n.props['data-dag-receipt'])), /桌面测试：缺少 Windows 环境/)
+  selected.finalVerification = result('failed', 'FAIL', '窗口未显示')
+  assert.match(text(alert(selected)), /最终验收失败.*窗口未显示.*dag_add/)
+  assert.equal(alert({ ...selected, verifiedSha: 'b'.repeat(40) }), undefined)
+  assert.equal(alert({ ...selected, tickets: [...selected.tickets, { ...product, id: 'repair', status: 'PENDING' }] }), undefined)
+  assert.equal(alert({ ...selected, tickets: [...selected.tickets, { ...verifier, id: 'V2', status: 'RUNNING' }] }), undefined)
+  const passed = { ...selected, tickets: [product, { ...verifier, status: 'INTEGRATED' }],
+    complete: true, runDiagnosis: null, counts: { INTEGRATED: 2 }, integrationRef: 'refs/heads/integration/team',
+    finalVerification: result('passed', 'PASS', '已观察到窗口') }
+  assert.equal(alert(passed), undefined)
+  assert.match(text(renderCandidate(passed)), /已集成 1.*已验收 1/)
+  const stale = renderCandidate({ ...passed, complete: false, verifiedSha: 'b'.repeat(40) })
+  assert.doesNotMatch(text(stale), /已验收 1|验收完成|已观察到窗口|git merge/)
+  assert.equal(find(stale, n => n.type === 'progress').props.value, 1)
+  assert.match(text(renderCandidate(passed)), new RegExp('git merge --ff-only ' + tip))
+  assert.doesNotMatch(text(renderCandidate({ ...passed, halted: true })), /git merge|已完成/)
+})
+
+test('replacement receipts count as resolved without claiming cancellation or extra integrated commits', () => {
+  const selected = { ...reviewRun(), mode: 'active', total: 3, complete: true,
+    counts: { CANCELLED: 0, SUPERSEDED: 2, INTEGRATED: 1 },
+    tickets: ['A','B','C'].map(id => ({ id, status: id === 'C' ? 'INTEGRATED' : 'CANCELLED', dependsOn: [] })),
+    supersessions: { A: { replacementId: 'C', reason: '包含 A' }, B: { replacementId: 'C', reason: '包含 B' } } }
+  const root = renderCandidate(selected)
+  assert.match(text(root), /已集成 1.*已替代 2/)
+  assert.doesNotMatch(text(root), /已取消/)
+  assert.equal(find(root, n => n.type === 'progress').props.value, 3)
+  assert.equal(find(root, n => n.props['data-dag-node'] === 'A').props['data-tone'], 'superseded')
+  assert.match(text(root), /替代工单：C · 包含 A/)
+})
+
 // 03-board: the three failure states and the worker's declared outcome.
 const failedReport = (over = {}) => ({ version: 1, runId: 'hello-01', ticketId: 'V', attempt: 1, childId: 'child-v',
   sourceSha: null, outcome: 'failed', reason: '登录页 500，验收用例 3/5 失败', truncated: false,
@@ -3695,79 +3772,84 @@ test('legacy snapshots without outcomes still render: old reports, plain needs-a
   assert.match(text(find(root, (n) => n.props['data-dag-ticket'] === 'O')), /SOMETHING_OLD/)
 })
 
-function renderCandidate(selected) {
-  return loadHost([{ runs: [selected], selected }, selected.key])
-    .renderSlot('sidebar.right.pane.tab', { sessionId: selected.parentId })
+// 04-plan-review-and-board-ui: dynamic read-only preview and REJECTED/BLOCKED supersession.
+function readOnlyPlan() {
+  const presets = ['reviewer', 'auditor', 'explorer', 'implementer'].map((id) =>
+    ({ id, name: id, description: '', provider: 'acme', model: 'deep-2', reasoningEffort: '' }))
+  const ticket = (id, agent, over = {}) => ({ id, title: id, status: 'PENDING', dependsOn: [], attempt: 0, agent,
+    route: { provider: 'acme', model: 'deep-2', reasoningEffort: '' }, ...over })
+  return { ...reviewRun(), presets, total: 5, counts: { PENDING: 5 }, tickets: [
+    ticket('R', 'reviewer'),
+    ticket('Q', 'auditor', { kind: 'audit', kindInferred: true, produces: ['report.md'] }),
+    ticket('X', 'explorer', { kind: 'explore' }),
+    ticket('I', 'implementer', { kind: 'review', kindInferred: false }),
+    ticket('F', 'reviewer', { files: ['src/a.mjs'] }),
+  ] }
+}
+function renderPlan(selected, owners = null, clones = []) {
+  const host = loadHost([{ runs: [selected], selected }, selected.key, '', null, owners, null, catalog, false, '', false,
+    new Set(), null, null, null, selected.revision, selected.tickets.map((t) => t.id), new Set(), new Map(), '', clones])
+  return host.renderSlot('sidebar.right.pane.tab', { sessionId: 'session-captain' })
+}
+const kindBadge = (pane, id) => {
+  const meta = find(find(pane, (n) => n.props['data-dag-ticket-route'] === id), (n) => n.props.className === 'dtd-ticket-meta')
+  const pill = find(meta, (n) => n.props['data-dag-kind'] !== undefined)
+  return pill && [pill.props['data-dag-kind'], text(pill)]
 }
 
-test('approval separates referenced commands, verifier slots and manual sign-off from spare check definitions', () => {
-  const selected = { ...reviewRun(), hostMaxWorkers: 2, maxWorkers: 4, reviewGate: true,
-    checks: { spare: [['unused']] } }
-  selected.presets.push({ id: 'verifier', name: '验收员', maxConcurrent: 1 })
-  selected.tickets = selected.tickets.map((t, i) => i < 2 ? t :
-    { ...t, agent: 'verifier', finalVerifier: true, dependsOn: ['C'] })
-  const line = () => text(find(renderCandidate(selected), n => n.props['data-dag-plan-summary'] !== undefined))
-  assert.match(line(), /实现 2 票 → 最终验收 3 人（最多并发 1）｜自动命令 0 条（未配置）｜需人工签收/)
-  assert.doesNotMatch(text(renderCandidate(selected)), /累计回归检查/)
-  selected.presets.at(-1).maxConcurrent = 0
-  selected.checks.unit = [['node', 'tests/a'], ['node', 'tests/b']]
-  for (const t of selected.tickets.slice(0, 2)) t.verify = ['unit']
-  assert.match(line(), /最多并发 2.*自动命令 2 条/)
-  selected.maxWorkers = 1
-  assert.match(line(), /最多并发 1/)
-  selected.tickets = selected.tickets.slice(0, 2)
-  selected.reviewGate = false
-  selected.finalVerification = { state: 'skipped', reason: '用户指定不验收' }
-  assert.match(line(), /跳过独立验收：用户指定不验收.*无需人工签收/)
+test('plan review previews inferred read-only kinds and follows owner changes; an explicit kind stays', () => {
+  const selected = readOnlyPlan()
+  const pane = renderPlan(selected)
+  assert.deepEqual(kindBadge(pane, 'R'), ['review', '审查'], 'an omitted kind is inferred from the reviewer owner')
+  assert.deepEqual(kindBadge(pane, 'Q'), ['audit', '审计'], 'kindInferred ignores the synthesized report.md')
+  assert.deepEqual(kindBadge(pane, 'X'), ['explore', '探索'])
+  assert.deepEqual(kindBadge(pane, 'I'), ['review', '审查'], 'an explicit kind on a coding preset is kept')
+  assert.equal(kindBadge(pane, 'F'), undefined, 'declared files keep a reviewer ticket in a worktree')
+
+  const moved = renderPlan(selected, { R: 'implementer', Q: 'explorer', X: 'implementer', I: 'auditor', F: 'auditor' })
+  assert.equal(kindBadge(moved, 'R'), undefined, 'moving an inferred ticket to a coding owner drops the badge')
+  assert.deepEqual(kindBadge(moved, 'Q'), ['explore', '探索'], 'an inferred kind follows the new owner')
+  assert.deepEqual(kindBadge(moved, 'X'), ['explore', '探索'], 'an explicit kind never follows the owner')
+  assert.deepEqual(kindBadge(moved, 'I'), ['review', '审查'])
+  assert.equal(kindBadge(moved, 'F'), undefined)
+  assert.equal(kindBadge(renderPlan(selected, { R: '' }), 'R'), undefined, 'the default member is not read-only')
 })
 
-test('only a whole-run verifier block gets a warning, linked to its candidate, evidence and next action', () => {
-  const tip = 'f'.repeat(40)
-  const product = { id: 'A', status: 'INTEGRATED', dependsOn: [], attempt: 1 }
-  const verifier = { id: 'V', status: 'NEEDS_ATTENTION', finalVerifier: true, dependsOn: ['A'], attempt: 1 }
-  const selected = { ...reviewRun(), mode: 'active', total: 2, tickets: [product, verifier],
-    counts: { INTEGRATED: 1, NEEDS_ATTENTION: 1 }, verifiedSha: tip,
-    runDiagnosis: { kind: 'blocked', roots: [{ id: 'V', status: 'NEEDS_ATTENTION' }] } }
-  const alert = run => find(renderCandidate(run), n => n.props['data-dag-verification-block'])
-  const result = (state, verdict, evidence) => ({
-    state, tipSha: tip, ids: ['V'], receipts: [{ ticketId: 'V', attempt: 1, candidateSha: tip, verdict,
-      results: [{ criterion: '桌面测试', status: verdict, evidence }] }],
-  })
-  selected.finalVerification = result('not_run', 'NOT_RUN', '缺少 Windows 环境')
-  const block = alert(selected)
-  assert.match(text(block), /待验证.*ffffffffffff.*缺少 Windows 环境.*dag_retry/)
-  assert.ok(find(block, n => n.props['aria-label'] === '定位工单 V'))
-  const pane = renderCandidate(selected)
-  assert.equal(find(pane, n => n.props['data-dag-diagnosis']), undefined)
-  assert.equal(find(pane, n => n.props['data-dag-supersede'] !== undefined), undefined)
-  assert.equal(find(pane, n => n.props['data-dag-step'] === 'publish'), undefined)
-  assert.match(text(find(pane, n => n.props['data-dag-receipt'])), /桌面测试：缺少 Windows 环境/)
-  selected.finalVerification = result('failed', 'FAIL', '窗口未显示')
-  assert.match(text(alert(selected)), /最终验收失败.*窗口未显示.*dag_add/)
-  assert.equal(alert({ ...selected, verifiedSha: 'b'.repeat(40) }), undefined)
-  assert.equal(alert({ ...selected, tickets: [...selected.tickets, { ...product, id: 'repair', status: 'PENDING' }] }), undefined)
-  assert.equal(alert({ ...selected, tickets: [...selected.tickets, { ...verifier, id: 'V2', status: 'RUNNING' }] }), undefined)
-  const passed = { ...selected, tickets: [product, { ...verifier, status: 'INTEGRATED' }],
-    complete: true, runDiagnosis: null, counts: { INTEGRATED: 2 }, integrationRef: 'refs/heads/integration/team',
-    finalVerification: result('passed', 'PASS', '已观察到窗口') }
-  assert.equal(alert(passed), undefined)
-  assert.match(text(renderCandidate(passed)), /已集成 1.*已验收 1/)
-  const stale = renderCandidate({ ...passed, complete: false, verifiedSha: 'b'.repeat(40) })
-  assert.doesNotMatch(text(stale), /已验收 1|验收完成|已观察到窗口|git merge/)
-  assert.equal(find(stale, n => n.type === 'progress').props.value, 1)
-  assert.match(text(renderCandidate(passed)), new RegExp('git merge --ff-only ' + tip))
-  assert.doesNotMatch(text(renderCandidate({ ...passed, halted: true })), /git merge|已完成/)
+test('the parallel-model notice follows the effective read-only kind of the selected owner', () => {
+  const selected = readOnlyPlan()
+  const clones = [{ id: 'R-m2', cloneOf: 'R', provider: 'acme', model: 'fast-1', reasoningEffort: '' }]
+  const notice = (pane) => text(find(pane, (n) => n.props['data-dag-clone-notice'] === 'R'))
+  assert.match(notice(renderPlan(selected, null, clones)), /^审查工单：各模型独立出具报告/)
+  assert.match(notice(renderPlan(selected, { R: 'implementer' }, clones)), /^这是会修改代码的工单/)
+  assert.match(notice(renderPlan(selected, { R: 'explorer' }, clones)), /^探索工单：/)
 })
 
-test('replacement receipts count as resolved without claiming cancellation or extra integrated commits', () => {
-  const selected = { ...reviewRun(), mode: 'active', total: 3, complete: true,
-    counts: { CANCELLED: 0, SUPERSEDED: 2, INTEGRATED: 1 },
-    tickets: ['A','B','C'].map(id => ({ id, status: id === 'C' ? 'INTEGRATED' : 'CANCELLED', dependsOn: [] })),
-    supersessions: { A: { replacementId: 'C', reason: '包含 A' }, B: { replacementId: 'C', reason: '包含 B' } } }
-  const root = renderCandidate(selected)
-  assert.match(text(root), /已集成 1.*已替代 2/)
-  assert.doesNotMatch(text(root), /已取消/)
-  assert.equal(find(root, n => n.type === 'progress').props.value, 3)
-  assert.equal(find(root, n => n.props['data-dag-node'] === 'A').props['data-tone'], 'superseded')
-  assert.match(text(root), /替代工单：C · 包含 A/)
+test('rejected and blocked leaf tickets can be superseded like execution errors; tickets with dependents cannot', () => {
+  const tip = 'c'.repeat(40)
+  const tickets = [
+    { id: 'A', title: '旧验收', status: 'REJECTED', dependsOn: [], attempt: 1 },
+    { id: 'B', title: '旧受阻', status: 'BLOCKED', dependsOn: [], attempt: 2 },
+    { id: 'N', title: '旧异常', status: 'NEEDS_ATTENTION', dependsOn: [], attempt: 1 },
+    { id: 'P', title: '有下游', status: 'BLOCKED', dependsOn: [], attempt: 1 },
+    { id: 'Z', title: '未开始', status: 'REJECTED', dependsOn: [], attempt: 0 },
+    { id: 'C', title: '复测', status: 'INTEGRATED', dependsOn: [], attempt: 1, landedSha: 'd'.repeat(40) },
+    { id: 'E', title: '等 P', status: 'PENDING', dependsOn: ['P'], attempt: 0 },
+  ]
+  const selected = { ...reviewRun(), mode: 'active', total: tickets.length, tickets, verifiedSha: tip,
+    counts: { REJECTED: 2, BLOCKED: 2, NEEDS_ATTENTION: 1, INTEGRATED: 1, PENDING: 1 } }
+  const card = find(renderCandidate(selected), (n) => n.props['data-dag-supersede'] !== undefined)
+  assert.ok(card, 'the supersede entry is shown')
+  assert.match(text(card), /用已集成工单替代旧失败工单/)
+  const oldSelect = find(card, (n) => n.props['aria-label'] === '旧失败工单')
+  const choices = findAll(oldSelect, (n) => n.type === 'option').map((n) => n.props.value).filter(Boolean)
+  assert.deepEqual(choices, ['A', 'B', 'N'])
+
+  const onlyRejected = { ...selected, tickets: [tickets[0], tickets[5]] }
+  const rejectedCard = find(renderCandidate(onlyRejected), (n) => n.props['data-dag-supersede'] !== undefined)
+  assert.ok(rejectedCard, 'a REJECTED leaf alone opens the entry')
+  const onlyBlocked = { ...selected, tickets: [tickets[1], tickets[5]] }
+  assert.ok(find(renderCandidate(onlyBlocked), (n) => n.props['data-dag-supersede'] !== undefined),
+    'a BLOCKED leaf alone opens the entry')
+  const withDependent = { ...selected, tickets: [tickets[3], tickets[5], tickets[6]] }
+  assert.equal(find(renderCandidate(withDependent), (n) => n.props['data-dag-supersede'] !== undefined), undefined)
 })

@@ -38,18 +38,91 @@ function classifyOutcome(raw) {
   return { outcome: null, rawOutcome: trimmed, invalid: true }
 }
 
+function cleanInlineReason(raw, hadUnclosedBold = false, hadUnclosedUnder = false) {
+  if (typeof raw !== 'string') return null
+  let r = raw.trim()
+  if (!r) return null
+  if (hadUnclosedBold && r.endsWith('**') && !r.startsWith('**')) r = r.slice(0, -2).trim()
+  if (hadUnclosedUnder && r.endsWith('__') && !r.startsWith('__')) r = r.slice(0, -2).trim()
+  if (/^(\*\*|__)([\s\S]+)\1$/.test(r) && !/\*\*|__/.test(r.slice(2, -2))) {
+    r = r.slice(2, -2).trim()
+  }
+  return compactReason(r)
+}
+
 function matchOutcomeLine(line) {
   let s = line.trim()
   if (!s) return null
-  s = s.replace(/^(?:>\s*)+/, '').replace(/^[-*+]\s+/, '').trim()
+  while (true) {
+    const next = s
+      .replace(/^>\s*/, '')
+      .replace(/^#{1,6}\s+/, '')
+      .replace(/^[-*+]\s+/, '')
+      .replace(/^\d+[.)]\s+/, '')
+      .trim()
+    if (next === s) break
+    s = next
+  }
+  if (!s) return null
   if (/^`[^`]+`$/.test(s)) s = s.slice(1, -1).trim()
-  if (/^(\*\*|__)([\s\S]+)\1$/.test(s)) s = s.slice(2, -2).trim()
-  const match =
-    /^(?:`|\*\*|__)?DAG-Outcome(?:`|\*\*|__)?\s*[:：]\s*(?:`|\*\*|__)?([A-Za-z0-9_-]+)(?:`|\*\*|__)?(?:\s*(?:[—–:：|]|-\s|\()\s*(.+?)\)?)?\s*$/i.exec(
-      s,
-    )
-  if (!match) return null
-  return { rawToken: match[1], inlineReason: compactReason(match[2] ?? '') }
+
+  const head = /^([*_`]{0,6})DAG-Outcome\s*([*_`]{0,6})\s*[:：]([*_`]{0,6})\s*(.+)$/i.exec(s)
+  if (!head) return null
+  const hadUnclosedBold = head[1].includes('**') && !head[2].includes('**') && !head[3].includes('**')
+  const hadUnclosedUnder = head[1].includes('__') && !head[2].includes('__') && !head[3].includes('__')
+  const rest = head[4].trim()
+  if (!rest || !rest.replace(/[*_`]/g, '').trim()) return null
+
+  const tokenMatch =
+    /^[*_`]{0,6}(<[^>\s|/]+>|[\p{L}\p{N}]+(?:[_-][\p{L}\p{N}]+)*)([.。;；,，!！]?)[*_`]{0,6}([\s\S]*)$/u.exec(rest)
+  if (tokenMatch) {
+    const rawToken = tokenMatch[1]
+    const innerPunct = tokenMatch[2]
+    const tail = tokenMatch[3]
+    if (/^\s*[|/]/.test(tail)) return null
+    if (!innerPunct && !tail.trim()) {
+      return { rawToken, inlineReason: null }
+    }
+    if (innerPunct) {
+      if (!tail.trim()) return { rawToken, inlineReason: null }
+      if (innerPunct === '.' || innerPunct === ',') {
+        if (/^\s+\S/.test(tail)) {
+          return { rawToken, inlineReason: cleanInlineReason(tail, hadUnclosedBold, hadUnclosedUnder) }
+        }
+      } else if (/[。;；，]/.test(innerPunct)) {
+        return { rawToken, inlineReason: cleanInlineReason(tail, hadUnclosedBold, hadUnclosedUnder) }
+      }
+    } else {
+      if (/^\s*[.。;；,，!！]+[*_`]{0,6}\s*$/.test(tail)) {
+        return { rawToken, inlineReason: null }
+      }
+      const paren =
+        /^\s*\((.+)\)[*_`]{0,6}\s*[.。;；!！]*\s*$/.exec(tail) ??
+        /^\s*（(.+)）[*_`]{0,6}\s*[.。;；!！]*\s*$/.exec(tail)
+      if (paren) {
+        return { rawToken, inlineReason: cleanInlineReason(paren[1], hadUnclosedBold, hadUnclosedUnder) }
+      }
+      const sep = /^\s*(?:[—–:：;；。，]|--|\.\s+|,\s+)\s*(.*)$/.exec(tail) ?? /^\s+-\s+(.*)$/.exec(tail)
+      if (sep) {
+        return { rawToken, inlineReason: cleanInlineReason(sep[1], hadUnclosedBold, hadUnclosedUnder) }
+      }
+    }
+  }
+
+  const sepIdx = rest.search(/\s+(?:[—–]|--|-\s)/)
+  const headPart = sepIdx >= 0 ? rest.slice(0, sepIdx) : rest
+  const reasonPart = sepIdx >= 0 ? rest.slice(sepIdx).replace(/^\s+(?:[—–]|--|-\s)\s*/, '') : ''
+  if (/[|/]/.test(headPart)) return null
+  const fallbackToken = headPart
+    .replace(/^[*_`]+/, '')
+    .replace(/[*_`]+$/, '')
+    .trim()
+    .slice(0, 80)
+  if (!fallbackToken) return null
+  return {
+    rawToken: fallbackToken,
+    inlineReason: cleanInlineReason(reasonPart, hadUnclosedBold, hadUnclosedUnder),
+  }
 }
 
 function isReportLikeObject(obj) {
@@ -109,6 +182,9 @@ export function parseWorkerOutcome(detail) {
       if (value && typeof value === 'object' && !Array.isArray(value)) {
         const reason = compactReason(value.reason) ?? compactReason(value.summary)
         if (Object.hasOwn(value, 'outcome') && value.outcome !== undefined && value.outcome !== null) {
+          if (typeof value.outcome === 'string' && !value.outcome.trim()) {
+            return { outcome: null, rawOutcome: null, source: null, invalid: false, reason }
+          }
           return { ...classifyOutcome(value.outcome), source: 'json', reason }
         }
         return { outcome: null, rawOutcome: null, source: null, invalid: false, reason }
@@ -144,7 +220,8 @@ export function parseWorkerOutcome(detail) {
               isReportLikeObject(parsed) &&
               Object.hasOwn(parsed, 'outcome') &&
               parsed.outcome !== undefined &&
-              parsed.outcome !== null
+              parsed.outcome !== null &&
+              !(typeof parsed.outcome === 'string' && !parsed.outcome.trim())
             ) {
               lastJsonBlock = {
                 ...classifyOutcome(parsed.outcome),
@@ -200,12 +277,12 @@ export function effectiveModelLabel(ticket, modelRoutes = null) {
 }
 
 /** Old workers may return plain text, malformed JSON, or no report at all. */
-export function normalizeWorkerReport(detail, alreadyTruncated = false, parsedOverride = null) {
+export function normalizeWorkerReport(detail, alreadyTruncated = false, parsedOverride) {
   if (typeof detail !== 'string' || !detail.length) return null
   const text = detail.slice(0, WORKER_REPORT_LIMIT).replace(/\u0000/g, '').trim()
   if (!text) return null
   const truncated = alreadyTruncated === true || detail.length > WORKER_REPORT_LIMIT
-  const parsed = parsedOverride ?? parseWorkerOutcome(detail)
+  const parsed = parsedOverride !== undefined ? parsedOverride : parseWorkerOutcome(detail)
   let structured = null
   try {
     const fenced = /^```(?:json)?\s*\n([\s\S]*?)\n```$/i.exec(text)
@@ -228,7 +305,7 @@ export function normalizeWorkerReport(detail, alreadyTruncated = false, parsedOv
       )
     ) {
       structured = { summary: summaryText.slice(0, 1200) }
-      if (parsed.outcome) structured.outcome = parsed.outcome
+      if (parsed?.outcome) structured.outcome = parsed.outcome
       if (typeof value.reason === 'string' && value.reason.trim())
         structured.reason = value.reason.trim().slice(0, 600)
       for (const key of listFields)
@@ -242,9 +319,9 @@ export function normalizeWorkerReport(detail, alreadyTruncated = false, parsedOv
     text,
     structured,
     truncated,
-    outcome: parsed.outcome ?? null,
-    ...(parsed.invalid && parsed.rawOutcome ? { invalidOutcome: parsed.rawOutcome } : {}),
-    ...(parsed.reason ? { reason: parsed.reason } : {}),
+    outcome: parsed?.outcome ?? null,
+    ...(parsed?.invalid && parsed?.rawOutcome ? { invalidOutcome: parsed.rawOutcome } : {}),
+    ...(parsed?.reason ? { reason: parsed.reason } : {}),
   }
 }
 
