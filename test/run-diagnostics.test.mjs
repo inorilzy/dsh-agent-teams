@@ -65,3 +65,100 @@ test('a diagnostic enqueue is atomic and deduplicated across reopen even after d
     assert.equal(db.pendingNotifications().filter(e=>e.type==='run_blockage_diagnosed').length,0)
   } finally { db.close() }
 })
+
+test('diagnoseRun treats finalVerifier as ready when raw CANCELLED deps are superseded', () => {
+  const rows = [
+    { id: 'A', status: 'CANCELLED', attempt: 1, dependsOn: [] },
+    { id: 'R', status: 'INTEGRATED', attempt: 1, dependsOn: [] },
+    { id: 'V', status: 'PENDING', attempt: 0, dependsOn: ['A', 'R'], agent: 'verifier', finalVerifier: true },
+  ]
+  const base = { mode: 'active', rows, now: 500000, lastProgressAt: 300000 }
+
+  for (const supersessions of [
+    new Map([['A', { replacementId: 'R' }]]),
+    new Set(['A']),
+    { A: { replacementId: 'R' } },
+  ]) {
+    assert.equal(diagnoseRun({ ...base, supersessions }), null)
+    assert.deepEqual(
+      diagnoseRun({ ...base, supersessions, presetFull: (agent) => agent === 'verifier' }),
+      { kind: 'worker-capacity', scope: 'role', reason: 'role-capacity', agent: 'verifier' },
+    )
+  }
+
+  // Without supersessions, the raw CANCELLED dep blocks finalVerifier as a cancelled root.
+  const withoutSupersessions = diagnoseRun(base)
+  assert.equal(withoutSupersessions?.kind, 'blocked')
+  assert.deepEqual(withoutSupersessions?.roots.map((r) => ({ id: r.id, status: r.status, affected: r.affected })), [
+    { id: 'A', status: 'CANCELLED', affected: ['V'] },
+  ])
+})
+
+test('diagnoseRun excludes superseded CANCELLED rows from roots and satisfied edges from affected', () => {
+  const rows = [
+    { id: 'A', status: 'CANCELLED', attempt: 1, dependsOn: [] },
+    { id: 'B', status: 'NEEDS_ATTENTION', attempt: 1, dependsOn: [] },
+    { id: 'V', status: 'PENDING', attempt: 0, dependsOn: ['A', 'B'], agent: 'verifier', finalVerifier: true },
+  ]
+  const result = diagnoseRun({
+    mode: 'active',
+    rows,
+    supersessions: new Map([['A', { replacementId: 'R' }]]),
+    now: 500000,
+    lastProgressAt: 300000,
+  })
+  assert.equal(result?.kind, 'blocked')
+  assert.deepEqual(result?.roots.map((r) => ({ id: r.id, status: r.status, affected: r.affected })), [
+    { id: 'B', status: 'NEEDS_ATTENTION', affected: ['V'] },
+  ])
+
+  // A non-superseded CANCELLED dep still blocks finalVerifier.
+  const unsuperseded = diagnoseRun({
+    mode: 'active',
+    rows: [
+      { id: 'U', status: 'CANCELLED', attempt: 1, dependsOn: [] },
+      { id: 'V', status: 'PENDING', attempt: 0, dependsOn: ['U'], agent: 'verifier', finalVerifier: true },
+    ],
+    supersessions: new Set(['A']),
+    now: 500000,
+    lastProgressAt: 300000,
+  })
+  assert.equal(unsuperseded?.kind, 'blocked')
+  assert.deepEqual(unsuperseded?.roots.map((r) => ({ id: r.id, status: r.status, affected: r.affected })), [
+    { id: 'U', status: 'CANCELLED', affected: ['V'] },
+  ])
+
+  // Satisfied superseded edges are ignored when propagating affected to finalVerifier.
+  const satisfiedEdge = diagnoseRun({
+    mode: 'active',
+    rows: [
+      { id: 'X', status: 'NEEDS_ATTENTION', attempt: 1, dependsOn: [] },
+      { id: 'Y', status: 'NEEDS_ATTENTION', attempt: 1, dependsOn: [] },
+      { id: 'V', status: 'PENDING', attempt: 0, dependsOn: ['X', 'Y'], agent: 'verifier', finalVerifier: true },
+    ],
+    supersessions: new Set(['X']),
+    now: 500000,
+    lastProgressAt: 300000,
+  })
+  assert.equal(satisfiedEdge?.kind, 'blocked')
+  assert.deepEqual(satisfiedEdge?.roots.map((r) => ({ id: r.id, status: r.status, affected: r.affected })), [
+    { id: 'X', status: 'NEEDS_ATTENTION', affected: [] },
+    { id: 'Y', status: 'NEEDS_ATTENTION', affected: ['V'] },
+  ])
+})
+
+test('diagnoseRun does not treat non-finalVerifier with superseded CANCELLED dep as ready', () => {
+  const rows = [
+    { id: 'A', status: 'CANCELLED', attempt: 1, dependsOn: [] },
+    { id: 'W', status: 'PENDING', attempt: 0, dependsOn: ['A'], agent: 'implementer' },
+  ]
+  const result = diagnoseRun({
+    mode: 'active',
+    rows,
+    supersessions: new Set(['A']),
+    workerCapacity: false,
+    now: 500000,
+    lastProgressAt: 300000,
+  })
+  assert.notEqual(result?.kind, 'worker-capacity')
+})

@@ -6,6 +6,17 @@ function positiveCap(value) {
   return Number.isInteger(value) && value > 0 ? value : null
 }
 
+function hasSuperseded(supersessions, id) {
+  if (!supersessions || typeof supersessions !== 'object') return false
+  if (supersessions instanceof Map || supersessions instanceof Set) return supersessions.has(id)
+  return Object.hasOwn(supersessions, id)
+}
+
+function depSatisfied(ticket, depId, byId, supersessions) {
+  return byId.get(depId)?.status === 'INTEGRATED'
+    || (Boolean(ticket?.finalVerifier) && hasSuperseded(supersessions, depId))
+}
+
 /**
  * Classify why a single PENDING (or queued SUBMITTED) ticket is waiting.
  * Cold/unattached reads omit `ctx.concurrency` and never fabricate live occupancy.
@@ -32,7 +43,7 @@ export function classifyTicketWait(ticket, ctx = {}) {
     const byId = ctx.byId instanceof Map
       ? ctx.byId
       : new Map((ctx.rows ?? ctx.tickets ?? []).map((r) => [r.id, r]))
-    const done = deps.filter((id) => byId.get(id)?.status === 'INTEGRATED').length
+    const done = deps.filter((id) => depSatisfied(ticket, id, byId, ctx.supersessions)).length
     if (done < deps.length) return { kind: 'dependencies', done, total: deps.length }
   }
   if (ctx.budgetBlocked) return { kind: 'budget' }
@@ -71,7 +82,7 @@ export function classifyTicketWait(ticket, ctx = {}) {
 export function diagnoseRun({
   mode, rows, review, alive = [], verification, capacityUntil = 0, checkCooldownAt = 0,
   presetFull = () => false, workerCapacity = true, budgetBlocked = false, concurrency = null,
-  failedChecks = new Map(), lastProgressAt, now, idleMs = runStallMs,
+  failedChecks = new Map(), supersessions = null, lastProgressAt, now, idleMs = runStallMs,
 }) {
   if (mode === 'staged') return { kind: 'plan-approval' }
   if (mode !== 'active') return null
@@ -82,7 +93,7 @@ export function diagnoseRun({
   if (!pending.length) return null
   const indexed = new Map(rows.map((r) => [r.id, r]))
   const ready = pending.filter((r) => r.status === 'PENDING' &&
-    (r.dependsOn ?? []).every((id) => indexed.get(id)?.status === 'INTEGRATED'))
+    (r.dependsOn ?? []).every((id) => depSatisfied(r, id, indexed, supersessions)))
   const submitted = pending.some((r) => r.status === 'SUBMITTED')
   const running = pending.filter((r) => r.status === 'RUNNING')
   const effectiveCapacityUntil = Math.max(capacityUntil ?? 0, concurrency?.hostCapacityUntil ?? 0)
@@ -154,13 +165,16 @@ export function diagnoseRun({
 
   const waiting = pending.filter((r) => r.status === 'PENDING')
   const roots = rows
-    .filter((r) => ['NEEDS_ATTENTION', 'REJECTED', 'BLOCKED', 'CANCELLED'].includes(r.status))
+    .filter((r) => ['NEEDS_ATTENTION', 'REJECTED', 'BLOCKED', 'CANCELLED'].includes(r.status)
+      && !(r.status === 'CANCELLED' && hasSuperseded(supersessions, r.id)))
     .map((r) => {
     const seen = new Set([r.id]), queue = [r.id]
     while (queue.length) {
       const id = queue.shift()
       for (const w of waiting) {
-        if (!seen.has(w.id) && w.dependsOn?.includes(id)) { seen.add(w.id); queue.push(w.id) }
+        if (!seen.has(w.id) && w.dependsOn?.includes(id) && !depSatisfied(w, id, indexed, supersessions)) {
+          seen.add(w.id); queue.push(w.id)
+        }
       }
     }
     // Cancellation is a reason only for work it actually prevents.
