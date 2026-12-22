@@ -352,3 +352,77 @@ export function selectChecks(checkIds, checkMeta, changedFiles) {
   }
   return { run, skipped, fallback: null }
 }
+
+const NO_CHANGE_INTENT_PATTERNS = [
+  // Explicit outcome token or whole-repo/generic no-change phrasing (EN)
+  /\bDAG-Outcome\s*:\s*no_changes\b/i,
+  /\bno_changes\b/i,
+  /\bno\s+(?:code|repo(?:sitory)?|file|tracked(?:\s+file)?|source|git)\s+changes?\b/i,
+  /\bno\s+changes\b(?:\s+to\s+(?:the\s+)?(?:repo(?:sitory)?|codebase|code|any\s+files?|files?|tracked\s+files?|working\s+tree)\b(?!\s+(?:outside|except|other\s+than)\b)|(?!\s+(?:to|in|on|for|outside|except)\b))/i,
+  /\bno\s+(?:git\s+)?commits?\b(?:\s+(?:needed|required|expected|intended|planned|allowed|permitted)\b|(?=\s*(?:$|[.,;:!?)\]\-\u2014\n]|(?:and|or)\b)))/i,
+  /\b(?:do\s+not|don['’]t|must\s+not|should\s+not|never)\s+(?:create|make)\s+(?:a\s+|any\s+)?(?:git\s+)?commits?\b/i,
+  /\b(?:do\s+not|don['’]t|must\s+not|should\s+not|never)\s+(?:git\s+)?commit\b(?:\s+(?:anything|any\s+(?:changes?|files?|code)|changes?|to\s+(?:git|the\s+repo(?:sitory)?))\b|(?=\s*(?:$|[.,;:!?)\]\-\u2014\n]|(?:and|or)\b)))/i,
+  /\b(?:do\s+not|don['’]t|must\s+not|should\s+not|never)\s+make\s+(?:any\s+)?(?:code\s+|repo(?:sitory)?\s+|file\s+)?changes?\b(?!\s+(?:to|in|on|outside|except)\b)/i,
+  /\b(?:do\s+not|don['’]t|must\s+not|should\s+not|never)\s+(?:edit|modify|change)(?:\s*(?:\/|or)\s*(?:edit|modify|change))*(?:\s+(?:anything|any\s+(?:tracked\s+|source\s+|repo(?:sitory)?\s+)?(?:files?|code|changes?)|(?:the\s+)?(?:repo(?:sitory)?|codebase|working\s+tree|tracked\s+files?|source\s+files?|source\s+code|repo(?:sitory)?\s+files?|code|files?))\b(?!\s+(?:outside|except|other\s+than|under\b|in\s+(?!this\s+(?:ticket|task|run|step)\b|the\s+repo(?:sitory)?\b)))|(?=\s*(?:$|[.,;:!?)\]\-\u2014\n]|(?:and|or)\b)))/i,
+  /\bwithout\s+(?:(?:creating|making)\s+(?:a\s+|any\s+)?(?:git\s+)?commits?|committing\b(?:\s+(?:anything|any\s+(?:changes?|files?|code)|changes?|to\s+(?:git|the\s+repo(?:sitory)?))\b|(?=\s*(?:$|[.,;:!?)\]\-\u2014\n]|(?:and|or)\b)))|making\s+(?:any\s+)?(?:code\s+|repo(?:sitory)?\s+|file\s+)?changes?\b(?!\s+(?:to|in|on|outside|except)\b)|(?:modifying|editing|changing)(?:\s*(?:\/|or)\s*(?:modifying|editing|changing))*\s+(?:anything|any\s+(?:tracked\s+|source\s+|repo(?:sitory)?\s+)?(?:files?|code|changes?)|(?:the\s+)?(?:repo(?:sitory)?|codebase|working\s+tree|tracked\s+files?|source\s+files?|source\s+code|repo(?:sitory)?\s+files?|code|files?))\b(?!\s+(?:outside|except|other\s+than|under\b|in\s+(?!this\s+(?:ticket|task|run|step)\b|the\s+repo(?:sitory)?\b))))/i,
+  /\b(?:read|diagnostic|diagnostics|verify|verification|reproduce|repro|inspect|inspection|check|probe|audit|review|analysis|triage)[\s-]+only\b/i,
+  /\breadonly\s+(?:check|inspection|audit|review|probe|diagnostic|diagnostics|analysis|task|ticket|mode|run|pass|verification)\b/i,
+  /\bfor\s+(?:diagnosis|diagnostics|inspection|verification|reproduction|triage|investigation)\s+only\b/i,
+  // Explicit no-change / diagnostic-only phrasing (ZH)
+  /(?:不要?|不得|无需|不需要|勿)(?:修改|改动|编辑|变更)(?:(?:任何)?(?:(?:仓库|代码库|源码|项目)(?:里的?|中的?)?(?:任何)?(?:文件|代码)?|受跟踪(?:的)?文件|代码|文件)(?!外|以外|之外)|任何(?:文件|代码|仓库|内容|改动|变更)|(?=$|[\n，。；、！？,.!?;:）)\]」』]))/,
+  /(?:不要?|不得|无需|不需要|勿|不产生)(?:git\s*)?提交(?:(?:任何)?(?:仓库|代码库|代码|文件|改动|变更|记录)|(?=$|[\n，。；、！？,.!?;:）)\]」』]|并|或|只|仅))/i,
+  /(?:无需|不需要|不做|不产生)(?:任何)?(?:仓库|代码|文件)?(?:改动|修改|变更|提交)/,
+  /无(?:仓库|代码|文件)(?:改动|修改|变更|提交)/,
+  /仅(?:做|进行|作)?(?:诊断|排查|检查|验证|验收|复现|只读|分析|审查|审计|探索|调查)/,
+  /只(?:做|进行)(?:诊断|排查|检查|验证|验收|复现|分析|审查|审计|探索|调查)/,
+  /只读/,
+]
+
+function hasNoChangeIntent(ticket) {
+  const text = [ticket?.title, ticket?.prompt].filter((s) => typeof s === 'string' && s.trim()).join('\n')
+  return Boolean(text) && NO_CHANGE_INTENT_PATTERNS.some((re) => re.test(text))
+}
+
+/**
+ * Early non-blocking configuration warnings for ordinary code tickets that
+ * appear misconfigured (for example, diagnostic/no-change tasks submitted as
+ * code tickets, or code tickets declaring none of `files`, `produces`, or
+ * `verify`). Emits at most one actionable warning string per ticket.
+ * @param tickets - raw or normalized ticket definitions.
+ * @returns {string[]}
+ */
+export function ticketConfigWarnings(tickets) {
+  if (!Array.isArray(tickets) || !tickets.length) return []
+  const warnings = []
+  for (const t of tickets) {
+    if (!t || typeof t !== 'object') continue
+    const agent = typeof t.agent === 'string' ? t.agent.trim() : ''
+    if (
+      t.finalVerifier ||
+      t.final_verifier ||
+      isReadOnlyTicket(t) ||
+      isReadOnlyTicket(inferTicketKind(t).kind) ||
+      agent === 'verifier'
+    ) {
+      continue
+    }
+    const prefix = typeof t.id === 'string' && t.id.trim() ? t.id.trim() + ': ' : ''
+    if (hasNoChangeIntent(t)) {
+      warnings.push(
+        prefix +
+          'looks like a no-change or diagnostic task configured as a code ticket. Code tickets require a Git commit (declaring no_changes enters NEEDS_ATTENTION); use a read-only kind ("review"|"audit"|"explore"|"readonly") for no-shell inspection, or non-final agent: "verifier" for shell/command diagnostics supporting no_changes (set final_verifier: false if terminal in dag_run).',
+      )
+      continue
+    }
+    const hasFiles = Array.isArray(t.files) && t.files.some((f) => typeof f === 'string' && f.trim())
+    const hasProduces = Array.isArray(t.produces) && t.produces.length > 0
+    const hasVerify = Array.isArray(t.verify) && t.verify.length > 0
+    if (!hasFiles && !hasProduces && !hasVerify) {
+      warnings.push(
+        prefix +
+          'code ticket declares no files, produces, or verify. Declare files if this ticket will commit repository changes, or switch to a read-only kind or non-final agent: "verifier" if no Git commit is intended.',
+      )
+    }
+  }
+  return warnings
+}
