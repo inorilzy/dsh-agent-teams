@@ -439,7 +439,10 @@ function ticketProduces(ticket) {
 
 // Each ticket's own fields; IDs must differ case-insensitively within the list.
 // Supports optional per-ticket `route` overrides and declarative `models` fan-out.
-function normalizeTickets(list, checkRegistry, agentRegistry) {
+// Declarative auto-superseding (`supersedes` + `supersede_reason`/`supersedeReason`)
+// is allowed only in `dag_add` (`allowSupersedes: true`), never in `dag_run`,
+// `finalVerifier`, or `models` fan-out, and is omitted from normalized JSON when unset.
+function normalizeTickets(list, checkRegistry, agentRegistry, { allowSupersedes = false } = {}) {
   if (!Array.isArray(list) || !list.length) throw new TypeError('tickets must be a non-empty array')
   const rawNames = new Set()
   const finalNames = new Set()
@@ -503,6 +506,39 @@ function normalizeTickets(list, checkRegistry, agentRegistry) {
     const consumes = raw.consumes !== undefined ? strings(raw.consumes, origId + '.consumes') : undefined
     const source = raw.source !== undefined ? trackerSource(raw.source, origId + '.source') : undefined
     const rawContextInputs = raw.contextInputs ?? raw.context_inputs
+    const hasSupersedes = raw.supersedes !== undefined
+    const hasSnakeReason = raw.supersede_reason !== undefined
+    const hasCamelReason = raw.supersedeReason !== undefined
+    if (!allowSupersedes && (hasSupersedes || hasSnakeReason || hasCamelReason)) {
+      throw new TypeError(origId + ': supersedes and supersede_reason are only allowed in dag_add')
+    }
+    if (hasSnakeReason && hasCamelReason) {
+      throw new TypeError(origId + ': cannot specify both supersede_reason and supersedeReason')
+    }
+    let supersedes
+    if (hasSupersedes) {
+      if (!Array.isArray(raw.supersedes)) throw new TypeError(origId + '.supersedes must be an array')
+      const unique = [...new Set(raw.supersedes.map((item) => safeId(item, origId + '.supersedes')))]
+      if (!unique.length) throw new TypeError(origId + '.supersedes must be a non-empty array')
+      supersedes = unique
+    }
+    const rawSupersedeReason = hasCamelReason ? raw.supersedeReason : raw.supersede_reason
+    let supersedeReason
+    if (rawSupersedeReason !== undefined) {
+      if (!supersedes) throw new TypeError(origId + ': supersede_reason requires non-empty supersedes')
+      if (typeof rawSupersedeReason !== 'string' || rawSupersedeReason.includes('\0'))
+        throw new TypeError(origId + '.supersedeReason must be a string of 1 to 2000 characters')
+      const trimmed = rawSupersedeReason.trim()
+      if (!trimmed || trimmed.length > 2000)
+        throw new TypeError(origId + '.supersedeReason must be 1 to 2000 characters')
+      supersedeReason = trimmed
+    }
+    if (supersedes && final) {
+      throw new TypeError(origId + ': a final verifier cannot declare supersedes')
+    }
+    if (supersedes && raw.models !== undefined) {
+      throw new TypeError(origId + ': supersedes cannot be combined with models fan-out')
+    }
 
     if (raw.models !== undefined) {
       if (raw.route !== undefined) throw new TypeError(origId + ': cannot specify both route and models')
@@ -626,6 +662,8 @@ function normalizeTickets(list, checkRegistry, agentRegistry) {
         ...(files.length && { files }),
         ...(produces !== undefined && { produces }),
         ...(consumes !== undefined && { consumes }),
+        ...(supersedes !== undefined && { supersedes }),
+        ...(supersedeReason !== undefined && { supersedeReason }),
       },
       tail: {
         ...(agent !== undefined && { agent }),
@@ -1142,7 +1180,7 @@ function planChecks(value, profileChecks) {
 export function normalizeAppend(input, checkRegistry = {}, agentRegistry = {}) {
   record(checkRegistry, 'checkRegistry')
   record(agentRegistry, 'agentRegistry')
-  return normalizeTickets(input, checkRegistry, agentRegistry)
+  return normalizeTickets(input, checkRegistry, agentRegistry, { allowSupersedes: true })
 }
 
 const SCHEMA = `
@@ -1674,7 +1712,83 @@ export class RunStore {
             count +
             ' already appended) for this run; start a new run with dag_run',
         )
-      checkGraph([...existing, ...tickets], run.manifest.externalInputs ?? [])
+      const allTickets = [...existing, ...tickets]
+      checkGraph(allTickets, run.manifest.externalInputs ?? [])
+      if (tickets.some((t) => t.supersedes !== undefined)) {
+        const existingById = new Map(existing.map((t) => [t.id, t]))
+        const supersessions = this.supersessions()
+        const activeClaims = new Map()
+        for (const row of existing) {
+          if (RETRYABLE_STATUSES.has(row.status) || row.status === 'CANCELLED') continue
+          for (const target of row.supersedes ?? []) {
+            if (!activeClaims.has(target)) activeClaims.set(target, row.id)
+          }
+        }
+        const batchClaims = new Map()
+        for (const t of tickets) {
+          if (t.supersedes === undefined) continue
+          if (!Array.isArray(t.supersedes) || !t.supersedes.length)
+            throw new TypeError(t.id + '.supersedes must be a non-empty array')
+          if (t.finalVerifier)
+            throw new TypeError(t.id + ': a final verifier cannot declare supersedes')
+          for (const oldId of t.supersedes) {
+            const old = existingById.get(oldId)
+            if (!old)
+              throw new TypeError(t.id + ': supersede target does not exist in existing tickets: ' + oldId)
+            if (old.finalVerifier)
+              throw new TypeError(t.id + ': cannot supersede a final verifier ticket: ' + oldId)
+            if (supersessions.has(oldId))
+              throw new TypeError(t.id + ': ticket is already superseded: ' + oldId)
+            if (!RETRYABLE_STATUSES.has(old.status))
+              throw new TypeError(
+                t.id +
+                  ': supersede target ' +
+                  oldId +
+                  ' must be in NEEDS_ATTENTION, REJECTED, or BLOCKED status (got ' +
+                  old.status +
+                  ')',
+              )
+            if (old.attempt < 1)
+              throw new TypeError(t.id + ': supersede target ' + oldId + ' has not attempted execution yet')
+            if (old.landedSha)
+              throw new TypeError(t.id + ': supersede target ' + oldId + ' already landed at ' + old.landedSha)
+            if (this.#hasIntent(oldId))
+              throw new TypeError(t.id + ': supersede target ' + oldId + ' has an active publish intent')
+            if (t.dependsOn.includes(oldId))
+              throw new TypeError(t.id + ': replacement ticket cannot depend on superseded ticket ' + oldId)
+            const dependent = allTickets.find((other) => !other.finalVerifier && other.dependsOn.includes(oldId))
+            if (dependent)
+              throw new TypeError(
+                t.id + ': cannot supersede ' + oldId + ' because non-final ticket ' + dependent.id + ' depends on it',
+              )
+            const missing = old.verify.filter((name) => !t.verify.includes(name))
+            if (missing.length)
+              throw new TypeError(
+                t.id +
+                  ': replacement ticket must cover verify checks of ' +
+                  oldId +
+                  ' (missing: ' +
+                  missing.join(', ') +
+                  ')',
+              )
+            const activeClaimer = activeClaims.get(oldId)
+            if (activeClaimer)
+              throw new TypeError(
+                t.id +
+                  ': supersede target ' +
+                  oldId +
+                  ' already has an active or integrated replacement: ' +
+                  activeClaimer,
+              )
+            const batchClaimer = batchClaims.get(oldId)
+            if (batchClaimer)
+              throw new TypeError(
+                t.id + ': duplicate supersede target ' + oldId + ' in batch (already targeted by ' + batchClaimer + ')',
+              )
+            batchClaims.set(oldId, t.id)
+          }
+        }
+      }
       const batch = (batches.at(-1)?.batch ?? 0) + 1
       const createdAt = Date.now()
       const start = this.#db.prepare('SELECT COALESCE(MAX(position), -1) + 1 AS n FROM tickets').get().n
@@ -2635,9 +2749,12 @@ export class RunStore {
     })
   }
 
-  supersede(id, { attempt, replacementId, replacementSha, tipSha, reason }) {
+  supersede(id, { attempt, replacementId, replacementSha, tipSha, reason, mode = 'manual', actor = 'authenticated-owner' }) {
     text(reason, 'supersede reason')
     if (!reason.trim() || reason.length > 2000) throw new Error('A reason of 1 to 2000 characters is required')
+    if (mode !== 'manual' && mode !== 'auto') throw new TypeError('supersede mode must be manual or auto')
+    text(actor, 'supersede actor')
+    const cleanActor = actor.trim()
     return this.#transaction(() => {
       const run = this.meta(), old = this.get(id), next = this.get(replacementId)
       if (run?.mode !== 'active' || run.tipSha !== tipSha || !RETRYABLE_STATUSES.has(old?.status) ||
@@ -2651,9 +2768,52 @@ export class RunStore {
         return false
       this.#db.prepare("UPDATE tickets SET status='CANCELLED',lease=NULL WHERE id=?").run(id)
       this.#event('ticket_superseded', this.get(id), id + ' superseded by ' + replacementId, {
-        replacementId, replacementSha, tipSha, reason: reason.trim(),
+        replacementId, replacementSha, tipSha, reason: reason.trim(), mode, actor: cleanActor,
       })
       if (!END_MODES.has(integrationOf(run.manifest).mode) && this.allResolved()) this.#announceRunResult(tipSha)
+      return true
+    })
+  }
+
+  /**
+   * Record an audit event when a declarative auto-supersede is skipped at
+   * integration time because a runtime guard did not hold. Emits a captain
+   * notification without holding the run or changing any ticket status.
+   */
+  recordSupersedeSkipped(
+    id,
+    { attempt = null, replacementId, replacementSha = null, tipSha = null, reason, declaredReason = null },
+  ) {
+    if (id !== null && id !== undefined) text(id, 'ticket id')
+    if (attempt !== null && (!Number.isSafeInteger(attempt) || attempt < 0))
+      throw new TypeError('attempt must be a nonnegative integer or null')
+    text(replacementId, 'replacementId')
+    if (replacementSha !== null) text(replacementSha, 'replacementSha')
+    if (tipSha !== null) text(tipSha, 'tipSha')
+    text(reason, 'supersede skip reason')
+    if (declaredReason !== null && (typeof declaredReason !== 'string' || declaredReason.includes('\0')))
+      throw new TypeError('declaredReason must be a string or null')
+    const cleanReason = reason.trim()
+    const cleanDeclared = typeof declaredReason === 'string' && declaredReason.trim() ? declaredReason.trim() : null
+    return this.#transaction(() => {
+      if (!this.meta()) return false
+      const existing = id ? this.get(id) : null
+      const ticket = existing
+        ? { id: existing.id, attempt: attempt ?? existing.attempt }
+        : null
+      const details = {
+        ...(id ? { targetId: id } : {}),
+        replacementId,
+        ...(replacementSha !== null && { replacementSha }),
+        ...(tipSha !== null && { tipSha }),
+        reason: cleanReason,
+        ...(cleanDeclared !== null && { declaredReason: cleanDeclared }),
+        mode: 'auto',
+        actor: 'dag_add',
+      }
+      const targetLabel = id ?? '(unknown)'
+      const message = 'Auto-supersede of ' + targetLabel + ' by ' + replacementId + ' skipped: ' + cleanReason
+      this.#event('ticket_supersede_skipped', ticket, message, details, true)
       return true
     })
   }
