@@ -388,7 +388,8 @@ export class RunCatalog {
           ...(data.runReview ? { runReview: data.runReview } : {}),
           ...(data.finalVerification ? { finalVerification: verificationView(data.finalVerification) } : {}),
           ...(data.supersessions ? { supersessions: Object.fromEntries(Object.entries(data.supersessions)
-            .map(([id, row]) => [id, { replacementId: row.replacementId, reason: displayDiagnostic(row.reason) }])) } : {}),
+            .map(([id, row]) => [id, { replacementId: row.replacementId, reason: displayDiagnostic(row.reason),
+              ...(row.mode && { mode: row.mode }), ...(row.actor && { actor: row.actor }) }])) } : {}),
           hostMaxWorkers: coordinator.maxWorkers,
           ...(data.runDiagnosis ? { runDiagnosis: data.runDiagnosis } : {}),
           ...(data.specSnapshot ? { specSnapshot: data.specSnapshot } : {}),
@@ -428,6 +429,8 @@ export class RunCatalog {
           tickets: data.tickets.map((t) => ({
             id: t.id,
             ...(t.finalVerifier && { finalVerifier: true }),
+            ...(t.supersedes?.length && { supersedes: t.supersedes }),
+            ...(t.supersedeReason && { supersedeReason: displayDiagnostic(t.supersedeReason) }),
             blocker: ticketBlocker(t, data),
             waitReason: t.waitReason ?? null,
             ...(t.contextInputAudit ? { contextInputAudit: t.contextInputAudit } : {}),
@@ -567,6 +570,7 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
         json_extract(definition,'$.instanceLabel') AS instanceLabel,
         json_extract(definition,'$.dependsOn') AS deps,json_extract(definition,'$.verify') AS checkIds,
         json_extract(definition,'$.files') AS declared, json_extract(definition,'$.finalVerifier') AS verifier,
+        json_extract(definition,'$.supersedes') AS replaces, json_extract(definition,'$.supersedeReason') AS replaceReason,
         status,attempt,baseSha,sourceSha,landedSha,
         path,branch,childId,message,autoRetries,retryAt,${cleanup},json_extract(definition,'$.agent') AS agent,
         json_extract(definition,'$.agentSpec.provider') AS provider,
@@ -574,7 +578,7 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
         json_extract(definition,'$.agentSpec') AS frozenRoute FROM tickets ORDER BY position`,
         )
         .all()
-        .map(({ deps, checkIds, declared, provider, modelId, frozenRoute, verifier, ...row }) => ({
+        .map(({ deps, checkIds, declared, provider, modelId, frozenRoute, verifier, replaces, replaceReason, ...row }) => ({
           ...row,
           kind: row.kind ?? null,
           kindInferred: Boolean(row.kindInferred),
@@ -582,6 +586,8 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
           fanoutFrom: row.fanoutFrom ?? null,
           instanceLabel: row.instanceLabel ?? null,
           ...(verifier && { finalVerifier: true }),
+          ...(replaces && { supersedes: JSON.parse(replaces) }),
+          ...(replaceReason && { supersedeReason: replaceReason }),
           ...workerReportView(reports.get(row.id), row, entry.runId),
           dependsOn: JSON.parse(deps),
           verify: checkIds ? JSON.parse(checkIds) : [],
@@ -605,7 +611,7 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
       // unmet dependencies, retry cooldown) and omit live concurrency occupancy.
       const byId = new Map(result.tickets.map((t) => [t.id, t]))
       for (const t of result.tickets) {
-        t.waitReason = classifyTicketWait(t, { mode: run.mode, byId, now })
+        t.waitReason = classifyTicketWait(t, { mode: run.mode, byId, supersessions, now })
       }
       result.presets = presetsView(agents)
       // The same rule as Coordinator#_snapshot, from the same ticket fields.

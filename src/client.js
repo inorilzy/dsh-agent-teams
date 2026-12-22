@@ -225,6 +225,7 @@ window.__ModuleLoader__.load({
 .dtd-node[data-tone=work] {border-color:color-mix(in srgb,var(--dtd-work) 60%,transparent)}
 .dtd-node[data-tone=blocked] {border-color:color-mix(in srgb,var(--dtd-blocked) 70%,transparent)}
 .dtd-node[data-dim=true] {opacity:.42}.dtd-edges path[data-active=false] {opacity:.45}
+.dtd-edges path[data-superseded=true] {stroke-dasharray:4 3;opacity:.35}.dtd-node[data-tone=superseded] {border-style:dashed}
 .dtd-node[data-selected=true] {border-color:var(--dtd-work);box-shadow:0 0 0 1px var(--dtd-work)}
 .dtd-panel .dtd-node-chat {position:absolute;padding:.05rem .4rem;line-height:1.4;border-radius:.35rem;white-space:nowrap;background:var(--dsw-alias-bg-layer-1,Canvas)}
 .dtd-panel .dtd-node-chat:hover {background:color-mix(in srgb,currentColor 12%,var(--dsw-alias-bg-layer-1,Canvas))}
@@ -1866,7 +1867,12 @@ window.__ModuleLoader__.load({
       }
       if (isSafetyHalted(run) && ['PENDING', 'RUNNING', 'SUBMITTED', 'PUBLISHING'].includes(ticket.status))
         return { label: ticket.status === 'PENDING' ? '停止派工' : '待核对状态', tone: 'wait', glyph: 'wait', missing, readOnly }
-      const wait = mode === 'staged' ? null : liveWait(ticket, run)
+      let wait = mode === 'staged' ? null : liveWait(ticket, run)
+      // An older host counts replaced upstreams as unmet; the replacement records decide.
+      if (ticket.finalVerifier && wait?.kind === 'dependencies')
+        wait = missing.length
+          ? { ...wait, done: ticket.dependsOn.length - missing.length, total: ticket.dependsOn.length }
+          : null
       if (ticket.status === 'PENDING') {
         tone = 'wait'
         glyph = 'wait'
@@ -2638,6 +2644,7 @@ window.__ModuleLoader__.load({
       }, [])
       if (!rows.length) return null
       const tickets = rows.map((r) => r.ticket)
+      const byId = new Map(tickets.map((t) => [t.id, t]))
       const node = fitNode(compact ? compactNode : fullNode, tickets, available, !compact && Boolean(open))
       const layout = dagLayout(tickets, node)
       if (compact) {
@@ -2726,6 +2733,8 @@ window.__ModuleLoader__.load({
                   'data-dag-edge': e.from + '>' + e.to,
                   d: e.d,
                   'data-active': chain ? chain.has(e.from) && chain.has(e.to) : undefined,
+                  // Final verification no longer waits for a replaced ticket.
+                  'data-superseded': replacementFor(supersessions, e.from) && byId.get(e.to)?.finalVerifier ? 'true' : undefined,
                 }),
               ),
             ),
@@ -2929,6 +2938,8 @@ window.__ModuleLoader__.load({
           ticket.blocker === 'stop-unconfirmed'))
       const pendingQuestion = ticket.mailbox?.some((thread) =>
         thread.status === 'pending' && thread.sender?.ticketId === ticket.id)
+      const planner = !supersession && failedStatuses.includes(ticket.status) && tickets.find((t) =>
+        ['PENDING', 'RUNNING', 'SUBMITTED', 'PUBLISHING'].includes(t.status) && t.supersedes?.includes(ticket.id))
       const upstream = ticket.dependsOn.length
         ? '上游 ' +
           ticket.dependsOn.join('、') +
@@ -2945,7 +2956,11 @@ window.__ModuleLoader__.load({
           h('span', { className: 'dtd-badge ' + view.tone, 'data-dag-wait': view.wait?.kind }, view.label),
         ),
         h('p', null, upstream),
-        supersession && h('p', null, '替代工单：' + supersession.replacementId + ' · ' + supersession.reason),
+        supersession && h('p', null, '替代工单：' + supersession.replacementId +
+          (supersession.mode === 'auto' ? '（自动）' : '') + ' · ' + supersession.reason),
+        ticket.supersedes?.length > 0 && h('p', null,
+          (ticket.status === 'INTEGRATED' ? '已声明替代：' : '计划替代：') + ticket.supersedes.join('、')),
+        planner && h('p', null, '已有替代工单：' + planner.id + '（集成后自动替代）'),
         view.receipt && h('details', { 'data-dag-receipt': ticket.id },
           h('summary', null, '验收依据 · ', h('code', { title: view.receipt.candidateSha }, view.receipt.candidateSha.slice(0, 12))),
           ...view.receipt.results.map((item, index) =>
