@@ -248,9 +248,8 @@ test('Chrome: fuzzy-search preset Agent models in the settings page', {
       window.React.createElement(window.Page.component, window.Page.meta.inject()),
     )
   })
-  const arch = '[data-dag-preset="arch"]'
-  await page.waitForSelector(arch)
-  await page.evaluate((card) => [...document.querySelectorAll(card + ' button')].find((el) => el.textContent === '编辑').click(), arch)
+  await page.waitForSelector('[data-dag-preset="arch"][aria-current="true"]')
+  const arch = '[data-dag-preset-detail="arch"]'
   const primary = arch + ' .dtd-model-field'
   const fallback = (i) => arch + ` [data-dag-fallback="${i}"]`
   const trigger = ' .dtd-model-trigger'
@@ -260,7 +259,7 @@ test('Chrome: fuzzy-search preset Agent models in the settings page', {
   const title = (scope) => page.$eval(scope + trigger, (el) => el.title)
   const options = (scope) => page.$$eval(scope + option, (els) => els.map((el) => el.dataset.dagModelOption))
   assert.equal(await page.$(arch + ' label .dtd-model-search'), null, 'no picker sits inside a <label>')
-  // The searchable trigger lines up with the 「推理强度」 select beside it.
+  // The searchable trigger lines up with the 「思考强度」 select beside it.
   const align = (scope, effort) => page.evaluate((t, e) => {
     const a = document.querySelector(t), b = document.querySelector(e)
     const [ra, rb] = [a.getBoundingClientRect(), b.getBoundingClientRect()]
@@ -268,7 +267,7 @@ test('Chrome: fuzzy-search preset Agent models in the settings page', {
       font: getComputedStyle(a).fontSize === getComputedStyle(b).fontSize }
   }, scope + trigger, effort)
   const aligned = { top: true, height: true, font: true }
-  assert.deepEqual(await align(primary, arch + ' select[aria-label="arch 的推理强度"]'), aligned)
+  assert.deepEqual(await align(primary, arch + ' select[aria-label="arch 的思考强度"]'), aligned)
   assert.deepEqual(await align(fallback(0), fallback(0) + ' select'), aligned)
   // The popup opens under its trigger, inside the panel, above later rows, without page overflow.
   const contained = (scope) => page.evaluate((s) => {

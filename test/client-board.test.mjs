@@ -203,11 +203,11 @@ function loadHost(seeds, { expanded = false, config = { status: 'loading' }, res
   return host
 }
 
-// Editor state order: edit draft, notice, busy, model catalog, expanded preset rows.
-// By default every preset row is seeded open so its fields can be inspected.
+// Editor state order: edit draft, notice, busy, model catalog, picked preset index.
+// Only the picked preset shows its fields.
 // search seeds the model pickers that follow, in render order: [open, query] each.
-function editorFor(value, catalog, open = new Set([0, 1, 2, 3, 4, 5, 6, 7, 8]), search = []) {
-  const Panel = loadSlots([null, null, false, catalog, open, ...search])['plugins.row.config']
+function editorFor(value, catalog, picked = 0, search = []) {
+  const Panel = loadSlots([null, null, false, catalog, picked, ...search])['plugins.row.config']
   const form = { state: { status: 'ready', value, writable: true, revision: 1 }, mutate: async () => true }
   return render({ type: Panel, props: { view: 'detail', form }, children: [] })
 }
@@ -864,21 +864,20 @@ const catalog = {
   failures: [],
 }
 
-test('config page lists agent presets with model and effort pickers from the host catalog', () => {
-  const root = editorFor(
-    {
-      agents: {
-        docs: { description: '文档', instructions: 'Docs only.', provider: 'acme', model: 'deep-2', reasoningEffort: 'high' },
-        plain: { instructions: 'Anything.' },
-      },
+test('config page edits the picked preset with model and effort pickers from the host catalog', () => {
+  const value = {
+    agents: {
+      docs: { description: '文档', instructions: 'Docs only.', provider: 'acme', model: 'deep-2', reasoningEffort: 'high' },
+      plain: { instructions: 'Anything.' },
     },
-    catalog,
-    undefined,
-    [true, ''],
-  )
-  const section = find(root, (n) => n.props['aria-label'] === 'Agent 模板列表')
+  }
+  let section
+  const show = (picked, search) => {
+    section = find(editorFor(value, catalog, picked, search), (n) => n.props['aria-label'] === 'Agent 模板列表')
+  }
   const select = (label) => find(section, (n) => n.type === 'select' && n.props['aria-label'] === label)
   const trigger = (label) => find(section, (n) => n.props.className === 'dtd-model-trigger' && n.props['aria-label'] === label)
+  show(0, [true, ''])
   assert.equal(select('docs 的模型'), undefined, 'the preset model is a searchable picker, not a native select')
   const model = trigger('docs 的模型')
   assert.equal(model.props['data-dag-model-value'], JSON.stringify(['acme', 'deep-2']))
@@ -887,13 +886,15 @@ test('config page lists agent presets with model and effort pickers from the hos
   assert.ok(find(popup, (n) => n.type === 'input' && n.props['aria-label'] === 'docs 的模型搜索'))
   for (const label of ['宿主默认', 'Fast 1', 'Deep 2']) assert.match(text(popup), new RegExp(label))
   assert.equal(text(find(popup, (n) => n.props.className === 'dtd-model-provider')), 'Acme')
-  const effort = select('docs 的推理强度')
+  const effort = select('docs 的思考强度')
   assert.equal(effort.props.value, 'high')
   assert.match(text(effort), /模型默认/)
   assert.match(text(effort), /High/)
+  show(1)
+  assert.equal(trigger('docs 的模型'), undefined)
   assert.equal(trigger('plain 的模型').props['data-dag-model-value'], '')
   assert.equal(trigger('plain 的模型').props['aria-expanded'], false)
-  assert.equal(select('plain 的推理强度').props.disabled, true)
+  assert.equal(select('plain 的思考强度').props.disabled, true)
 })
 
 test('a saved model missing from the catalog stays selectable and is flagged', () => {
@@ -930,7 +931,7 @@ const fuzzyCatalog = {
 
 // Opens the primary model picker of one preset with query typed and returns what it lists.
 function presetSearch(query, agent = { instructions: 'x' }) {
-  const root = editorFor({ agents: { docs: agent } }, fuzzyCatalog, new Set([0]), [true, query])
+  const root = editorFor({ agents: { docs: agent } }, fuzzyCatalog, 0, [true, query])
   const popup = find(root, (n) => n.props.className === 'dtd-model-popup')
   return {
     popup,
@@ -987,8 +988,8 @@ test('preset primary and fallback models use searchable pickers outside any labe
   const value = { agents: { arch: { instructions: 'x', provider: 'magpie', model: 'gpt-6.2-sol',
     fallbackModels: [{ provider: '', model: '' }, { provider: 'gone', model: 'old-1' }] } } }
   // Seeds: primary closed, first fallback searching "请选", second fallback searching "old-1".
-  const root = editorFor(value, fuzzyCatalog, new Set([0]), [false, '', true, '请选', true, 'old-1'])
-  const preset = find(root, (n) => n.props['data-dag-preset'] === 'arch')
+  const root = editorFor(value, fuzzyCatalog, 0, [false, '', true, '请选', true, 'old-1'])
+  const preset = find(root, (n) => n.props['data-dag-preset-detail'] === 'arch')
   const searches = findAll(preset, (n) => n.props.className === 'dtd-model-search')
   assert.deepEqual(searches.map((s) => s.children[0].props['aria-label']),
     ['arch 的模型', 'arch 的备选模型 1 的模型', 'arch 的备选模型 2 的模型'])
@@ -1004,29 +1005,35 @@ test('preset primary and fallback models use searchable pickers outside any labe
   assert.deepEqual(listed(searches[2]).map((n) => n.props['data-dag-model-option']), [key('gone', 'old-1')])
   assert.equal(text(listed(searches[2])[0]), 'gone/old-1（当前目录中没有）')
   // The effort select beside each picker is unchanged.
-  assert.equal(find(preset, (n) => n.type === 'select' && n.props['aria-label'] === 'arch 的推理强度').type, 'select')
+  assert.equal(find(preset, (n) => n.type === 'select' && n.props['aria-label'] === 'arch 的思考强度').type, 'select')
 })
 
 test('settings CSS aligns the preset model trigger and keeps its popup under the trigger', () => {
   const root = editorFor({}, { providers: [], failures: [] })
   assert.deepEqual(cssFor(root, '.dtd-panel .dtd-model-field'), ['display:grid;gap:.3rem;min-width:0;font-size:.9rem'])
-  assert.match(cssFor(root, '.dtd-panel .dtd-rule .dtd-model-trigger')[0], /font-size:inherit;.*padding:\.4rem/)
-  assert.match(cssFor(root, '.dtd-rule .dtd-model-popup')[0], /inset-inline-start:0;inset-inline-end:auto;width:100%;z-index:20/)
+  assert.match(cssFor(root, '.dtd-panel .dtd-preset .dtd-model-trigger')[0], /font-size:inherit;.*padding:\.4rem/)
+  assert.match(cssFor(root, '.dtd-preset .dtd-model-popup')[0], /inset-inline-start:0;inset-inline-end:auto;width:100%;z-index:20/)
   assert.deepEqual(cssFor(root, '.dtd-fallback-row .dtd-model-search'), ['position:static'])
 })
 
 test('without saved presets the config page starts from the built-in presets', async () => {
   const { builtinAgents } = await import('../src/agents.mjs')
-  const root = editorFor({}, { providers: [], failures: [] })
-  const section = find(root, (n) => n.props['aria-label'] === 'Agent 模板列表')
-  const values = (label) =>
-    findAll(section, (n) => n.props['aria-label'] === label).map((n) => n.props.value)
-  assert.deepEqual(values('Agent ID'), Object.keys(builtinAgents))
-  assert.deepEqual(values('显示名'), ['架构', '修复', '实现者', '前端', '文书', '验收员', '探索', '审计', '审查'])
-  assert.deepEqual(
-    values('角色说明'),
-    Object.values(builtinAgents).map((a) => a.instructions),
-  )
+  const names = ['架构', '修复', '实现者', '前端', '文书', '验收员', '探索', '审计', '审查']
+  for (const [i, [id, preset]] of Object.entries(builtinAgents).entries()) {
+    const root = editorFor({}, { providers: [], failures: [] }, i)
+    const section = find(root, (n) => n.props['aria-label'] === 'Agent 模板列表')
+    assert.deepEqual(findAll(section, (n) => n.props['data-dag-preset'] !== undefined).map((n) => n.props['data-dag-preset']),
+      Object.keys(builtinAgents))
+    const value = (label) => find(section, (n) => n.props['aria-label'] === label).props.value
+    assert.deepEqual([value('Agent ID'), value('显示名'), value('角色说明')], [id, names[i], preset.instructions])
+    // The page shows the name once and turns 「（建议…模型）」 into its own hint.
+    const [, tier, intro] = /（建议(.+)模型）：(.+)$/.exec(preset.description)
+    const detail = find(section, (n) => n.props['data-dag-preset-detail'] === id)
+    assert.equal(text(find(detail, (n) => n.type === 'p')), intro)
+    assert.equal(text(find(detail, (n) => n.props.className === 'dtd-tier')), '建议' + tier + '模型')
+    assert.equal(value('简介'), preset.description, 'the saved description is unchanged')
+    assert.equal(find(section, (n) => n.type === 'button' && text(n) === '补入内置模板'), undefined, 'nothing to restore')
+  }
 })
 
 test('each conversation gets a right-sidebar tab that reads only its own runs', () => {
@@ -2618,13 +2625,14 @@ test('the bundle config page is the Agent preset page and no top-level plugins.t
   input('每个会话最大并发 Worker 数量').props.onChange({ target: { value: '20' } })
   const edit = host.sets.find((v) => typeof v === 'function')(null)
   assert.equal(edit.draft.maxWorkers, '20')
-  // Saved presets show as a compact list; fields appear only while editing.
-  assert.equal(input('docs 的模型'), undefined)
+  // The first preset is picked, so its fields show beside the list right away.
   const row = find(page, (n) => n.props['data-dag-preset'] === 'docs')
-  assert.match(text(row), /docs/)
-  assert.match(text(row), /宿主默认模型/)
-  assert.match(text(row), /每会话 ≤ 2 个 Worker/)
-  assert.ok(find(row, (n) => n.type === 'button' && text(n) === '编辑'))
+  assert.equal(row.props['aria-current'], true)
+  assert.equal(text(row), 'docs宿主默认 · ≤ 2')
+  assert.match(row.props.title, /每会话 ≤ 2 个 Worker/)
+  assert.ok(input('docs 的模型'))
+  assert.ok(find(page, (n) => n.type === 'button' && text(n) === '补入内置模板'), 'built-in presets are missing')
+  assert.equal(find(page, (n) => n.props.className === 'dtd-savebar'), undefined, 'nothing to save yet')
   assert.equal(input('验收超时（毫秒）'), undefined)
   assert.equal(find(page, (n) => n.type === 'h3' && text(n) === '验收命令'), undefined)
   assert.ok(host.urls.includes('api/agent-teams.models'))
@@ -2633,28 +2641,21 @@ test('the bundle config page is the Agent preset page and no top-level plugins.t
   assert.match(text(loading), /正在读取插件配置/)
 })
 
-test('collapsed preset rows summarise model, effort and limit; an expanded row shows its fields', () => {
+test('the preset list summarises model, effort and limit; only the picked preset shows its fields', () => {
   const value = {
     agents: {
       docs: { description: '文档', instructions: 'x', provider: 'acme', model: 'deep-2', reasoningEffort: 'high', maxConcurrent: 0 },
       tests: { description: '测试', instructions: 'y', provider: 'acme', model: 'fast-1', reasoningEffort: '', maxConcurrent: 3 },
     },
   }
-  const collapsed = editorFor(value, catalog, new Set())
-  const rows = findAll(collapsed, (n) => n.props['data-dag-preset'] !== undefined)
+  const page = editorFor(value, catalog, 1)
+  const rows = findAll(page, (n) => n.props['data-dag-preset'] !== undefined)
   assert.deepEqual(rows.map((r) => r.props['data-dag-preset']), ['docs', 'tests'])
-  assert.match(text(rows[0]), /文档/)
-  assert.match(text(rows[0]), /Deep 2 · High/)
-  assert.match(text(rows[0]), /仅受会话上限/)
-  assert.match(text(rows[1]), /Fast 1/)
-  assert.match(text(rows[1]), /每会话 ≤ 3 个 Worker/)
-  assert.equal(find(collapsed, (n) => n.props['aria-label'] === 'docs 的模型'), undefined)
-
-  const one = editorFor(value, catalog, new Set([1]))
-  assert.equal(find(one, (n) => n.props['aria-label'] === 'docs 的模型'), undefined)
-  assert.ok(find(one, (n) => n.props['aria-label'] === 'tests 的模型'))
-  const done = find(one, (n) => n.props['data-dag-preset'] === 'tests')
-  assert.ok(find(done, (n) => n.type === 'button' && text(n) === '收起'))
+  assert.deepEqual(rows.map(text), ['docsDeep 2 · High', 'testsFast 1 · ≤ 3'])
+  assert.deepEqual(rows.map((r) => r.props['aria-current']), [false, true])
+  assert.equal(find(page, (n) => n.props['aria-label'] === 'docs 的模型'), undefined)
+  assert.ok(find(page, (n) => n.props['aria-label'] === 'tests 的模型'))
+  assert.match(text(find(page, (n) => n.props['data-dag-preset-detail'] === 'tests')), /测试/)
 })
 
 test('the full settings form also edits each preset limit', () => {
@@ -3380,14 +3381,12 @@ test('preset editor displays, adds, reorders, validates, and saves fallback mode
       },
     },
   }
-  const collapsed = editorFor(value, catalog, new Set())
-  const row = find(collapsed, (n) => n.props['data-dag-preset'] === 'arch')
-  assert.match(text(row), /Deep 2 · High → \+1 备选/)
-  const meta = find(row, (n) => n.props.className === 'dtd-preset-meta' && n.props.title)
-  assert.equal(meta.props.title, 'Deep 2 · High → Fast 1')
+  const row = find(editorFor(value, catalog), (n) => n.props['data-dag-preset'] === 'arch')
+  assert.equal(text(row), '架构Deep 2 · High +1 备选')
+  assert.equal(row.props.title, 'Deep 2 · High → Fast 1')
 
   // Seeds: the primary picker stays closed, the first fallback picker is open.
-  const expanded = editorFor(value, catalog, new Set([0]), [false, '', true, ''])
+  const expanded = editorFor(value, catalog, 0, [false, '', true, ''])
   const fbModel = find(expanded, (n) => n.props.className === 'dtd-model-trigger' && n.props['aria-label'] === 'arch 的备选模型 1 的模型')
   assert.equal(fbModel.props['data-dag-model-value'], JSON.stringify(['acme', 'fast-1']))
   const fbRow = find(expanded, (n) => n.props['data-dag-fallback'] === 0)
@@ -3422,7 +3421,7 @@ test('preset editor displays, adds, reorders, validates, and saves fallback mode
   const cfg = { status: 'ready', revision: 5, writable: true, value }
   const badBase = structuredClone(badDraft)
   badBase.agents[0].fallbackModels = []
-  const badHost = loadHost([cfg, { revision: 5, base: badBase, draft: badDraft }, null, false, catalog, new Set([0])], {
+  const badHost = loadHost([cfg, { revision: 5, base: badBase, draft: badDraft }, null, false, catalog, 0], {
     config: cfg,
   })
   const badForm = find(badHost.renderSlot('plugins.bundle.config', {}), (n) => n.type === 'form')
@@ -3432,7 +3431,7 @@ test('preset editor displays, adds, reorders, validates, and saves fallback mode
 
   const goodDraft = structuredClone(badDraft)
   goodDraft.agents[0].fallbackModels = [{ provider: 'acme', model: 'fast-1', reasoningEffort: '' }]
-  const goodHost = loadHost([cfg, { revision: 5, base: badBase, draft: goodDraft }, null, false, catalog, new Set([0])], {
+  const goodHost = loadHost([cfg, { revision: 5, base: badBase, draft: goodDraft }, null, false, catalog, 0], {
     config: cfg,
   })
   const goodForm = find(goodHost.renderSlot('plugins.bundle.config', {}), (n) => n.type === 'form')
@@ -3443,7 +3442,7 @@ test('preset editor displays, adds, reorders, validates, and saves fallback mode
   ])
 })
 
-test('removing one preset shifts expanded indices instead of collapsing all open rows', () => {
+test('removing the picked preset drops only that one, and a pick past the end falls back to the last', () => {
   const value = {
     agents: {
       a: { name: 'A', instructions: 'a', provider: '', model: '', reasoningEffort: '', maxConcurrent: 0 },
@@ -3452,17 +3451,51 @@ test('removing one preset shifts expanded indices instead of collapsing all open
     },
   }
   const cfg = { status: 'ready', revision: 1, writable: true, value }
-  const host = loadHost([cfg, null, null, false, catalog, new Set([0, 2])], {
-    config: cfg,
-  })
+  const detail = (page) => find(page, (n) => n.props['data-dag-preset-detail'] !== undefined)
+  const host = loadHost([cfg, null, null, false, catalog, 1], { config: cfg })
+  const shown = detail(host.renderSlot('plugins.bundle.config', {}))
+  assert.equal(shown.props['data-dag-preset-detail'], 'b')
+  find(shown, (n) => n.type === 'button' && text(n) === '移除').props.onClick()
+  // Hook 1 is the edit draft (after AgentsPage hook 0).
+  const edit = host.indexed.find(([at]) => at === 1)[1](null)
+  assert.deepEqual([...edit.draft.agents].map((a) => a.id), ['a', 'c'])
+
+  const past = loadHost([cfg, edit, null, false, catalog, 2], { config: cfg }).renderSlot('plugins.bundle.config', {})
+  assert.equal(detail(past).props['data-dag-preset-detail'], 'c')
+  const bar = find(past, (n) => n.props.className === 'dtd-savebar')
+  assert.match(text(bar), /有未保存的修改.*丢弃修改.*保存配置/)
+})
+
+test('a read-only profile can be browsed preset by preset but not edited', () => {
+  const cfg = { status: 'ready', revision: 1, writable: false, value: { agents: { a: { instructions: 'a' }, b: { instructions: 'b' } } } }
+  const host = loadHost([cfg, null, null, false, catalog, 0], { config: cfg })
   const page = host.renderSlot('plugins.bundle.config', {})
-  const rowB = find(page, (n) => n.props['data-dag-preset'] === 'b')
-  const removeBtn = find(rowB, (n) => n.type === 'button' && text(n) === '移除')
-  removeBtn.props.onClick()
-  // Hook 5 is `open` state (after AgentsPage hook 0 + Editor hooks 1..4): removing index 1 keeps 0 and shifts 2 -> 1.
-  const openUpdater = host.indexed.find(([at]) => at === 5)?.[1]
-  assert.equal(typeof openUpdater, 'function')
-  assert.deepEqual([...openUpdater(new Set([0, 2]))], [0, 1])
+  for (const locked of findAll(page, (n) => n.type === 'fieldset'))
+    assert.equal(find(locked, (n) => n.props['data-dag-preset'] !== undefined), undefined, 'the list sits outside disabled fieldsets')
+  find(page, (n) => n.props['data-dag-preset'] === 'b').props.onClick()
+  assert.deepEqual(host.indexed.filter(([at]) => at === 5).at(-1), [5, 1])
+  assert.equal(find(page, (n) => n.props['data-dag-preset-detail'] === 'a').props.disabled, true)
+  assert.equal(find(page, (n) => n.type === 'button' && text(n) === '添加 Agent 模板').props.disabled, true)
+})
+
+test('stepper buttons move a limit by one, and fallback arrows reorder', () => {
+  const value = { maxWorkers: 32, agents: { arch: { instructions: 'x', maxConcurrent: 0, fallbackModels: [
+    { provider: 'acme', model: 'fast-1' }, { provider: 'acme', model: 'deep-2' }] } } }
+  const cfg = { status: 'ready', revision: 1, writable: true, value }
+  const host = loadHost([cfg, null, null, false, catalog, 0], { config: cfg })
+  const page = host.renderSlot('plugins.bundle.config', {})
+  const press = (label) => {
+    host.indexed.length = 0
+    find(page, (n) => n.props['aria-label'] === label).props.onClick()
+    return host.indexed.findLast(([at]) => at === 1)[1](null).draft
+  }
+  const cap = 'arch 的每个会话该模板最大并发 Worker 数量'
+  assert.equal(press('增加' + cap).agents[0].maxConcurrent, '1')
+  assert.equal(find(page, (n) => n.props['aria-label'] === '减少' + cap).props.disabled, true)
+  assert.equal(press('减少每个会话最大并发 Worker 数量').maxWorkers, '31')
+  assert.equal(find(page, (n) => n.props['aria-label'] === '增加每个会话最大并发 Worker 数量').props.disabled, true)
+  for (const label of ['上移备选模型 2', '下移备选模型 1'])
+    assert.deepEqual([...press(label).agents[0].fallbackModels].map((f) => f.model), ['deep-2', 'fast-1'])
 })
 
 test('collaboration filters and deduplicates persisted questions, including delivery state', () => {
@@ -3635,8 +3668,8 @@ const presetConfig = {
   writable: true,
   value: { agents: { docs: { instructions: 'Docs.', provider: '', model: '', reasoningEffort: '', maxConcurrent: 0 } } },
 }
-// AgentsPage state, then Editor: edit, notice, busy, model catalog, open rows.
-const configSeeds = (state) => [presetConfig, null, null, false, state, new Set()]
+// AgentsPage state, then Editor: edit, notice, busy, model catalog, picked preset.
+const configSeeds = (state) => [presetConfig, null, null, false, state, 0]
 
 test('config page gives up on a model catalog read that never answers and shows a retry button', async () => {
   const host = loadHost([], { config: presetConfig })

@@ -299,8 +299,8 @@ test('settings name the per-session Worker cap and Agent templates', () => {
     status: 'ready', revision: 1, writable: true,
     value: { maxWorkers: 8, agents: { docs: { instructions: 'x', provider: '', model: '', reasoningEffort: '', maxConcurrent: 2 } } },
   }
-  // AgentsPage state, then Editor: edit, notice, busy, model catalog, open rows.
-  const page = loadHost([config, null, null, false, null, new Set([0])], { config }).renderSlot('plugins.bundle.config')
+  // AgentsPage state, then Editor: edit, notice, busy, model catalog, picked preset.
+  const page = loadHost([config, null, null, false, null, 0], { config }).renderSlot('plugins.bundle.config')
   const field = find(page, (n) => n.props['aria-label'] === '每个会话最大并发 Worker 数量')
   assert.equal(field.props.value, '8')
   assert.match(text(page), /按顶层会话独立计数.*同一会话中的多轮运行共享/)
@@ -308,7 +308,7 @@ test('settings name the per-session Worker cap and Agent templates', () => {
   assert.ok(find(page, (n) => n.type === 'button' && text(n) === '添加 Agent 模板'))
   assert.equal(find(page, (n) => n.props['aria-label'] === 'docs 的每个会话该模板最大并发 Worker 数量').props.value, '2')
   assert.match(text(page), /0 表示仅受每个会话最大并发 Worker 数量约束/)
-  assert.match(text(find(page, (n) => n.props['data-dag-preset'] === 'docs')), /每会话 ≤ 2 个 Worker/)
+  assert.match(find(page, (n) => n.props['data-dag-preset'] === 'docs').props.title, /每会话 ≤ 2 个 Worker/)
   assert.doesNotMatch(text(page), /最大 Agent 数量|最大并发工单数|预设 Agent/)
 })
 

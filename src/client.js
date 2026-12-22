@@ -255,8 +255,6 @@ window.__ModuleLoader__.load({
 @media (prefers-reduced-motion:reduce) {.dtd-spin,.dtd-bar[data-dag-final-pending=true] [data-dag-segment=done] {animation:none}}
 .dtd-steps [data-state=skipped] {border-color:var(--dtd-blocked);opacity:1}
 .dtd-detail .dtd-run-head strong {font-size:.96rem}
-.dtd-panel .dtd-preset:not(.dtd-rule) {border:1px solid color-mix(in srgb,currentColor 16%,transparent);border-radius:.55rem;padding:.5rem .75rem}
-.dtd-preset-row {display:flex;flex-wrap:wrap;align-items:center;gap:.3rem .8rem}
 .dtd-panel label.dtd-check {display:flex;align-items:flex-start;gap:.6rem}.dtd-panel label.dtd-check input {width:auto;margin-top:.3rem}
 .dtd-check span {display:grid;gap:.15rem}
 .dtd-panel .dtd-ticket-head input[type=checkbox] {width:auto;margin:0}
@@ -417,8 +415,6 @@ window.__ModuleLoader__.load({
 .dtd-actionbar {position:sticky;bottom:0;z-index:2;display:grid;grid-template-columns:1fr 1fr auto;gap:.6rem;padding:.8rem 0 .2rem;background:var(--dsw-alias-bg-layer-1,Canvas);border-top:1px solid var(--dtd-line)}
 .dtd-panel .dtd-actionbar button {padding:.6rem .9rem;font-weight:600;border-radius:.55rem}
 .dtd-panel .dtd-actionbar .dtd-danger {border-color:transparent;color:var(--dtd-blocked)}
-.dtd-preset-row .dtd-actions {margin-inline-start:auto}
-.dtd-preset-meta {font-size:.83rem;background:color-mix(in srgb,currentColor 7%,transparent);border-radius:.35rem;padding:.1rem .45rem}
 .dtd-owner {font-size:.84rem;font-weight:600;white-space:nowrap}
 .dtd-appended {font-size:.76rem;padding:0 .35rem;border-radius:.3rem;border:1px solid currentColor;opacity:.75;white-space:nowrap;cursor:help}
 .dtd-run-card {border:1px solid var(--dtd-line);border-radius:.75rem;background:var(--dtd-card);padding:.7rem .9rem;display:grid;gap:.55rem;margin:.4rem 0;line-height:1.5}
@@ -429,18 +425,62 @@ window.__ModuleLoader__.load({
 .dtd-run-card-members {display:flex;flex-wrap:wrap;gap:.45rem}
 .dtd-run-card-member {display:inline-flex;align-items:center;gap:.35rem;font-size:.85rem;border-radius:999px;padding:.15rem .6rem .15rem .2rem;background:color-mix(in srgb,currentColor 8%,transparent)}
 .dtd-ticket-head .dtd-task-title {min-width:0}
-.dtd-fallbacks {display:grid;gap:.5rem;border-top:1px dashed color-mix(in srgb,currentColor 20%,transparent);padding-top:.7rem}
-.dtd-fallbacks-head {display:grid;gap:.15rem}
-.dtd-fallbacks-head span {font-size:.9rem;font-weight:500}
+.dtd-fallbacks {display:grid;gap:.4rem}
 .dtd-fallback-row {display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:.5rem}
 .dtd-fallback-row .dtd-route {position:relative;display:grid;grid-template-columns:minmax(0,1.4fr) minmax(0,1fr);gap:.5rem;min-width:0}
-.dtd-fallback-index {font-size:.82rem;opacity:.78;white-space:nowrap;min-width:3.2rem}
-.dtd-fallback-row .dtd-actions button {padding:.28rem .5rem;font-size:.84rem}
+.dtd-fallback-index {font-size:.75rem;color:var(--dtd-muted)}
+.dtd-panel .dtd-fallback-row .dtd-actions {gap:0;flex-wrap:nowrap}
+.dtd-panel .dtd-fallback-row .dtd-actions button {border:0;width:1.75rem;height:1.75rem;padding:0;color:var(--dtd-muted)}
 .dtd-panel .dtd-model-field {display:grid;gap:.3rem;min-width:0;font-size:.9rem}
-.dtd-panel .dtd-rule .dtd-model-trigger {font-size:inherit;padding:.4rem;border-color:color-mix(in srgb,currentColor 30%,transparent);border-radius:.4rem;background:var(--dsw-alias-bg-layer-1,Canvas)}
-.dtd-panel .dtd-preset select,.dtd-panel .dtd-rule .dtd-model-trigger {min-height:2.7em}
-.dtd-rule .dtd-model-popup {inset-inline-start:0;inset-inline-end:auto;width:100%;z-index:20}
+.dtd-panel .dtd-preset .dtd-model-trigger {font-size:inherit;padding:.4rem;border-color:color-mix(in srgb,currentColor 30%,transparent);border-radius:.4rem;background:var(--dsw-alias-bg-layer-1,Canvas)}
+.dtd-panel .dtd-preset select,.dtd-panel .dtd-preset .dtd-model-trigger {min-height:2.7em}
+.dtd-preset .dtd-model-popup {inset-inline-start:0;inset-inline-end:auto;width:100%;z-index:20}
 .dtd-fallback-row .dtd-model-search {position:static}
+.dtd-panel.dtd-settings {display:flex;flex-direction:column}
+.dtd-settings {--dtd-muted:color-mix(in srgb,currentColor 64%,transparent)}
+.dtd-globals,.dtd-presets,.dtd-savebar {--dtd-line:var(--dsw-alias-border-l2,color-mix(in srgb,currentColor 16%,transparent));--dtd-work:var(--dsw-alias-state-business-primary,#4c8df6)}
+.dtd-panel .dtd-globals {gap:0;border:1px solid var(--dtd-line);border-radius:.75rem}
+.dtd-panel .dtd-setting {display:flex;align-items:center;justify-content:space-between;gap:1.5rem;font-size:.875rem}
+.dtd-globals .dtd-setting {padding:.75rem 1rem}.dtd-globals .dtd-setting + .dtd-setting {border-top:1px solid var(--dtd-line)}
+.dtd-setting > span:first-child {display:grid;gap:.1rem;min-width:0}
+.dtd-stepper {display:flex;flex:none;border:1px solid var(--dtd-line);border-radius:.5rem}
+.dtd-panel .dtd-stepper button {border:0;width:2rem;height:2rem;padding:0}
+.dtd-panel .dtd-stepper input {appearance:textfield;width:2.5rem;border:0;padding:0;text-align:center;font-variant-numeric:tabular-nums}
+.dtd-stepper input::-webkit-inner-spin-button {appearance:none;margin:0}
+.dtd-panel input.dtd-switch {appearance:none;flex:none;width:2.4rem;height:1.4rem;padding:0;border:0;border-radius:99px;cursor:pointer;background:radial-gradient(circle at .7rem 50%,#fff .5rem,transparent .54rem),color-mix(in srgb,currentColor 28%,transparent)}
+.dtd-panel input.dtd-switch:checked {background:radial-gradient(circle at 1.7rem 50%,#fff .5rem,transparent .54rem),#4176e6}
+.dtd-presets {container-type:inline-size}
+.dtd-presets-head {display:flex;flex-wrap:wrap;align-items:center;gap:.5rem;font-size:.875rem}
+.dtd-presets-head h3 {margin-inline-end:auto}.dtd-presets-head h3 span {margin-inline-start:.4rem;font-weight:400;color:var(--dtd-muted)}
+.dtd-split {display:grid;grid-template-columns:14rem minmax(0,1fr);border:1px solid var(--dtd-line);border-radius:.75rem}
+.dtd-preset-nav {display:grid;align-content:start;gap:.125rem;min-width:0;padding:.5rem;border-inline-end:1px solid var(--dtd-line)}
+.dtd-panel .dtd-preset-nav button {display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:.65rem;border:0;border-radius:.5rem;padding:.45rem .6rem;text-align:start;font-size:.8125rem;line-height:1.45}
+.dtd-panel .dtd-preset-nav button:hover,.dtd-panel .dtd-preset-nav button[aria-current=true] {background:color-mix(in srgb,currentColor 8%,transparent)}
+.dtd-preset-nav .dtd-role-icon {color:var(--dtd-muted)}.dtd-preset-nav [aria-current=true] .dtd-role-icon {color:inherit}
+.dtd-preset-nav strong {display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dtd-preset-route {display:flex;font-size:.75rem;color:var(--dtd-muted);white-space:pre}.dtd-preset-route[data-set=true] {color:var(--dtd-work)}
+.dtd-preset-route span {overflow:hidden;text-overflow:ellipsis}.dtd-preset-route span + span {flex:none}
+.dtd-panel .dtd-preset {align-content:start;gap:1.15rem;padding:1.25rem 1.5rem 1.5rem;font-size:.8125rem}
+.dtd-preset-head {display:flex;align-items:flex-start;gap:.75rem}
+.dtd-preset-head > .dtd-role-icon {box-sizing:content-box;padding:.45rem;border-radius:.5rem;background:color-mix(in srgb,currentColor 8%,transparent)}
+.dtd-preset-title {flex:1;min-width:0;overflow-wrap:anywhere}.dtd-preset-title h4 {display:inline;margin-inline-end:.5rem}
+.dtd-panel .dtd-preset label,.dtd-panel .dtd-preset .dtd-model-field {font-size:inherit;align-content:start}
+.dtd-preset label > span,.dtd-model-field > span,.dtd-preset strong {font-weight:600}
+.dtd-panel .dtd-preset small {font-size:.75rem}
+.dtd-panel .dtd-preset textarea {font-family:inherit;line-height:1.55}
+.dtd-panel .dtd-quiet {border-color:transparent}.dtd-panel .dtd-quiet:hover {background:color-mix(in srgb,currentColor 8%,transparent)}
+.dtd-preset-head .dtd-quiet {color:var(--dsw-alias-state-error-primary,#e5534b)}
+.dtd-tier {display:flex;align-items:center;gap:.4rem;margin-top:.4rem;font-size:.75rem;color:var(--dtd-muted)}
+.dtd-tier i {display:flex;align-items:flex-end;gap:2px}.dtd-tier b {width:3px;border-radius:1px;background:currentColor}.dtd-tier b[data-on=false] {opacity:.3}
+.dtd-savebar {position:sticky;bottom:1rem;z-index:5;display:flex;align-items:center;gap:.5rem;padding:.6rem .6rem .6rem 1rem;border:1px solid var(--dtd-line);border-radius:.75rem;background:var(--dsw-alias-bg-layer-2,Canvas);box-shadow:0 .5rem 2rem #0003;font-size:.8125rem}
+.dtd-savebar p {flex:1;min-width:0}
+.dtd-panel .dtd-savebar .dtd-primary {background:var(--dsw-alias-button-primary-fill,#245d9b);color:var(--dsw-alias-bg-base,#fff)}
+@container (max-width:36rem) {
+  .dtd-split {grid-template-columns:minmax(0,1fr)}
+  .dtd-preset-nav {display:flex;overflow-x:auto;border-inline-end:0;border-bottom:1px solid var(--dtd-line)}
+  .dtd-panel .dtd-preset-nav button {flex:none;max-width:11rem}
+  .dtd-panel .dtd-preset {padding:1rem}
+}
 .dtd-delivery {display:grid;gap:.45rem;padding:.55rem .65rem;border:1px solid var(--border,rgba(127,127,127,.26));border-radius:.45rem;background:rgba(127,127,127,.05)}
 .dtd-delivery-head {display:flex;align-items:center;justify-content:space-between;gap:.4rem;font-size:.82rem}
 .dtd-delivery-head strong {min-width:0;overflow-wrap:anywhere}
@@ -704,6 +744,26 @@ window.__ModuleLoader__.load({
       )
     }
 
+    // A number input between − and + buttons; the draft keeps the typed text.
+    function stepper(label, value, change, max, min = 1) {
+      const step = (by) => change(String(Math.min(max, Math.max(min, (Number(value) || 0) + by))))
+      return h(
+        'span',
+        { className: 'dtd-stepper' },
+        button('−', () => step(-1), { 'aria-label': '减少' + label, disabled: Number(value) <= min }),
+        h('input', {
+          'aria-label': label,
+          type: 'number',
+          min,
+          max,
+          step: 1,
+          value,
+          onChange: (e) => change(e.target.value),
+        }),
+        button('+', () => step(1), { 'aria-label': '增加' + label, disabled: Number(value) >= max }),
+      )
+    }
+
     function field(label, value, change, multiline = false) {
       return h(
         'label',
@@ -907,7 +967,7 @@ window.__ModuleLoader__.load({
     // Options come from the host model catalog. A saved route the catalog no
     // longer lists stays selectable so opening the form never drops it.
     // bare: only the two controls, for table rows whose header names the columns.
-    function ModelPicker({ agent, catalog, modify, label, bare = false, searchable = false, disabled = false, emptyLabel = '宿主默认', effortLabel = '推理强度', preserveEffort = false }) {
+    function ModelPicker({ agent, catalog, modify, label, bare = false, searchable = false, disabled = false, emptyLabel = '宿主默认', effortLabel = '思考强度', preserveEffort = false }) {
       const name = label || agent.id || '未命名'
       const providers = catalog?.providers ?? []
       const current = routeKey(agent.provider, agent.model)
@@ -986,91 +1046,107 @@ window.__ModuleLoader__.load({
       return route + (effort ? ' · ' + effort : '')
     }
 
-    // One line per preset: what it is, which model (+ fallbacks), how many may run at once.
-    function presetSummary(agent, catalog) {
-      const primary = routeLabelFor(agent, catalog)
-      const fallbacks = (agent.fallbackModels ?? []).filter((f) => f?.model)
-      const route = fallbacks.length ? primary + ' → +' + fallbacks.length + ' 备选' : primary
-      const chainTitle = fallbacks.length
-        ? [primary, ...fallbacks.map((f) => routeLabelFor(f, catalog, '未选择'))].join(' → ')
-        : ''
-      const cap = Number(agent.maxConcurrent) || 0
-      return [route, cap > 0 ? '每会话 ≤ ' + cap + ' 个 Worker' : '仅受会话上限', chainTitle]
+    const presetName = (agent, index) => agent.name || builtinAgents[agent.id]?.name || agent.id || '模板 ' + (index + 1)
+
+    // Built-in descriptions read 「名称（建议…模型）：做什么」. The page already shows the
+    // name, so split that prefix off; any other description is shown as written.
+    function presetIntro(agent, name) {
+      const [, prefix, tier, intro] = /^(.*?)（建议(.+?)模型）：(.+)$/s.exec(agent.description) ?? []
+      return prefix === name ? { intro, tier } : { intro: agent.description }
     }
 
-    function AgentRule({ agent, index, catalog, open, toggle, modify, remove, cardRef }) {
-      const name = agent.name || builtinAgents[agent.id]?.name || agent.id || '模板 ' + (index + 1)
-      const [route, limit, chainTitle] = presetSummary(agent, catalog)
-      const fallbacks = agent.fallbackModels ?? []
-      const head = h(
-        'div',
-        { className: 'dtd-preset-row' },
-        h('strong', null, name),
-        agent.id && name !== agent.id && h('code', { className: 'dtd-hint' }, agent.id),
-        agent.description && h('span', { className: 'dtd-hint' }, agent.description),
-        h('span', { className: 'dtd-preset-meta', ...(chainTitle ? { title: chainTitle } : {}) }, route),
-        h('span', { className: 'dtd-preset-meta' }, limit),
-        h('span', { className: 'dtd-actions' }, button(open ? '收起' : '编辑', toggle), button('移除', remove)),
-      )
-      if (!open)
-        return h(
-          'section',
-          { ref: cardRef, className: 'dtd-preset', 'data-dag-preset': agent.id, 'aria-label': 'Agent 模板 ' + name },
-          head,
-        )
+    // One nav entry per preset: its name, model (+ fallbacks) and own limit.
+    function PresetNavItem({ agent, index, catalog, current, select }) {
+      const primary = routeLabelFor({ ...agent, reasoningEffort: '' }, catalog, '宿主默认')
+      const full = routeLabelFor(agent, catalog, '宿主默认')
+      const fallbacks = (agent.fallbackModels ?? []).filter((f) => f?.model)
+      const cap = Number(agent.maxConcurrent) || 0
       return h(
-        'section',
-        { ref: cardRef, className: 'dtd-rule dtd-preset', 'data-dag-preset': agent.id, 'aria-label': 'Agent 模板 ' + name },
-        head,
+        'button',
+        {
+          type: 'button',
+          'data-dag-preset': agent.id,
+          'aria-current': current,
+          title: [full, ...fallbacks.map((f) => routeLabelFor(f, catalog))].join(' → ') +
+            (cap > 0 ? ' · 每会话 ≤ ' + cap + ' 个 Worker' : ''),
+          onClick: select,
+        },
+        h(RoleIcon, { role: agent.id }),
+        h(
+          'span',
+          { style: { minWidth: 0 } },
+          h('strong', null, presetName(agent, index)),
+          h(
+            'span',
+            { className: 'dtd-preset-route', 'data-set': Boolean(agent.model) },
+            h('span', null, primary),
+            h('span', null, full.slice(primary.length) + (fallbacks.length ? ' +' + fallbacks.length + ' 备选' : '') + (cap > 0 ? ' · ≤ ' + cap : '')),
+          ),
+        ),
+      )
+    }
+
+    function PresetDetail({ agent, index, catalog, disabled, modify, remove, cardRef }) {
+      const name = presetName(agent, index)
+      const { intro, tier } = presetIntro(agent, name)
+      const level = { 高智力: 3, 普通: 2, 便宜: 1 }[tier]
+      const fallbacks = agent.fallbackModels ?? []
+      const set = (key) => (v) =>
+        modify((a) => {
+          a[key] = v
+        })
+      const move = (from, to) =>
+        modify((a) => {
+          a.fallbackModels.splice(to, 0, ...a.fallbackModels.splice(from, 1))
+        })
+      return h(
+        'fieldset',
+        { ref: cardRef, className: 'dtd-preset', disabled, 'data-dag-preset-detail': agent.id, 'aria-label': 'Agent 模板 ' + name },
         h(
           'div',
-          { className: 'dtd-grid' },
-          field('显示名', agent.name, (v) =>
-            modify((a) => {
-              a.name = v
-            }),
+          { className: 'dtd-preset-head' },
+          h(RoleIcon, { role: agent.id }),
+          h(
+            'div',
+            { className: 'dtd-preset-title' },
+            h('h4', null, name),
+            agent.id && name !== agent.id && h('code', { className: 'dtd-hint' }, agent.id),
+            intro && h('p', { className: 'dtd-hint' }, intro),
           ),
-          field('Agent ID', agent.id, (v) =>
-            modify((a) => {
-              a.id = v
-            }),
-          ),
-          field('简介', agent.description, (v) =>
-            modify((a) => {
-              a.description = v
-            }),
-          ),
+          button('移除', remove, { className: 'dtd-quiet', 'aria-label': '移除模板 ' + name }),
         ),
         h(
-          'label',
+          'div',
           null,
-          h('span', null, '角色说明'),
-          h('textarea', {
-            'aria-label': '角色说明',
-            rows: 3,
-            value: agent.instructions,
-            onChange: (e) =>
-              modify((a) => {
-                a.instructions = e.target.value
-              }),
-          }),
-          h('small', null, '会写进使用该预设的工单提示词。'),
+          h(ModelPicker, { agent, catalog, modify, searchable: true }),
+          tier &&
+            h(
+              'div',
+              { className: 'dtd-tier' },
+              level && h('i', { 'aria-hidden': true }, [1, 2, 3].map((n) => h('b', { key: n, 'data-on': n <= level, style: { height: 1 + n * 3 } }))),
+              '建议' + tier + '模型',
+            ),
         ),
-        h(ModelPicker, { agent, catalog, modify, searchable: true }),
         h(
           'div',
           { className: 'dtd-fallbacks', 'aria-label': (agent.id || '未命名') + ' 的备选模型' },
           h(
             'div',
-            { className: 'dtd-fallbacks-head' },
-            h('span', null, '备选模型（Fallback）'),
-            h('small', null, '主模型执行失败（如限流、额度不足、超时或服务异常）时，按以下顺序自动切换，并在同一子会话中保留上下文继续执行。'),
+            { className: 'dtd-head' },
+            h('strong', null, '备选模型（Fallback）'),
+            button('添加备选模型', () =>
+              modify((a) => {
+                a.fallbackModels ??= []
+                a.fallbackModels.push(fallbackRow(null))
+              }),
+              { className: 'dtd-quiet' },
+            ),
           ),
           ...fallbacks.map((fb, j) =>
             h(
               'div',
               { key: j, className: 'dtd-fallback-row', 'data-dag-fallback': j },
-              h('span', { className: 'dtd-fallback-index' }, '备选 ' + (j + 1)),
+              h('span', { className: 'dtd-fallback-index' }, j + 1),
               h(ModelPicker, {
                 agent: fb,
                 catalog,
@@ -1086,63 +1162,44 @@ window.__ModuleLoader__.load({
               h(
                 'span',
                 { className: 'dtd-actions' },
-                button(
-                  '上移',
-                  () =>
-                    modify((a) => {
-                      if (j > 0) [a.fallbackModels[j - 1], a.fallbackModels[j]] = [a.fallbackModels[j], a.fallbackModels[j - 1]]
-                    }),
-                  { disabled: j === 0, 'aria-label': '上移备选模型 ' + (j + 1) },
-                ),
-                button(
-                  '下移',
-                  () =>
-                    modify((a) => {
-                      if (j < a.fallbackModels.length - 1)
-                        [a.fallbackModels[j], a.fallbackModels[j + 1]] = [a.fallbackModels[j + 1], a.fallbackModels[j]]
-                    }),
-                  { disabled: j === fallbacks.length - 1, 'aria-label': '下移备选模型 ' + (j + 1) },
-                ),
-                button(
-                  '移除',
-                  () =>
-                    modify((a) => {
-                      a.fallbackModels.splice(j, 1)
-                    }),
-                  { 'aria-label': '移除备选模型 ' + (j + 1) },
-                ),
+                button('↑', () => move(j, j - 1), { disabled: j === 0, title: '上移', 'aria-label': '上移备选模型 ' + (j + 1) }),
+                button('↓', () => move(j, j + 1), { disabled: j === fallbacks.length - 1, title: '下移', 'aria-label': '下移备选模型 ' + (j + 1) }),
+                button('✕', () => modify((a) => a.fallbackModels.splice(j, 1)), { title: '移除', 'aria-label': '移除备选模型 ' + (j + 1) }),
               ),
             ),
           ),
+          h('small', null, '主模型执行失败（如限流、额度不足、超时或服务异常）时，按顺序自动切换，并在同一子会话中保留上下文继续执行。'),
+        ),
+        h(
+          'div',
+          { className: 'dtd-setting' },
           h(
-            'div',
-            { className: 'dtd-actions' },
-            button('添加备选模型', () =>
-              modify((a) => {
-                a.fallbackModels ??= []
-                a.fallbackModels.push(fallbackRow(null))
-              }),
-            ),
+            'span',
+            null,
+            h('strong', null, '每个会话该模板最大并发 Worker 数量'),
+            h('small', null, '0 表示仅受每个会话最大并发 Worker 数量约束。保存后立即生效。'),
           ),
+          stepper((agent.id || '未命名') + ' 的每个会话该模板最大并发 Worker 数量', agent.maxConcurrent, set('maxConcurrent'), 32, 0),
         ),
         h(
           'label',
           null,
-          h('span', null, '每个会话该模板最大并发 Worker 数量'),
-          h('input', {
-            'aria-label': (agent.id || '未命名') + ' 的每个会话该模板最大并发 Worker 数量',
-            type: 'number',
-            min: 0,
-            max: 32,
-            step: 1,
-            value: agent.maxConcurrent,
-            onChange: (e) =>
-              modify((a) => {
-                a.maxConcurrent = e.target.value
-              }),
+          h('span', null, '角色说明'),
+          h('textarea', {
+            'aria-label': '角色说明',
+            rows: 6,
+            value: agent.instructions,
+            onChange: (e) => set('instructions')(e.target.value),
           }),
-          h('small', null, '同一顶层会话内，使用该模板的 Worker 实例最多同时运行几个。0 表示仅受每个会话最大并发 Worker 数量约束。修改后立即用于后续派工。'),
+          h('small', null, '会写进使用该模板的工单提示词。'),
         ),
+        h(
+          'div',
+          { className: 'dtd-grid' },
+          field('显示名', agent.name, set('name')),
+          field('Agent ID', agent.id, set('id')),
+        ),
+        field('简介', agent.description, set('description')),
       )
     }
 
@@ -1154,23 +1211,28 @@ window.__ModuleLoader__.load({
       const [notice, setNotice] = useState(null)
       const [busy, setBusy] = useState(false)
       const [catalog, reloadCatalog] = useModelCatalog()
-      // Indices of preset rows being edited; saved presets show collapsed.
-      const [open, setOpen] = useState(() => new Set())
+      const [picked, setPicked] = useState(0)
       const inFlight = useRef(false)
-      const pendingFocus = useRef(null)
-      const presetNodes = useRef(new Map())
+      const pendingFocus = useRef(false)
+      const detail = useRef(null)
       const { value, writable, revision } = form.state
       const current = draftFor(value)
       const draft = edit?.draft ?? current
+      // Removing or discarding presets may leave the pick past the end.
+      const selected = Math.min(picked, draft.agents.length - 1)
       useEffect(() => {
-        const idx = pendingFocus.current
-        if (idx === null) return
-        const node = presetNodes.current.get(idx)
-        if (!node) return
-        pendingFocus.current = null
-        node.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' })
-        node.querySelector?.('input')?.focus?.()
-      }, [draft.agents.length, open])
+        if (!pendingFocus.current || !detail.current) return
+        pendingFocus.current = false
+        const name = detail.current.querySelector?.('[aria-label="显示名"]')
+        name?.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
+        name?.focus?.({ preventScroll: true })
+      }, [draft.agents.length, selected])
+      // The bar floats over the form, so a success message leaves on its own.
+      useEffect(() => {
+        if (!notice || notice.error) return
+        const timer = setTimeout(() => setNotice(null), 4000)
+        return () => clearTimeout(timer)
+      }, [notice])
       const base = edit?.base ?? current
       const stale = edit !== null && edit.revision !== revision
       const dirty = edit !== null && JSON.stringify(draft) !== JSON.stringify(base)
@@ -1186,14 +1248,6 @@ window.__ModuleLoader__.load({
       function discard() {
         setEdit(null)
         setNotice(null)
-        setOpen(new Set())
-      }
-      function toggle(i) {
-        setOpen((old) => {
-          const next = new Set(old)
-          if (!next.delete(i)) next.add(i)
-          return next
-        })
       }
       async function save(event) {
         event.preventDefault()
@@ -1206,7 +1260,6 @@ window.__ModuleLoader__.load({
             throw new Error('宿主未接受本次保存。请检查配置或重新载入当前值。')
           }
           setEdit(null)
-          setOpen(new Set())
           setNotice({ text: '配置已保存。' })
         } catch (error) {
           setNotice({ error: true, text: error.message || '保存失败，修改仍保留在表单中。' })
@@ -1216,9 +1269,12 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const locked = !writable || busy || stale
+      const missing = Object.entries(builtinAgents).filter(([id]) => !draft.agents.some((a) => a.id === id))
+      const presetsHint = '可复用的角色配置，工单用 agent 引用模板 ID。角色和模型的修改只影响之后启动的运行。'
       return h(
         'form',
-        { className: 'dtd-panel', noValidate: true, onSubmit: save },
+        { className: 'dtd-panel dtd-settings', noValidate: true, onSubmit: save },
         h('style', null, styles),
         h(
           'section',
@@ -1228,7 +1284,7 @@ window.__ModuleLoader__.load({
             'p',
             { className: 'dtd-hint' },
             agentsOnly
-              ? '设置每个会话最多同时运行几个 Worker、有哪些 Agent 模板、每个模板用什么模型，以及每个会话最多同时运行几个该模板的 Worker。保存在当前 DSH profile 中；验收命令在插件详情的“配置”里设置。'
+              ? presetsHint
               : '这些设置保存在当前 DSH profile 中。每轮任务仍可在工单清单里指定更低的并发数。',
           ),
         ),
@@ -1239,9 +1295,49 @@ window.__ModuleLoader__.load({
             { className: 'dtd-alert', role: 'alert' },
             '配置已在其他位置更新。请丢弃修改，载入最新值后再编辑。',
           ),
-        h(
+        agentsOnly &&
+          h(
+            'fieldset',
+            { className: 'dtd-globals', disabled: locked },
+            h(
+              'div',
+              { className: 'dtd-setting' },
+              h(
+                'span',
+                null,
+                h('strong', null, '每个会话最大并发 Worker 数量'),
+                h('small', null, '按顶层会话独立计数，同一会话中的多轮运行共享。可设 1–32，实际还受 DSH 子智能体上限限制。'),
+              ),
+              stepper('每个会话最大并发 Worker 数量', draft.maxWorkers, (v) =>
+                change((d) => {
+                  d.maxWorkers = v
+                }), 32),
+            ),
+            h(
+              'label',
+              { className: 'dtd-setting' },
+              h(
+                'span',
+                null,
+                h('strong', null, '启动前需要我确认'),
+                h('small', null, '队长提交计划后先停在“执行前计划审查”，你确认模板和模型后才派工。'),
+              ),
+              h('input', {
+                type: 'checkbox',
+                role: 'switch',
+                className: 'dtd-switch',
+                'aria-label': '启动前需要我确认',
+                checked: draft.requireApproval,
+                onChange: (e) =>
+                  change((d) => {
+                    d.requireApproval = e.target.checked
+                  }),
+              }),
+            ),
+          ),
+        !agentsOnly && h(
           'fieldset',
-          { disabled: !writable || busy || stale },
+          { disabled: locked },
           h(
             'div',
             { className: 'dtd-grid' },
@@ -1255,10 +1351,9 @@ window.__ModuleLoader__.load({
               '全局统一配置，按顶层会话独立计数：不同会话互不阻塞，同一会话中的多轮运行共享这个名额。可设 1–32。实际并发还受 DSH 子智能体上限限制。',
               32,
             ),
-            !agentsOnly && numeric('Global concurrent checks', draft.maxConcurrentChecks,
+            numeric('Global concurrent checks', draft.maxConcurrentChecks,
               (v) => change((d) => { d.maxConcurrentChecks = v }),
               'Independent of the worker limit. Applies to automated checks in every run.', 32),
-            !agentsOnly &&
             numeric(
               '验收超时（毫秒）',
               draft.checkTimeoutMs,
@@ -1269,10 +1364,10 @@ window.__ModuleLoader__.load({
               '每条验收命令各自计时。120000 毫秒等于 2 分钟。',
               2_147_483_647,
             ),
-            !agentsOnly && numeric('工单总时长提醒（毫秒）', draft.workerTimeoutMs,
+            numeric('工单总时长提醒（毫秒）', draft.workerTimeoutMs,
               (v) => change((d) => { d.workerTimeoutMs = v }),
               '0 关闭。超过阈值只提醒一次，不自动停止或重派工单。', 2_147_483_647, 0),
-            !agentsOnly && numeric('工单无活动提醒（毫秒）', draft.workerIdleTimeoutMs,
+            numeric('工单无活动提醒（毫秒）', draft.workerIdleTimeoutMs,
               (v) => change((d) => { d.workerIdleTimeoutMs = v }),
               '0 关闭。按真实模型步骤和工具调用计时；长时间思考或工具运行也可能触发提醒。', 2_147_483_647, 0),
           ),
@@ -1299,231 +1394,224 @@ window.__ModuleLoader__.load({
               ),
             ),
           ),
-          !agentsOnly &&
-            h(
-              'label',
-              { className: 'dtd-check' },
-              h('input', {
-                type: 'checkbox',
-                'aria-label': '完成后审查一轮',
-                checked: draft.reviewOnComplete,
-                onChange: (e) =>
-                  change((d) => {
-                    d.reviewOnComplete = e.target.checked
-                  }),
-              }),
-              h(
-                'span',
-                null,
-                h('strong', null, '完成后审查一轮'),
-                h(
-                  'small',
-                  null,
-                  '打开时，一轮运行首次全部集成后，插件在“运行完成”通知里要求队长用 code-review 审查集成分支，并把要修的发现用 dag_add 追加为修复工单。修复工单集成后不再重复审查。',
-                ),
-              ),
-            ),
-          !agentsOnly &&
-            h(
-              'label',
-              null,
-              h('span', null, '集成后回写 GitHub 工单'),
-              h(
-                'select',
-                {
-                  'aria-label': '集成后回写 GitHub 工单',
-                  value: draft.trackerWriteback,
-                  onChange: (e) =>
-                    change((d) => {
-                      d.trackerWriteback = e.target.value
-                    }),
-                },
-                h('option', { value: 'off' }, '不回写'),
-                h('option', { value: 'comment' }, '评论集成分支与提交'),
-                h('option', { value: 'close' }, '评论并关闭工单'),
-              ),
-              h(
-                'small',
-                null,
-                '只作用于用 dag_import 从 GitHub 导入的工单：工单集成到本轮集成分支后，插件用 gh 在对应 issue 下评论；选“关闭”时同时关闭该 issue。集成分支尚未合入默认分支，关闭前请确认这符合你的流程。',
-              ),
-            ),
-          !agentsOnly &&
-            h(
-              'label',
-              null,
-              h('span', null, '完成后自动交付'),
-              h(
-                'select',
-                {
-                  'aria-label': '完成后自动交付',
-                  value: draft.onCompleteDelivery,
-                  onChange: (e) =>
-                    change((d) => {
-                      d.onCompleteDelivery = e.target.value
-                    }),
-                },
-                ...deliveryModes.map(([id, label]) => h('option', { key: id, value: id }, label)),
-              ),
-              h(
-                'small',
-                null,
-                '整轮工单（含终验与审查）完成后对集成分支的默认动作，在“执行前计划审查”中也可按单次运行覆盖。选“快进合并”会在主工作区干净且可快进时合入基线并删除本地集成分支；若工作区有改动或分支分叉，则自动降级为推送并创建 Draft PR / MR。',
-              ),
-            ),
-          !agentsOnly &&
-            h(
-              'label',
-              null,
-              h('span', null, 'PR / MR 托管平台'),
-              h(
-                'select',
-                {
-                  'aria-label': 'PR / MR 托管平台',
-                  value: draft.prProvider,
-                  onChange: (e) =>
-                    change((d) => {
-                      d.prProvider = e.target.value
-                    }),
-                },
-                ...prProviders.map(([id, label]) => h('option', { key: id, value: id }, label)),
-              ),
-              h(
-                'small',
-                null,
-                '默认按 origin 远端地址自动识别：GitHub（github.com）调用 gh CLI 创建 Draft PR；局域网或自建 GitLab 直接用 git push --push-option=merge_request.* 创建 Draft MR，无需安装额外命令行工具。',
-              ),
-            ),
-          !agentsOnly &&
-            h(
-              'label',
-              null,
-              h('span', null, '集成模式'),
-              h(
-                'select',
-                {
-                  'aria-label': '集成模式',
-                  value: draft.integrationMode,
-                  onChange: (e) =>
-                    change((d) => {
-                      d.integrationMode = e.target.value
-                    }),
-                },
-                ...integrationModes.map(([id, name, ready]) =>
-                  h('option', { key: id, value: id, disabled: !ready && draft.integrationMode !== id }, name + (ready ? '' : '（本版本未实现）')),
-                ),
-              ),
-              h(
-                'small',
-                null,
-                '新运行在 dag_run 时冻结当前模式，已开始的运行不受影响。默认 A 配合按改动文件选验收命令：集成时只跑 checkMeta 中标为 fast 的命令（一条都没标时跑全部），全部工单集成后跑一次全量，失败时自动定位并追加修复工单（最多 maxFinalRepairs 次）；E 在 worker 提交后立即在其提交上验收；B 按提交先后把多张工单依次合并成一趟列车，在最后一个合并上验收一次，失败时在列车内二分定位并退回出错的工单。',
-              ),
-            ),
-          !agentsOnly &&
-            draft.integrationMode === 'train' &&
-            h(
-              'label',
-              null,
-              h('span', null, '合并列车长度'),
-              h('input', {
-                'aria-label': '合并列车长度',
-                type: 'number',
-                min: 2,
-                max: 16,
-                step: 1,
-                value: draft.trainSize,
-                onChange: (e) =>
-                  change((d) => {
-                    d.trainSize = e.target.value
-                  }),
-              }),
-              h('small', null, '一趟列车最多同时验收几张已提交的工单，可设 2–16。新运行在 dag_run 时冻结。'),
-            ),
-          !agentsOnly &&
-            h(
-              'label',
-              { className: 'dtd-check' },
-              h('input', {
-                type: 'checkbox',
-                'aria-label': '按改动文件选验收命令',
-                checked: draft.selectChecksByFiles,
-                onChange: (e) =>
-                  change((d) => {
-                    d.selectChecksByFiles = e.target.checked
-                  }),
-              }),
-              h(
-                'span',
-                null,
-                h('strong', null, '按改动文件选验收命令'),
-                h(
-                  'small',
-                  null,
-                  '打开时，试合并后只运行负责文件（配置键 checkMeta 的 files）与改动文件有交集的验收命令；没有声明 files 的命令总是运行。新运行在 dag_run 时冻结此设置。',
-                ),
-              ),
-            ),
           h(
-            'section',
-            { className: 'dtd-section', 'aria-label': 'Agent 模板列表' },
-            h('h3', null, 'Agent 模板列表'),
+            'label',
+            { className: 'dtd-check' },
+            h('input', {
+              type: 'checkbox',
+              'aria-label': '完成后审查一轮',
+              checked: draft.reviewOnComplete,
+              onChange: (e) =>
+                change((d) => {
+                  d.reviewOnComplete = e.target.checked
+                }),
+            }),
             h(
-              'p',
-              { className: 'dtd-hint' },
-              'Agent 模板是可复用的角色配置。工单用 agent 引用模板 ID，派工时按模板创建 Worker 实例（同一模板可同时有多个实例），实例按模板的角色说明和模型工作。模型选“宿主默认”时沿用宿主的模型路由。dag_run 开始时会冻结所用模板，之后修改只影响新的运行。',
-            ),
-            ...catalogNotice(catalog, reloadCatalog, '已保存的选择会保留。'),
-            h(
-              'div',
-              { className: 'dtd-actions' },
-              button('添加 Agent 模板', () => {
-                const nextIndex = draft.agents.length
-                pendingFocus.current = nextIndex
-                setOpen((old) => new Set(old).add(nextIndex))
-                change((d) => d.agents.push(agentRow('', null)))
-              }),
-              button(
-                '补入内置模板',
-                () =>
-                  change((d) => {
-                    const ids = new Set(d.agents.map((a) => a.id))
-                    for (const [id, preset] of Object.entries(builtinAgents)) {
-                      if (!ids.has(id)) d.agents.push(agentRow(id, preset))
-                    }
-                  }),
-                { disabled: Object.keys(builtinAgents).every((id) => draft.agents.some((a) => a.id === id)) },
+              'span',
+              null,
+              h('strong', null, '完成后审查一轮'),
+              h(
+                'small',
+                null,
+                '打开时，一轮运行首次全部集成后，插件在“运行完成”通知里要求队长用 code-review 审查集成分支，并把要修的发现用 dag_add 追加为修复工单。修复工单集成后不再重复审查。',
               ),
-            ),
-            !draft.agents.length && h('p', { className: 'dtd-hint' }, '尚未配置 Agent 模板。未写 agent 的工单使用宿主默认子会话。'),
-            ...draft.agents.map((a, i) =>
-              h(AgentRule, {
-                key: i,
-                agent: a,
-                index: i,
-                catalog: catalog?.error ? null : catalog,
-                open: open.has(i),
-                cardRef: (el) => {
-                  if (el) presetNodes.current.set(i, el)
-                  else presetNodes.current.delete(i)
-                },
-                toggle: () => toggle(i),
-                modify: (fn) => change((d) => fn(d.agents[i])),
-                remove: () => {
-                  // Keep other expanded rows open by shifting their indices down.
-                  setOpen((old) => {
-                    const next = new Set()
-                    for (const idx of old) {
-                      if (idx < i) next.add(idx)
-                      else if (idx > i) next.add(idx - 1)
-                    }
-                    return next
-                  })
-                  change((d) => d.agents.splice(i, 1))
-                },
-              }),
             ),
           ),
-          !agentsOnly &&
+          h(
+            'label',
+            null,
+            h('span', null, '集成后回写 GitHub 工单'),
+            h(
+              'select',
+              {
+                'aria-label': '集成后回写 GitHub 工单',
+                value: draft.trackerWriteback,
+                onChange: (e) =>
+                  change((d) => {
+                    d.trackerWriteback = e.target.value
+                  }),
+              },
+              h('option', { value: 'off' }, '不回写'),
+              h('option', { value: 'comment' }, '评论集成分支与提交'),
+              h('option', { value: 'close' }, '评论并关闭工单'),
+            ),
+            h(
+              'small',
+              null,
+              '只作用于用 dag_import 从 GitHub 导入的工单：工单集成到本轮集成分支后，插件用 gh 在对应 issue 下评论；选“关闭”时同时关闭该 issue。集成分支尚未合入默认分支，关闭前请确认这符合你的流程。',
+            ),
+          ),
+          h(
+            'label',
+            null,
+            h('span', null, '完成后自动交付'),
+            h(
+              'select',
+              {
+                'aria-label': '完成后自动交付',
+                value: draft.onCompleteDelivery,
+                onChange: (e) =>
+                  change((d) => {
+                    d.onCompleteDelivery = e.target.value
+                  }),
+              },
+              ...deliveryModes.map(([id, label]) => h('option', { key: id, value: id }, label)),
+            ),
+            h(
+              'small',
+              null,
+              '整轮工单（含终验与审查）完成后对集成分支的默认动作，在“执行前计划审查”中也可按单次运行覆盖。选“快进合并”会在主工作区干净且可快进时合入基线并删除本地集成分支；若工作区有改动或分支分叉，则自动降级为推送并创建 Draft PR / MR。',
+            ),
+          ),
+          h(
+            'label',
+            null,
+            h('span', null, 'PR / MR 托管平台'),
+            h(
+              'select',
+              {
+                'aria-label': 'PR / MR 托管平台',
+                value: draft.prProvider,
+                onChange: (e) =>
+                  change((d) => {
+                    d.prProvider = e.target.value
+                  }),
+              },
+              ...prProviders.map(([id, label]) => h('option', { key: id, value: id }, label)),
+            ),
+            h(
+              'small',
+              null,
+              '默认按 origin 远端地址自动识别：GitHub（github.com）调用 gh CLI 创建 Draft PR；局域网或自建 GitLab 直接用 git push --push-option=merge_request.* 创建 Draft MR，无需安装额外命令行工具。',
+            ),
+          ),
+          h(
+            'label',
+            null,
+            h('span', null, '集成模式'),
+            h(
+              'select',
+              {
+                'aria-label': '集成模式',
+                value: draft.integrationMode,
+                onChange: (e) =>
+                  change((d) => {
+                    d.integrationMode = e.target.value
+                  }),
+              },
+              ...integrationModes.map(([id, name, ready]) =>
+                h('option', { key: id, value: id, disabled: !ready && draft.integrationMode !== id }, name + (ready ? '' : '（本版本未实现）')),
+              ),
+            ),
+            h(
+              'small',
+              null,
+              '新运行在 dag_run 时冻结当前模式，已开始的运行不受影响。默认 A 配合按改动文件选验收命令：集成时只跑 checkMeta 中标为 fast 的命令（一条都没标时跑全部），全部工单集成后跑一次全量，失败时自动定位并追加修复工单（最多 maxFinalRepairs 次）；E 在 worker 提交后立即在其提交上验收；B 按提交先后把多张工单依次合并成一趟列车，在最后一个合并上验收一次，失败时在列车内二分定位并退回出错的工单。',
+            ),
+          ),
+          draft.integrationMode === 'train' &&
+          h(
+            'label',
+            null,
+            h('span', null, '合并列车长度'),
+            h('input', {
+              'aria-label': '合并列车长度',
+              type: 'number',
+              min: 2,
+              max: 16,
+              step: 1,
+              value: draft.trainSize,
+              onChange: (e) =>
+                change((d) => {
+                  d.trainSize = e.target.value
+                }),
+            }),
+            h('small', null, '一趟列车最多同时验收几张已提交的工单，可设 2–16。新运行在 dag_run 时冻结。'),
+          ),
+          h(
+            'label',
+            { className: 'dtd-check' },
+            h('input', {
+              type: 'checkbox',
+              'aria-label': '按改动文件选验收命令',
+              checked: draft.selectChecksByFiles,
+              onChange: (e) =>
+                change((d) => {
+                  d.selectChecksByFiles = e.target.checked
+                }),
+            }),
+            h(
+              'span',
+              null,
+              h('strong', null, '按改动文件选验收命令'),
+              h(
+                'small',
+                null,
+                '打开时，试合并后只运行负责文件（配置键 checkMeta 的 files）与改动文件有交集的验收命令；没有声明 files 的命令总是运行。新运行在 dag_run 时冻结此设置。',
+              ),
+            ),
+          ),
+        ),
+        h(
+          'section',
+          { className: 'dtd-section dtd-presets', 'aria-label': 'Agent 模板列表' },
+          h(
+            'div',
+            { className: 'dtd-presets-head' },
+            h('h3', null, agentsOnly ? '模板' : 'Agent 模板', h('span', null, draft.agents.length)),
+            missing.length > 0 &&
+              button(
+                '补入内置模板',
+                () => change((d) => d.agents.push(...missing.map(([id, preset]) => agentRow(id, preset)))),
+                { className: 'dtd-quiet', disabled: locked, title: missing.map(([, preset]) => preset.name).join('、') },
+              ),
+            button(
+              '添加 Agent 模板',
+              () => {
+                pendingFocus.current = true
+                setPicked(draft.agents.length)
+                change((d) => d.agents.push(agentRow('', null)))
+              },
+              { disabled: locked },
+            ),
+          ),
+          !agentsOnly && h('p', { className: 'dtd-hint' }, presetsHint),
+          ...catalogNotice(catalog, reloadCatalog, '已保存的选择会保留。'),
+          draft.agents.length
+            ? h(
+                'div',
+                { className: 'dtd-split' },
+                // Outside any disabled fieldset, so a read-only profile can still be browsed.
+                h(
+                  'nav',
+                  { className: 'dtd-preset-nav', 'aria-label': '选择 Agent 模板' },
+                  draft.agents.map((a, i) =>
+                    h(PresetNavItem, {
+                      key: i,
+                      agent: a,
+                      index: i,
+                      catalog: catalog?.error ? null : catalog,
+                      current: i === selected,
+                      select: () => setPicked(i),
+                    }),
+                  ),
+                ),
+                h(PresetDetail, {
+                  key: selected,
+                  agent: draft.agents[selected],
+                  index: selected,
+                  catalog: catalog?.error ? null : catalog,
+                  disabled: locked,
+                  cardRef: detail,
+                  modify: (fn) => change((d) => fn(d.agents[selected])),
+                  remove: () => change((d) => d.agents.splice(selected, 1)),
+                }),
+              )
+            : h('p', { className: 'dtd-hint' }, '尚未配置 Agent 模板。未写 agent 的工单使用宿主默认子会话。'),
+        ),
+        !agentsOnly && h(
+          'fieldset',
+          { disabled: locked },
           h(
             'section',
             { className: 'dtd-section' },
@@ -1566,21 +1654,22 @@ window.__ModuleLoader__.load({
             ),
           ),
         ),
-        h(
-          'div',
-          { className: 'dtd-actions' },
+        (dirty || stale || notice) &&
           h(
-            'button',
-            { type: 'submit', className: 'dtd-primary', disabled: !dirty || !writable || busy || stale },
-            busy ? '正在保存…' : '保存配置',
-          ),
-          button('丢弃修改', discard, { disabled: edit === null || busy }),
-        ),
-        notice &&
-          h(
-            'p',
-            { role: notice.error ? 'alert' : 'status', className: notice.error ? 'dtd-alert' : undefined },
-            notice.text,
+            'div',
+            { className: 'dtd-savebar' },
+            h(
+              'p',
+              { role: notice?.error ? 'alert' : 'status', className: notice?.error ? 'dtd-alert' : undefined },
+              notice?.text ?? (stale ? '配置已在其他位置更新' : '有未保存的修改'),
+            ),
+            (dirty || stale) && button('丢弃修改', discard, { className: 'dtd-quiet', disabled: busy }),
+            (dirty || stale) &&
+              h(
+                'button',
+                { type: 'submit', className: 'dtd-primary', disabled: !dirty || locked },
+                busy ? '正在保存…' : '保存配置',
+              ),
           ),
       )
     }
@@ -3927,9 +4016,13 @@ window.__ModuleLoader__.load({
       explorer: 'M10 3a7 7 0 1 0 0 14 7 7 0 0 0 0-14Zm5 12 6 6',
       designer: 'M3 3h18v18H3zM3 12h18m-9-9v18m-6-6 3 3m6-12h3v3',
       architect: 'M12 3v5m-7 4V8h14v4M2 13h6v6H2zm14 0h6v6h-6zM9 2h6v4H9z',
+      debugger: 'M8 10a4 4 0 0 1 8 0v5a4 4 0 0 1-8 0zM12 11v8M3 13h5m8 0h5M4 7l4 3m12-3-4 3M4 20l4-3m12 3-4-3M9.5 6 8 3.5M14.5 6 16 3.5',
+      scribe: 'M4 20l1-5L16 4l4 4L9 19zM13.5 6.5l4 4',
+      auditor: 'M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6zM9 12l2 2 4-4',
       reviewer: 'M3 12s3-6 9-6 9 6 9 6-3 6-9 6-9-6-9-6Zm12 0a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z',
       worker: 'M8 6 2 12l6 6m8-12 6 6-6 6m-2-16-4 20',
     }
+    roleIcons.verifier = roleIcons.tester
     const actorKey = (actor) => actor?.kind === 'captain' ? 'captain'
       : actor?.ticketId ? JSON.stringify([actor.ticketId, actor.attempt]) : 'unknown'
 
