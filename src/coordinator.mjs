@@ -9,7 +9,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { promisify } from 'node:util'
 import { publicWorkerLifecycle } from './lifecycle.mjs'
 import * as git from './git.mjs'
-import { fileOverlaps, selectChecks, undeclaredFiles } from './selection.mjs'
+import { fileOverlaps, selectChecks, ticketConfigWarnings, undeclaredFiles } from './selection.mjs'
 import {
   agentSpec,
   allowsNoChangesCompletion,
@@ -218,6 +218,16 @@ function eventText(meta, event, review = '') {
     if (details.fallbackError) {
       actionHint = '降级创建 Draft PR / MR 也失败：' + details.fallbackError
     }
+  } else if (event.type === 'ticket_supersede_skipped') {
+    const target = event.ticketId || details.targetId || ''
+    const replacement = details.replacementId || ''
+    const reason = details.reason || event.message
+    body =
+      '[自动替代已跳过] ' +
+      (target && replacement
+        ? target + ' → ' + replacement + ': ' + reason
+        : ticketPrefix + reason)
+    actionHint = '替代工单已正常集成；如需手动替代，请在看板工单详情中核对后操作，或通过 dag_status 查看状态。'
   }
   if (event.type === 'run_completed' && !event.details.key && !meta.manifest.finalVerification) {
     body = 'Legacy run integrated at ' + event.details.landedSha + '; independent verification not recorded. Check dag_status before delivery.'
@@ -843,10 +853,15 @@ export class Coordinator {
     await this._validateDelivery(run)
     this._wake(run)
     const snapshot = this._snapshot(run)
-    if (legacy)
-      return { ...snapshot, warnings: [
-        'This existing run predates independent final verification. Its immutable plan is unchanged; do not claim independent verification passed.',
-      ] }
+    const warnings = [
+      ...(legacy
+        ? [
+            'This existing run predates independent final verification. Its immutable plan is unchanged; do not claim independent verification passed.',
+          ]
+        : []),
+      ...ticketConfigWarnings(run.db.meta().manifest.tickets),
+    ]
+    if (warnings.length) return { ...snapshot, warnings }
     return snapshot
   }
 
@@ -1466,6 +1481,7 @@ export class Coordinator {
       const complete = { complete: !endMode(m.manifest) }
       if (actual === i.candidateSha) {
         requireValue(run.db.finish(i.id, i.lease, i.candidateSha, complete), 'Cannot repair the published ledger')
+        if (run.db.meta().mode === 'active') await this._applyAutoSupersedesLocked(run, i.id)
         this._writeback(run, i.id)
       } else if (actual === i.oldTip) {
         if (m.mode === 'cancelled') {
@@ -1476,6 +1492,7 @@ export class Coordinator {
         this._checkPolicy(run)
         if (!await this._publish(run, m, i.oldTip, i.candidateSha)) return
         requireValue(run.db.finish(i.id, i.lease, i.candidateSha, complete), 'Cannot finish recovered publication')
+        if (run.db.meta().mode === 'active') await this._applyAutoSupersedesLocked(run, i.id)
         this._writeback(run, i.id)
       } else throw new Error('Unrecognized target tip during publication recovery: ' + i.id)
     }
@@ -1489,7 +1506,7 @@ export class Coordinator {
     const m = run.db.meta()
     const verificationJobs = [run.integration, ...run.verifying.values()].filter(Boolean)
     const replacements = run.db.supersessions()
-    const rows = run.db.tickets().map(t => replacements.has(t.id) ? { ...t, status: 'INTEGRATED' } : t)
+    const rows = run.db.tickets()
     const live = run.work.size ? run.db.workerLifecycles() : new Map()
     const alive = [...run.work].map(([id, job]) => ({
       id, at: live.get(id)?.lease === job.row?.lease ? live.get(id)?.lastActivityAt : undefined,
@@ -1507,6 +1524,7 @@ export class Coordinator {
       presetFull: (agent) => this._presetFull(run.parentId, agent),
       budgetBlocked: m.manifest.budget ? run.db.budgetStatus(m.manifest.budget)?.blocked : false,
       concurrency,
+      supersessions: replacements,
       ...run.db.diagnosticEvidence(),
     })
   }
@@ -1662,6 +1680,7 @@ export class Coordinator {
           {
             mode: m.mode,
             byId,
+            supersessions,
             now,
             capacityUntil: run.capacityUntil,
             checkCooldownAt,
@@ -1716,6 +1735,8 @@ export class Coordinator {
           cleanupReason: cleanupReason ?? null,
           appended: appendedAt.has(id),
           appendedAt: appendedAt.get(id) ?? null,
+          ...(t.supersedes?.length && { supersedes: t.supersedes }),
+          ...(t.supersedeReason && { supersedeReason: t.supersedeReason }),
         }
       }),
       pendingNotifications: run.db.pendingNotifications().length,
@@ -2014,6 +2035,7 @@ export class Coordinator {
    */
   async add(q) {
     const run = await this._open(q)
+    let warnings = []
     await serial(run, () => {
       const m = run.db.meta()
       requireValue(m.mode !== 'cancelled', 'A cancelled run cannot take more tickets; start a new run')
@@ -2046,12 +2068,29 @@ export class Coordinator {
           if (chosen) t.agentSpec = memberSpec(t.agentSpec, chosen)
         }
       }
+      if (tickets.some((t) => t.supersedes?.length)) {
+        const request = ({ agentSpec, ...rest }) => JSON.stringify(rest)
+        const isRepeat = run.db
+          .appended()
+          .some((b) => b.tickets.length === tickets.length && b.tickets.every((t, i) => request(t) === request(tickets[i])))
+        if (!isRepeat) {
+          for (const t of tickets) {
+            for (const oldId of t.supersedes ?? []) {
+              requireValue(
+                !run.work.has(oldId),
+                t.id + ': supersede target ' + oldId + ' is currently running',
+              )
+            }
+          }
+        }
+      }
       const checks = Object.freeze({ ...copyChecks({ tickets }, registry), ...run.checks })
       const result = run.db.append(tickets, {
         policyHash: policyHash({ tickets }, checks),
         limit: this.maxAppendedTickets,
       })
       if (!result.added) return
+      warnings = ticketConfigWarnings(tickets)
       run.checks = checks
       // The ledger now holds this append; it is the new trusted state.
       const after = ledgerDigest(run.db)
@@ -2065,7 +2104,8 @@ export class Coordinator {
     })
     await this._validateDelivery(run)
     this._wake(run)
-    return this._snapshot(run)
+    const snapshot = this._snapshot(run)
+    return warnings.length ? { ...snapshot, warnings } : snapshot
   }
 
   // Due once every ticket is integrated and the completion notice reached the captain.
@@ -2580,11 +2620,156 @@ export class Coordinator {
           await git.isAncestor(m.repo, parent.landedSha, next.landedSha),
         'Replacement does not cover integrated prerequisite ' + id)
       }
-      requireValue(run.db.supersede(old.id, choice),
-        'Only a failed leaf can be superseded by a later integrated ticket covering its checks')
+      requireValue(
+        run.db.supersede(old.id, { ...choice, mode: 'manual', actor: 'authenticated-owner' }),
+        'Only a failed leaf can be superseded by a later integrated ticket covering its checks',
+      )
     })
     this._wake(run)
     return this._snapshot(run)
+  }
+
+  // Must be called while holding serial(run); never re-enters serial(run),
+  // throws, or holds the run when a runtime guard fails.
+  async _applyAutoSupersedesLocked(run, replacementId) {
+    const m = run.db.meta()
+    if (m.mode !== 'active' || run.haltError) return
+    const next = run.db.get(replacementId)
+    if (!next || next.finalVerifier || next.status !== 'INTEGRATED' || !next.landedSha || !next.supersedes?.length) {
+      return
+    }
+    const declaredReason = next.supersedeReason ?? null
+    const skip = (old, reason, tipSha = m.tipSha) => {
+      try {
+        if (
+          run.db.recordSupersedeSkipped(old.id, {
+            attempt: old.attempt,
+            replacementId: next.id,
+            replacementSha: next.landedSha,
+            tipSha,
+            reason,
+            declaredReason,
+          })
+        ) {
+          this._drainOutbox(run)
+        }
+      } catch {}
+    }
+
+    let tip
+    let inTip = false
+    let tipErr = null
+    try {
+      tip = await this._trustedTip(run)
+      inTip = await git.isAncestor(m.repo, next.landedSha, tip)
+    } catch (err) {
+      tipErr = message(err)
+    }
+    if (tipErr || !inTip) {
+      const reason = tipErr
+        ? 'Could not verify integrated candidate tip: ' + tipErr
+        : 'Replacement commit ' + next.landedSha + ' is not in the integrated candidate tip'
+      const supersessions = run.db.supersessions()
+      for (const oldId of next.supersedes) {
+        const old = run.db.get(oldId)
+        if (!old || old.status === 'INTEGRATED' || supersessions.has(oldId)) continue
+        skip(old, reason)
+      }
+      return
+    }
+
+    const latestMeta = run.db.meta()
+    if (latestMeta.mode !== 'active' || run.haltError) return
+    const allTickets = run.db.tickets()
+    for (const oldId of next.supersedes) {
+      const old = run.db.get(oldId)
+      if (!old || old.status === 'INTEGRATED' || run.db.supersessions().has(oldId)) continue
+
+      let guardFailure = null
+      if (old.finalVerifier) {
+        guardFailure = 'Target ticket ' + old.id + ' is a final verifier and cannot be superseded'
+      } else if (run.work.has(old.id)) {
+        guardFailure = 'Target ticket ' + old.id + ' is currently running'
+      } else if (!RETRYABLE_STATUSES.has(old.status)) {
+        guardFailure =
+          'Target ticket ' +
+          old.id +
+          ' is in ' +
+          old.status +
+          ' status (expected NEEDS_ATTENTION, REJECTED, or BLOCKED)'
+      } else if (old.attempt < 1) {
+        guardFailure = 'Target ticket ' + old.id + ' has not attempted execution yet'
+      } else if (old.landedSha) {
+        guardFailure = 'Target ticket ' + old.id + ' already landed at ' + old.landedSha
+      } else {
+        const dependent = allTickets.find((other) => !other.finalVerifier && other.dependsOn.includes(old.id))
+        if (dependent) {
+          guardFailure = 'Target ticket ' + old.id + ' is depended on by non-final ticket ' + dependent.id
+        } else {
+          const missing = old.verify.filter((name) => !next.verify.includes(name))
+          if (missing.length) {
+            guardFailure =
+              'Replacement ticket ' +
+              next.id +
+              ' does not cover verify checks of ' +
+              old.id +
+              ' (missing: ' +
+              missing.join(', ') +
+              ')'
+          } else {
+            for (const dep of old.dependsOn) {
+              const parent = run.db.get(dep)
+              if (!parent || parent.status !== 'INTEGRATED' || !parent.landedSha) {
+                guardFailure = 'Prerequisite ' + dep + ' of ' + old.id + ' is not integrated'
+                break
+              }
+              try {
+                if (!(await git.isAncestor(m.repo, parent.landedSha, next.landedSha))) {
+                  guardFailure = 'Replacement ' + next.id + ' does not cover integrated prerequisite ' + dep
+                  break
+                }
+              } catch (err) {
+                guardFailure = 'Could not verify prerequisite ' + dep + ' ancestry: ' + message(err)
+                break
+              }
+            }
+          }
+        }
+      }
+
+      if (guardFailure) {
+        skip(old, guardFailure, latestMeta.tipSha)
+        continue
+      }
+
+      const reason = declaredReason || 'Automatically superseded by integrated replacement ticket ' + next.id
+      let ok = false
+      try {
+        ok = run.db.supersede(old.id, {
+          attempt: old.attempt,
+          replacementId: next.id,
+          replacementSha: next.landedSha,
+          tipSha: latestMeta.tipSha,
+          reason,
+          mode: 'auto',
+          actor: 'dag_add',
+        })
+      } catch (err) {
+        skip(old, 'Ledger supersede failed: ' + message(err), latestMeta.tipSha)
+        continue
+      }
+      if (!ok) {
+        skip(
+          old,
+          'Ledger supersede precondition failed for ' +
+            old.id +
+            ' (ticket state, intent, or ordering changed before superseding)',
+          latestMeta.tipSha,
+        )
+        continue
+      }
+      this._drainOutbox(run)
+    }
   }
 
   /**
@@ -3296,6 +3481,10 @@ export class Coordinator {
           'Stale read-only worker completion',
         )
         run.db.recordCleanup(row.id, 'cleaned', null)
+        if (row.supersedes?.length) {
+          await serial(run, () => this._applyAutoSupersedesLocked(run, row.id))
+          this._wake(run)
+        }
       } else if (parsedOutcome.outcome === 'no_changes') {
         if (allowsNoChangesCompletion(row)) {
           const reviewedSha = await git.verifyNoChanges(m.repo, row.path, row.branch, row.baseSha)
@@ -3319,6 +3508,10 @@ export class Coordinator {
             }),
             'Stale no-changes worker completion',
           )
+          if (row.supersedes?.length) {
+            await serial(run, () => this._applyAutoSupersedesLocked(run, row.id))
+            this._wake(run)
+          }
           if (run.db.get(row.id)?.status === 'INTEGRATED') this._writeback(run, row.id)
         } else {
           job.ctrl.signal.throwIfAborted()
@@ -3676,6 +3869,7 @@ export class Coordinator {
           this._hold(run, err)
           throw err
         }
+        await this._applyAutoSupersedesLocked(run, row.id)
       })
       if (run.db.get(row.id).status === 'INTEGRATED') this._writeback(run, row.id)
     } finally {
@@ -3957,6 +4151,7 @@ export class Coordinator {
           err.ledger = true
           throw err
         }
+        await this._applyAutoSupersedesLocked(run, row.id)
         return true
       })
       if (!ok) break
