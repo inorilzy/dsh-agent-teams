@@ -131,7 +131,7 @@
 
 | 工具 | 入参 | 行为 |
 | --- | --- | --- |
-| `dag_run` | `manifest`、可选 `runId` | 清单可传 JSON 对象或 JSON 字符串。默认 ID 由原队长会话和 spec ID 派生。同一 ID、同一清单重复提交会返回已有运行 |
+| `dag_run` | `manifest`、可选 `runId` | 清单可传 JSON 对象或 JSON 字符串。默认 ID 由原队长会话和 spec ID 派生。同一 ID、同一清单重复提交会返回已有运行。若代码工单疑似配置不当（如纯诊断无需改动语义，或同时省略 `files`、`produces`、`verify`），会在返回结果中附带非阻塞 `warnings` 提醒 |
 | `dag_status` | `runId` | 返回各票状态（含 `REJECTED` 验收未通过、`BLOCKED` 已受阻、`NEEDS_ATTENTION` 执行异常）、执行代次、工作目录、分支、基线、成果 SHA、落地 SHA、成员声明结果（`workerOutcome`）、本次与历史报告（`workerReport` / `previousWorkerReports`）、待投递通知、阻塞原因，以及 `halted`（本进程内存里记着停住原因时为 true；mode 仍为 active 说明 hold 没写进账本） |
 | `dag_pause` | `runId` | 暂停新工单和新的发布动作；在途 worker 可以提交成果 |
 | `dag_resume` | `runId` | 核对账本、真实 Git 和实际执行状态后继续；不盲目重派旧 worker |
@@ -139,7 +139,7 @@
 | `dag_stop` | `runId, id` | 只停止指定运行中工单，先撤销该代次授权再请求宿主停止；整轮保持运行，其他工单继续。停止确认后可原地重试，未确认时须提供退出证据或选择隔离重试 |
 | `dag_cancel` | `runId` | 终止运行、请求停止已知 worker 和验收进程、保留证据，并对已发出的 Git 发布做对账。取消一落盘就发停止信号，对账失败也不例外：错误写入 `reconcileError` 和 `diagnostic` 并通知队长，未决意图保留在 `pendingPublications`，工单保持 `PUBLISHING`。取消后的 run 为终态。可重复调用：再次发出停止信号并重试对账，目标分支已是候选提交则记为已集成，仍是旧提交则放弃发布，都不是则继续保留 |
 | `dag_cleanup` | `runId` | 手动删除该轮已集成工单的 worktree 和分支（包括已结束的运行），返回每张工单的结果。重复调用无害，见下文“清理” |
-| `dag_add` | `runId, tickets` | 向已有运行追加工单，`tickets` 为工单数组或其 JSON 字符串。无需再次人工确认，但同样要通过验收，见下文“追加工单” |
+| `dag_add` | `runId, tickets` | 向已有运行追加工单，`tickets` 为工单数组或其 JSON 字符串（支持可选 `supersedes` 与 `supersede_reason` / `supersedeReason` 声明式自动替代旧失败叶子票）。无需再次人工确认，同样要通过验收；疑似误配的代码工单会返回非阻塞 `warnings`，见下文“追加工单” |
 | `dag_import` | `spec`，可选 `repo` | 只读：把 GitHub issue 或本地 `.scratch` 中的 spec 和工单转成清单草稿，并给出 `dependencyMode`，见下文“从 spec 和工单导入” |
 | `dag_template` | `template, spec_id, goal`；重构另需 `batches` | 只生成分阶段的 DAG 清单草稿，不创建运行、不派工 |
 
@@ -185,7 +185,7 @@
 | --- | --- | --- |
 | `plan-approval` | `等待执行前审批` | 运行处于待确认（`staged`）状态 |
 | `paused` | `任务已暂停` | 运行已暂停（`paused`） |
-| `dependencies` | `等待依赖 (done/total)` | 上游 `depends_on` 尚未全部完成 |
+| `dependencies` | `等待依赖 (done/total)` | 上游 `depends_on` 尚未全部完成（对独立终验票而言，已替代的旧叶子依赖视作已满足） |
 | `budget` | `等待预算额度` | 受本轮 `budget` 预留额度阻挡 |
 | `host-capacity` | `等待宿主并发配额冷却 (Xs)` | 宿主返回 `ACTIVATION_LIMIT_REACHED`，当前顶层会话正在冷却并自动重试 |
 | `retry-cooldown` | `等待退避重试 (Xs)` | 暂时性失败后的单票退避或验收冷却倒计时 |
@@ -221,6 +221,14 @@
 无论通过哪种方式，多模型并行都会在 SQLite 中展开为独立的兄弟工单行（保持 1 工单 = 1 Worker 实例，租约、问答、停止、重试、预算、产物和协作图互不干扰），保留 `fanoutFrom` 与 `instanceLabel`，并自动把下游工单的 `depends_on` 与 `context_inputs.inputs` 中指向原工单 ID 的引用扩展为全部兄弟工单 ID。交接上下文和显式上下文会为每个上游附上实际执行模型标签 `model`、`fanoutFrom`、`instanceLabel`、`readOnly` 以及 `reportArtifact`（指向已落库的 `report.md` 产物 ID、SHA-256 与大小）；下游汇总工单或队长据此调用 `dag_artifact` 读取各模型完整报告，进行交叉核对、去重与汇总。
 
 ### 工单结果声明、完成判定与交接报告
+
+**三类工单选型指南与前置配置提醒。** 拆票或追加工单时，按任务是否需要 shell 工具以及是否修改仓库文件选用对应类型：
+
+1. **纯只读工单（不需要运行 shell 命令）**：设置 `kind` 为 `review` / `audit` / `explore` / `readonly`（或使用 `agent: "reviewer" | "auditor" | "explorer"` 且省略 `kind`、`files`、`produces`、`verify`、`finalVerifier`）。在分离 HEAD 只读检出中受 10 项只读工具白名单约束，不创建分支与提交，完成后持久化 `report.md` 产物并解锁下游。
+2. **执行命令/诊断但不修改仓库文件（需要 shell、测试或浏览器工具，预期 `DAG-Outcome: no_changes`）**：使用**非终验的 `agent: "verifier"` 工单**（通过 `dag_add` 追加，或在 `dag_run` 中作为非末端工单、或显式标记 `final_verifier: false`）。它在独立工作树中运行并拥有命令执行工具，保持工作树干净且 `HEAD` 停在冻结基线、声明 `DAG-Outcome: no_changes` 时即可无 commit 完成并持久化 `report.md`（不占合并通道、也不推进集成分支）。
+3. **修改仓库文件的代码/文档工单**（`implementer` / `architect` / `debugger` / `frontend` / `scribe` 或显式 `kind: "code"`）：必须实际提交改动（`DAG-Outcome: done` 与 4 条 `DAG-*` trailer）并建议声明 `files`；若此类工单声明 `no_changes`，不会自动集成，而是进入 `NEEDS_ATTENTION`（执行异常）等待队长核查。
+
+**前置配置提醒（非阻塞 `warnings`）。** 调用 `dag_run` 或 `dag_add` 时，插件会检查所有非终验、非只读、非 `verifier` 的代码工单：当标题或提示词明显表达只读/纯诊断/无需改动意图时，会返回非阻塞 `warnings` 提醒代码工单需要提交（`no_changes` 会进入 `NEEDS_ATTENTION`）并建议改用只读 `kind` 或非终验 `agent: "verifier"`；当代码工单同时省略 `files`、`produces` 和 `verify` 时，也会给出声明 `files` 或改选只读/`verifier` 的建议。所有代码工单配置清晰时省略 `warnings` 字段；该提醒仅作早期提示，不会阻断运行创建或追加工单。
 
 worker 结束时不再仅靠“有无新 Git commit”猜测成败，而是通过显式结果声明分流处理（同时向后兼容旧 worker）。支持四种结果值：
 
@@ -388,7 +396,7 @@ worker 结束时不再仅靠“有无新 Git commit”猜测成败，而是通�
 
 ## 追加工单
 
-运行开始后还要补活时，队长调用 `dag_add({ runId, tickets })`，不要为同一件事再开一轮 `dag_run`。`tickets` 中每张工单遵循与清单相同的规则（`id`、`title`、`prompt`、`depends_on`、可选 `kind`、`route`、`models`、`verify`、`agent`、`files` 等）；`depends_on` 可以指向本轮已有工单或同一批的工单，仍会校验未知依赖、环和产物关系，只读工单同样不允许设置 `verify`，也不能把终验票作为新工作的前置条件。只能新增：已有工单不能被修改或删除，ID（不区分大小写）与已有工单重复时拒绝。
+运行开始后还要补活时，队长调用 `dag_add({ runId, tickets })`，不要为同一件事再开一轮 `dag_run`。`tickets` 中每张工单遵循与清单相同的规则（`id`、`title`、`prompt`、`depends_on`、可选 `kind`、`route`、`models`、`verify`、`agent`、`files` 等，以及仅追加可用的 `supersedes` 与 `supersede_reason` / `supersedeReason`）；`depends_on` 可以指向本轮已有工单或同一批的工单，仍会校验未知依赖、环和产物关系，只读工单同样不允许设置 `verify`，也不能把终验票作为新工作的前置条件。只能新增：已有工单不能被修改或删除，ID（不区分大小写）与已有工单重复时拒绝。如果追加的代码工单疑似误配（如标题/提示词表现为纯诊断无需改动，或同时省略 `files`、`produces`、`verify`），`dag_add` 会在返回结果中附带非阻塞 `warnings` 提醒（无提醒时省略该字段）。
 
 - **无需人工审批。** 已批准或无需确认的运行，追加的工单立即进入就绪队列并共享当前顶层会话的并发配额，代码工单与其他工单一样经过试合并、验收（如有）和集成，只读工单产出 `report.md` 后直接完成。还在待确认的运行则把它们并入右侧栏正在审查的计划，由用户随整份计划一起批准。
 - **验收命令。** 本轮已在用的验收 ID 沿用运行冻结的命令；新的验收 ID 按当前配置取命令，并随这批工单一起冻结。追加的工单可以引用清单里队长写的 `checks`，包括批准时尚无工单引用的命令，但不能带新的命令，因为追加不经审批。早期版本批准的运行没有展示未引用的命令，这些命令不算已批准，追加时会被拒绝；要用它们请另开一轮运行。已在用的命令照常恢复。
@@ -397,7 +405,15 @@ worker 结束时不再仅靠“有无新 Git commit”猜测成败，而是通�
 - **幂等与拒绝。** 原样重复提交同一批工单返回已有结果、不重复追加；同一 ID 换了内容再追加会被拒绝。已取消的运行拒绝追加。
 - **已完成的运行被重开。** 向全部工单都已集成的运行追加工单后，这轮运行重新变为未完成，新工单照常派发。新工单全部集成并完成适用终验后，队长才再次收到“运行完成”通知，随后自动清理只处理新工单，此前已清理的工单不受影响。
 
-**关闭已经被后续工单覆盖的失败或受阻叶子票。** 处于 `REJECTED`（验收未通过）、`BLOCKED`（已受阻）或 `NEEDS_ATTENTION`（执行异常）的普通叶子工单（非独立终验票，且没有其他非终验工单依赖它），若其范围已被后续合入的工单覆盖（例如两张旧审查/验收票未通过，修复合入后由后续工单验证了更新的集成版本）：在原队长对话打开看板，展开「用已集成工单替代旧失败工单」。选择旧票和较晚的已集成替代票，核对验收范围并填写原因，再确认。插件核对旧票处于上述三类状态之一、未集成且没有非终验下游、替代票排在更后且覆盖旧票的检查 ID、Git 候选未变并包含旧票的已集成上游。它只把旧票记为「已替代」，不标记为通过，也不删除历史与原工作树。独立终验仍需针对当前范围给出有效回执。不能用这个入口跳过还被其他工单依赖的失败票；若需在修复工单合入后直接重跑原票，调用 `dag_retry` 会自动将只读/终验探针、`isolated: true` 重试以及干净无提交 worktree 的 `baseSha` 刷新至最新集成分支顶端。
+**关闭已经被后续工单覆盖的失败或受阻叶子票（声明式自动替代 + 看板手动兜底）。** 处于 `REJECTED`（验收未通过）、`BLOCKED`（已受阻）或 `NEEDS_ATTENTION`（执行异常）的普通叶子工单（非独立终验票，且没有其他非终验工单依赖它），若其范围将由后续追加的工单覆盖（例如两张旧审查/验收票未通过，修复合入后追加新工单重新覆盖验证），支持两种方式完成替代，且两者都**绝不会**跳过独立终验（`finalVerifier`）或用户签收（`reviewGate`），也不会把旧票标为通过或删除历史与原工作树：
+
+1. **声明式自动替代（推荐，通过 `dag_add`）**：队长在调用 `dag_add` 追加替代工单时，在该工单上声明 `supersedes: ["<旧失败叶子工单ID>", ...]` 与可选的 `supersede_reason`（别名 `supersedeReason`，1–2000 字符；两者不能同时传入；未传 `supersedes` 时不能单独传原因；省略原因时自动记为 `Automatically superseded by integrated replacement ticket <replacementId>`）。`supersedes` 仅限 `dag_add` 使用（不允许出现在 `dag_run` 初始清单中），且不能与 `models` 多模型并行展开或 `final_verifier: true` 同用。
+   - **追加时校验**：在幂等重复检查之后，`dag_add` 会核对每个声明的旧票均存在于本轮已有工单中、非独立终验票、处于 `REJECTED` / `BLOCKED` / `NEEDS_ATTENTION`、至少执行过 1 次（`attempt >= 1`）、未集成、无未决发布意图、未在运行、尚未被替代；确认其为叶子工单（已有工单与本批工单中均无非终验工单依赖该旧票，替代票自身也不依赖该旧票）；确认替代票的 `verify` 覆盖旧票全部检查 ID；且同批及已有未取消的待运行/运行中/已集成工单中没有竞争声明同一旧票。
+   - **集成后自动执行与安全不变量**：替代票一旦通过任意集成路径落地——包括普通试合并集成、合并列车、重启对账，以及只读工单或非终验 `verifier` 的 `no_changes` 完成路径——协调器会重新校验全部安全护栏（运行处于 `active` 且未 halt、替代票已集成且 `landedSha` 位于当前 `tipSha` 祖先链上、旧票仍处于上述可替代状态、未集成、未在运行、非终验且仍为叶子票、检查覆盖仍成立，且旧票全部上游的 `landedSha` 均在替代票 `landedSha` 的祖先链上）。全部通过后自动将该旧票标记为「已替代」并写入审计元数据（`mode: "auto"`、`actor: "dag_add"`），自动解除其对独立终验票的依赖阻塞（终验等待计数与运行诊断将已替代依赖视作已满足，依赖图中已替代→终验连线以虚线弱化显示）。集成前，看板在替代票详情显示「计划替代」，在目标失败旧票详情显示「已有替代工单（集成后自动替代）」；自动替代完成后显示 `替代工单：<replacementId>（自动） · <原因>`。
+   - **运行时护栏失败降级**：若替代票集成时某项运行时安全护栏不再成立（例如中途新增了依赖该旧票的非终验下游），协调器绝不因此回滚或暂停已经集成的替代票，而是写入一条 `ticket_supersede_skipped` 事件并通知队长具体跳过原因，方便用户或队长随后通过看板手动处理。
+2. **看板手动替代（兜底入口）**：如果追加替代票时未提前声明 `supersedes`，或自动替代因运行时护栏触发了 `ticket_supersede_skipped`，仍可在原队长对话打开看板，展开「用已集成工单替代旧失败工单」，选择旧票和较晚的已集成替代票，核对验收范围并填写原因后确认（审计元数据默认记录 `mode: "manual"`、`actor: "authenticated-owner"`）。插件同样核对旧票处于上述三类状态之一、未集成且没有非终验下游、替代票排在更后且覆盖旧票的检查 ID、Git 候选未变并包含旧票的已集成上游。
+
+不能用自动或手动替代跳过还被其他非终验工单依赖的失败票；若需在修复工单合入后直接重跑原票，调用 `dag_retry` 会自动将只读/终验探针、`isolated: true` 重试以及干净无提交 worktree 的 `baseSha` 刷新至最新集成分支顶端。
 
 原清单保持 `dag_run` 提交时的样子，追加的工单另行记录在账本中，并纳入账本防篡改校验。看板和审查面板为追加的工单标出“追加”，悬停可见追加时间；`dag_status` 返回的工单带 `appended` 与 `appendedAt`。
 
@@ -443,7 +459,7 @@ DSH_TEST_ROLLING=1 node --test test/dsh-e2e.mjs
 
 ## 当前范围
 
-本版面向单机、单仓库和已有 spec/tickets 的 Git 开发与只读评审任务。独立终验可核对当前环境实际覆盖的交付行为，不把模拟平台或未执行的项目算作通过；代码工单在独立 worktree 中开发，自动命令按集成模式执行；只读工单（显式 `review` / `audit` / `explore` / `readonly` / `read-only`，或省略 `kind` 且未声明 `files` / `produces` / `verify` / `finalVerifier` 的 `reviewer` / `auditor` / `explorer`）在分离 HEAD 只读检出中受 10 项只读工具白名单（含 `web_search`、`web_fetch`）约束执行，不提交代码也不推进集成分支，自动持久化 `report.md` 产物（上限 64 KiB）并解锁下游；非终验 `verifier` 工单在无仓库改动并声明 `no_changes` 时同样可无 commit 完成并持久化 `report.md`。普通与只读 worker 结束时支持显式声明 `done` / `no_changes` / `failed` / `blocked`（显式填写非法值时 fail-closed 进入 `NEEDS_ATTENTION`），所有结束路径均将最终报告写入账本，看板与通知区分「验收未通过」（`REJECTED`）、「已受阻」（`BLOCKED`）与「执行异常」（`NEEDS_ATTENTION`）并直接展示原因摘要与完整报告，且三类状态的叶子工单均支持看板替代（`supersede`），重试时只读/终验探针、`isolated: true` 与干净无提交 worktree 自动刷新基线至最新集成顶端。worker 默认使用宿主模型路由；工单可通过 Agent 模板指定角色说明和模型，也支持通过清单 `models` 或计划审查页「+ 添加并行模型」对同一任务做多模型并行执行并在下游汇总。已包含：配置全局统一、调度按顶层主会话隔离的并发配额（「每个会话最大并发 Worker 数量」与「每个会话该模板最大并发 Worker 数量」）；显式中文等待原因与实时占用展示；始终图形化的自适应团队协作图（支持 17+ 成员）；启动前确认（`requireApproval`，默认开启），在右侧栏审查计划，按模板或对勾选的模板批量修改模型与思考强度，按工单改派模板、单独覆写模型或添加并行模型实例，然后批准或放弃；无界面 SDK 首跑使用示例里的 `requireApproval: false`，只放行 profile 验收项，清单自带命令仍要在有右侧栏的 Web 或桌面里批准；每轮运行一个右侧栏标签「工单 · <runId>」，对话顶部的“查看工单”打开最新一轮；队长卡与成员显示名；运行完成后自动清理已集成的 worktree 和分支（`autoCleanup`）及手动的 `dag_cleanup`；用 `dag_add` 向已有运行追加工单。审查面板不能修改工单内容、依赖、验收项或单轮并发，并发由按主会话隔离的「每个会话最大并发 Worker 数量」与模板并发上限控制，工单计划变更需队长重新提交清单；支持在审查面板按单次运行覆盖「完成后交付」方式（`manual` / `pr` / `merge-ff`），并在运行完成卡展示交付状态（待合并 / 已合并 / Draft PR / Draft MR / 交付失败）与一键合并、一键创建 Draft PR / MR 按钮（GitHub 走 `gh`，局域网/自建 GitLab 走纯 `git push --push-option`）。同目录跨票工位池未包含。可先用上述 A/C/B 示例确定本机环境，再运行真实开发任务。
+本版面向单机、单仓库和已有 spec/tickets 的 Git 开发与只读评审任务。独立终验可核对当前环境实际覆盖的交付行为，不把模拟平台或未执行的项目算作通过；代码工单在独立 worktree 中开发，自动命令按集成模式执行；只读工单（显式 `review` / `audit` / `explore` / `readonly` / `read-only`，或省略 `kind` 且未声明 `files` / `produces` / `verify` / `finalVerifier` 的 `reviewer` / `auditor` / `explorer`）在分离 HEAD 只读检出中受 10 项只读工具白名单（含 `web_search`、`web_fetch`）约束执行，不提交代码也不推进集成分支，自动持久化 `report.md` 产物（上限 64 KiB）并解锁下游；非终验 `verifier` 工单在无仓库改动并声明 `no_changes` 时同样可无 commit 完成并持久化 `report.md`。普通与只读 worker 结束时支持显式声明 `done` / `no_changes` / `failed` / `blocked`（显式填写非法值时 fail-closed 进入 `NEEDS_ATTENTION`），所有结束路径均将最终报告写入账本，看板与通知区分「验收未通过」（`REJECTED`）、「已受阻」（`BLOCKED`）与「执行异常」（`NEEDS_ATTENTION`）并直接展示原因摘要与完整报告，且三类状态的叶子工单既支持在 `dag_add` 上通过 `supersedes` / `supersede_reason` 声明并在集成后自动替代（带 `mode: "auto"` 审计与 `ticket_supersede_skipped` 降级保护），也保留看板手动替代（`supersede`）兜底，`dag_run` 与 `dag_add` 会对疑似误配的代码工单返回非阻塞 `warnings` 提醒，重试时只读/终验探针、`isolated: true` 与干净无提交 worktree 自动刷新基线至最新集成顶端。worker 默认使用宿主模型路由；工单可通过 Agent 模板指定角色说明和模型，也支持通过清单 `models` 或计划审查页「+ 添加并行模型」对同一任务做多模型并行执行并在下游汇总。已包含：配置全局统一、调度按顶层主会话隔离的并发配额（「每个会话最大并发 Worker 数量」与「每个会话该模板最大并发 Worker 数量」）；显式中文等待原因与实时占用展示；始终图形化的自适应团队协作图（支持 17+ 成员）；启动前确认（`requireApproval`，默认开启），在右侧栏审查计划，按模板或对勾选的模板批量修改模型与思考强度，按工单改派模板、单独覆写模型或添加并行模型实例，然后批准或放弃；无界面 SDK 首跑使用示例里的 `requireApproval: false`，只放行 profile 验收项，清单自带命令仍要在有右侧栏的 Web 或桌面里批准；每轮运行一个右侧栏标签「工单 · <runId>」，对话顶部的“查看工单”打开最新一轮；队长卡与成员显示名；运行完成后自动清理已集成的 worktree 和分支（`autoCleanup`）及手动的 `dag_cleanup`；用 `dag_add` 向已有运行追加工单。审查面板不能修改工单内容、依赖、验收项或单轮并发，并发由按主会话隔离的「每个会话最大并发 Worker 数量」与模板并发上限控制，工单计划变更需队长重新提交清单；支持在审查面板按单次运行覆盖「完成后交付」方式（`manual` / `pr` / `merge-ff`），并在运行完成卡展示交付状态（待合并 / 已合并 / Draft PR / Draft MR / 交付失败）与一键合并、一键创建 Draft PR / MR 按钮（GitHub 走 `gh`，局域网/自建 GitLab 走纯 `git push --push-option`）。同目录跨票工位池未包含。可先用上述 A/C/B 示例确定本机环境，再运行真实开发任务。
 
 ## 第三方素材
 
