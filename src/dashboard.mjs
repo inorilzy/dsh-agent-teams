@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, statSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { routeKey } from './agents.mjs'
-import { classifyTicketWait } from './run-diagnostics.mjs'
+import { classifyTicketWait, isDependencySatisfied } from './run-diagnostics.mjs'
 import { fileOverlaps, isReadOnlyTicket } from './selection.mjs'
 import { approvedRouteOf, DELIVERY_MODES, effectiveWorkerLimit, END_MODES, integrationOf, latestModelRoutes, latestUndeclared, latestWorkerReports, latestWorkerResults, planRevision, READ_ONLY_REPORT_ARTIFACT, readDeliveryConfig, readDeliveryState, readIntegrity, readSupersessions, readWorkerLimit } from './store.mjs'
 import { runTiming } from './timing.mjs'
@@ -426,12 +426,14 @@ export class RunCatalog {
           // The server's clock, so a live board can count from timing.runningSince.
           timing: data.timing ?? null,
           now,
-          tickets: data.tickets.map((t) => ({
+          tickets: (() => {
+            const ticketById = new Map((data.tickets ?? []).map((row) => [row.id, row]))
+            return data.tickets.map((t) => ({
             id: t.id,
             ...(t.finalVerifier && { finalVerifier: true }),
             ...(t.supersedes?.length && { supersedes: t.supersedes }),
             ...(t.supersedeReason && { supersedeReason: displayDiagnostic(t.supersedeReason) }),
-            blocker: ticketBlocker(t, data),
+            blocker: ticketBlocker(t, data, ticketById),
             waitReason: t.waitReason ?? null,
             ...(t.contextInputAudit ? { contextInputAudit: t.contextInputAudit } : {}),
             title: t.title,
@@ -475,7 +477,8 @@ export class RunCatalog {
             cleanupReason: displayDiagnostic(t.cleanupReason),
             appended: t.appended ?? false,
             appendedAt: t.appendedAt ?? null,
-          })),
+          }))
+          })(),
         }
       return summaryRow
     })
@@ -1106,13 +1109,12 @@ export function mountApproval(ctx, catalog, coordinator, getLlm = () => undefine
   })
 }
 
-function ticketBlocker(ticket, run) {
+function ticketBlocker(ticket, run, byId = new Map((run.tickets ?? []).map((t) => [t.id, t]))) {
   if (run.mode === 'staged') return 'plan-approval'
   if (run.mode === 'paused') return 'run-paused'
   if (ticket.livePhase?.queuedForCheck) return 'check-capacity'
   if (ticket.status === 'PENDING') {
-    if ((ticket.dependsOn ?? []).some(id => !(ticket.finalVerifier && run.supersessions && Object.hasOwn(run.supersessions, id)) &&
-      run.tickets.find(t => t.id === id)?.status !== 'INTEGRATED'))
+    if ((ticket.dependsOn ?? []).some((id) => !isDependencySatisfied(ticket, id, byId, run.supersessions)))
       return 'dependencies'
     if (run.budget?.blocked) return 'budget'
   }

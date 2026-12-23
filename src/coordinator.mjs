@@ -1,4 +1,10 @@
-import { classifyTicketWait, diagnoseRun, diagnosticIdentity, diagnosticNotice } from './run-diagnostics.mjs'
+import {
+  classifyTicketWait,
+  diagnoseRun,
+  diagnosticIdentity,
+  diagnosticNotice,
+  isEffectiveSupersession,
+} from './run-diagnostics.mjs'
 import { manifestReplayKey, specSnapshotPrompt, specSnapshotSummary } from './spec-snapshot.mjs'
 import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
@@ -1551,8 +1557,12 @@ export class Coordinator {
   _runDiagnosis(run, now = Date.now()) {
     const m = run.db.meta()
     const verificationJobs = [run.integration, ...run.verifying.values()].filter(Boolean)
-    const replacements = run.db.supersessions()
+    const rawReplacements = run.db.supersessions()
     const rows = run.db.tickets()
+    const byId = new Map(rows.map((r) => [r.id, r]))
+    const replacements = new Map(
+      [...rawReplacements].filter(([id]) => isEffectiveSupersession(id, byId, rawReplacements)),
+    )
     const live = run.work.size ? run.db.workerLifecycles() : new Map()
     const alive = [...run.work].map(([id, job]) => ({
       id, at: live.get(id)?.lease === job.row?.lease ? live.get(id)?.lastActivityAt : undefined,
@@ -3274,10 +3284,12 @@ export class Coordinator {
           refreshBase = true
         }
       }
+      const supersessions = old.finalVerifier ? run.db.supersessions() : null
       for (const dep of old.dependsOn) {
-        if (old.finalVerifier && run.db.supersessions().has(dep)) continue
+        if (old.finalVerifier && isEffectiveSupersession(dep, byId, supersessions)) continue
+        const parent = byId.get(dep)
         requireValue(
-          await git.isAncestor(m.repo, byId.get(dep).landedSha, base),
+          parent?.status === 'INTEGRATED' && parent.landedSha && await git.isAncestor(m.repo, parent.landedSha, base),
           'Frozen base misses accepted dependency ' + dep,
         )
       }
@@ -3351,8 +3363,9 @@ export class Coordinator {
       }
       const upstream = {}
       const superseded = row.finalVerifier ? run.db.supersessions() : null
+      const ticketsById = superseded?.size ? new Map(run.db.tickets().map((r) => [r.id, r])) : null
       for (const dep of row.dependsOn) {
-        if (superseded?.has(dep)) continue
+        if (superseded && ticketsById && isEffectiveSupersession(dep, ticketsById, superseded)) continue
         const parent = run.db.get(dep)
         requireValue(
           parent.status === 'INTEGRATED' && (await git.isAncestor(m.repo, parent.landedSha, head)),
