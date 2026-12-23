@@ -1366,7 +1366,7 @@ export class RunStore {
         .run(id)
   }
 
-  init({ runId, repo, ref, baseSha, manifest, parentId, policyHash, mode = 'active' }) {
+  init({ runId, repo, ref, baseSha, baseBranchRef, manifest, parentId, policyHash, mode = 'active' }) {
     if (mode !== 'active' && mode !== 'staged') throw new TypeError('a run starts active or staged')
     safeId(runId, 'runId')
     text(repo?.root, 'repo.root')
@@ -1381,7 +1381,7 @@ export class RunStore {
         .prepare('INSERT INTO run VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)')
         .run(
           runId,
-          JSON.stringify({ root: repo.root, commonDir: repo.commonDir }),
+          JSON.stringify({ root: repo.root, commonDir: repo.commonDir, baseBranchRef }),
           ref,
           baseSha,
           JSON.stringify(manifest),

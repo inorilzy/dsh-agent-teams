@@ -112,6 +112,12 @@ function copyChecks(manifest, registry) {
 function registryOf(profile, manifest) {
   return { ...profile, ...(manifest?.checks ?? {}) }
 }
+// Older runs only identify a branch through an explicit input or a completed merge receipt.
+function deliveryRef(meta, delivery) {
+  if (meta.repo.baseBranchRef !== undefined) return meta.repo.baseBranchRef
+  if (meta.manifest.baseRef !== 'HEAD') return git.resolveBaseBranchRef(meta.repo, meta.manifest.baseRef)
+  return delivery?.status === 'merged' && delivery.targetBranch ? 'refs/heads/' + delivery.targetBranch : null
+}
 function assertReplay(meta, { manifest, checks, legacyManifest }) {
   const key = manifestReplayKey(meta.manifest)
   let legacy = false
@@ -905,13 +911,15 @@ export class Coordinator {
       if (!meta) {
         requireValue(seed, 'Incomplete run, submit the original manifest')
         requireValue(!(await git.localRefExists(repo, ref)), 'Target integration branch already exists')
-        const baseSha = await git.resolveRef(repo, seed.manifest.baseRef)
+        const baseBranchRef = await git.resolveBaseBranchRef(repo, seed.manifest.baseRef)
+        const baseSha = await git.resolveRef(repo, baseBranchRef ?? seed.manifest.baseRef)
         meta = db.init({
           runId,
           parentId,
           ref,
           repo,
           baseSha,
+          baseBranchRef,
           manifest: seed.manifest,
           policyHash: policyHash(seed.manifest, registryOf(seed.checks, seed.manifest)),
           mode: seed.mode,
@@ -1320,7 +1328,7 @@ export class Coordinator {
     if (!(await git.localRefExists(m.repo, m.ref))) {
       const delivery = run.db.deliveryState(m.tipSha)
       if (delivery?.status === 'merged' && delivery.branchDeleted) {
-        const targetRef = await git.resolveBaseBranchRef(m.repo, m.manifest.baseRef)
+        const targetRef = await deliveryRef(m, delivery)
         if (
           targetRef &&
           (await git.localRefExists(m.repo, targetRef)) &&
@@ -2161,15 +2169,15 @@ export class Coordinator {
       else {
         run.cleaningTicket = t.id
         try {
-          const mergedDelivery = run.db.deliveryState(m.tipSha)?.status === 'merged'
-          const mergedInto = mergedDelivery ? await git.resolveBaseBranchRef(m.repo, m.manifest.baseRef) : null
+          const delivery = run.db.deliveryState(m.tipSha)
+          const baseRef = await deliveryRef(m, delivery)
           result = await git.cleanupWorktree(m.repo, {
             path: t.path,
             branch: t.branch,
             target: m.ref,
-            baseRef: m.manifest.baseRef,
+            baseRef,
             root: run.root,
-            ...(mergedInto ? { mergedInto } : {}),
+            mergedInto: delivery?.status === 'merged' ? baseRef : null,
           })
         } catch (err) {
           result = { status: 'skipped', reason: 'refused: ' + message(err) }
@@ -2243,20 +2251,27 @@ export class Coordinator {
     if (action === 'merge-ff' && run.db.deliveryState(m.tipSha)?.status === 'merged') {
       return null
     }
+    const baseRef = await deliveryRef(m)
+    if (!baseRef) {
+      const error = '无法确定运行创建时的目标本地分支，请使用明确的分支名创建新运行'
+      if (!automatic) throw new Error(error)
+      run.db.recordDelivery('failed', error, { tipSha: m.tipSha, baseRef: m.manifest.baseRef, action, automatic, error }, true)
+      return null
+    }
     // Clean up ticket worktrees while integration/<runId> still exists.
     if (action === 'merge-ff' && this.autoCleanup && tickets.some(needsCleanup)) {
       await this._cleanup(run, false)
     }
     run.delivering = { action, automatic, startedAt: Date.now() }
-    return { m, config, tickets }
+    return { m, config, tickets, baseRef }
   }
 
   // Runs outside serial(run) so network/git delivery never blocks reads or deadlocks _pump.
-  async _executeDelivery(run, { action, automatic, m, config, tickets }) {
+  async _executeDelivery(run, { action, automatic, m, config, tickets, baseRef }) {
     const effectiveProvider = config.prProvider !== 'auto' ? config.prProvider : this.prProvider
     const prArgs = {
       targetRef: m.ref,
-      baseRef: m.manifest.baseRef,
+      baseRef,
       tipSha: m.tipSha,
       runId: m.runId,
       specId: m.manifest.specId,
@@ -2269,7 +2284,7 @@ export class Coordinator {
       if (action === 'merge-ff') {
         const mergeRes = await this.deliverer.mergeFastForward(m.repo, {
           targetRef: m.ref,
-          baseRef: m.manifest.baseRef,
+          baseRef,
           tipSha: m.tipSha,
           deleteIntegrationBranch: true,
         })
