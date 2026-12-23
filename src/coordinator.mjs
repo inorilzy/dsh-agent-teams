@@ -1323,11 +1323,17 @@ export class Coordinator {
       'Restore the trusted verification commands originally used by this run',
     )
   }
-  async _trustedTip(run) {
+  async _trustedTip(run, { pendingMerge = false } = {}) {
     const m = run.db.meta()
-    if (!(await git.localRefExists(m.repo, m.ref))) {
+    let actual
+    try {
+      actual = await git.resolveRef(m.repo, m.ref)
+    } catch (err) {
+      if (await git.localRefExists(m.repo, m.ref)) throw err
       const delivery = run.db.deliveryState(m.tipSha)
-      if (delivery?.status === 'merged' && delivery.branchDeleted) {
+      // A status read may observe deletion before the merge receipt is written.
+      // Even then, the frozen target must already contain the verified commit.
+      if (pendingMerge || (delivery?.status === 'merged' && delivery.branchDeleted)) {
         const targetRef = await deliveryRef(m, delivery)
         if (
           targetRef &&
@@ -1337,8 +1343,8 @@ export class Coordinator {
           return m.tipSha
         }
       }
+      throw err
     }
-    const actual = await git.resolveRef(m.repo, m.ref)
     requireValue(
       actual === m.tipSha,
       'Integration ref changed outside the verified ledger. Inspect ' +
@@ -1763,7 +1769,7 @@ export class Coordinator {
       try {
         this._checkLedger(run)
         this._checkPolicy(run)
-        await this._trustedTip(run)
+        await this._trustedTip(run, { pendingMerge: run.delivering?.action === 'merge-ff' })
       } catch (err) {
         if (!err.ledger) this._holdQuietly(run, err)
       }
@@ -2051,6 +2057,7 @@ export class Coordinator {
     await serial(run, () => {
       const m = run.db.meta()
       requireValue(m.mode !== 'cancelled', 'A cancelled run cannot take more tickets; start a new run')
+      requireValue(!run.delivering, 'Delivery is in progress; retry the append after delivery finishes')
       requireValue(
         run.db.deliveryState(m.tipSha)?.status !== 'merged',
         'This run has already been merged into ' + m.manifest.baseRef + '; start a new run for follow-up work',
@@ -2262,12 +2269,13 @@ export class Coordinator {
     if (action === 'merge-ff' && this.autoCleanup && tickets.some(needsCleanup)) {
       await this._cleanup(run, false)
     }
+    const key = run.db.candidateKey()
     run.delivering = { action, automatic, startedAt: Date.now() }
-    return { m, config, tickets, baseRef }
+    return { m, config, tickets, baseRef, key }
   }
 
   // Runs outside serial(run) so network/git delivery never blocks reads or deadlocks _pump.
-  async _executeDelivery(run, { action, automatic, m, config, tickets, baseRef }) {
+  async _executeDelivery(run, { action, automatic, m, config, tickets, baseRef, key }) {
     const effectiveProvider = config.prProvider !== 'auto' ? config.prProvider : this.prProvider
     const prArgs = {
       targetRef: m.ref,
@@ -2418,8 +2426,8 @@ export class Coordinator {
       await serial(run, () => {
         run.delivering = null
         run.deliveryPromise = null
-        if (outcome && !run.closed && !run.haltError && run.db.meta()?.tipSha === m.tipSha) {
-          run.db.recordDelivery(outcome.status, outcome.message, outcome.details, automatic)
+        if (outcome && !run.closed && !run.haltError && run.db.candidateKey() === key) {
+          run.db.recordDelivery(outcome.status, outcome.message, { ...outcome.details, key }, automatic)
           if (automatic) this._drainOutbox(run)
         }
       })

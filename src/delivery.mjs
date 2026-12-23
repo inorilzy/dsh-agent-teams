@@ -142,7 +142,7 @@ export async function createDraftPr(
 
   if (provider === 'github') {
     try {
-      await git.pushBranch(repo, { remote, ref: targetRef })
+      await git.pushBranch(repo, { remote, ref: targetRef, expectedSha: tipSha })
     } catch (err) {
       return { ok: false, provider, error: '推送集成分支失败：' + errorText(err) }
     }
@@ -194,7 +194,7 @@ export async function createDraftPr(
     'merge_request.description=' + sanitizePushOptionValue(singleLineDescription, 400),
   ]
   try {
-    const out = await git.pushBranch(repo, { remote, ref: targetRef, pushOptions })
+    const out = await git.pushBranch(repo, { remote, ref: targetRef, expectedSha: tipSha, pushOptions })
     const parsed = parseGitLabMrOutput((out.stderr ?? '') + '\n' + (out.stdout ?? ''))
     return {
       ok: true,

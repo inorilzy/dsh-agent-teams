@@ -972,14 +972,15 @@ export function readDeliveryState(db, tipSha) {
   const row = db
     .prepare(
       `SELECT type, message, details, createdAt FROM events
-       WHERE type IN ('delivery_merged','delivery_pr_created','delivery_failed','delivery_skipped')
+       WHERE type IN ('delivery_merged','delivery_pr_created','delivery_failed','delivery_skipped','tickets_appended')
        ORDER BY rowid DESC LIMIT 1`,
     )
     .get()
-  if (!row) return null
+  // Appends also invalidate older, unkeyed receipts at the same SHA.
+  if (!row || row.type === 'tickets_appended') return null
   let details
   try { details = JSON.parse(row.details) ?? {} } catch { return null }
-  if (details.tipSha !== tipSha) return null
+  if (details.tipSha !== tipSha || (details.key && details.key !== candidateKey(db))) return null
   const status = row.type.slice('delivery_'.length)
   return {
     status,

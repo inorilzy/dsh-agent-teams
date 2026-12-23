@@ -971,11 +971,11 @@ export async function remoteDefaultBranch(repo, remote = 'origin') {
  * (e.g. GitLab merge_request.* options). Returns both stdout and stderr so remote
  * banners (such as GitLab MR links) can be parsed.
  */
-export async function pushBranch(repo, { remote = 'origin', ref, pushOptions = [] }) {
+export async function pushBranch(repo, { remote = 'origin', ref, expectedSha, pushOptions = [] }) {
   verify(typeof remote === 'string' && remoteNamePattern.test(remote), 'Invalid Git remote name: ' + remote)
   await checkedRef(repo, ref, targetPattern)
   verify(Array.isArray(pushOptions), 'pushOptions must be an array')
-  const args = ['push', '-u']
+  const args = ['push']
   for (const opt of pushOptions) {
     verify(
       typeof opt === 'string' && opt.length > 0 && !/[\r\n\0]/.test(opt),
@@ -983,7 +983,7 @@ export async function pushBranch(repo, { remote = 'origin', ref, pushOptions = [
     )
     args.push('--push-option=' + opt)
   }
-  args.push('--', remote, ref + ':' + ref)
+  args.push('--', remote, oid(expectedSha) + ':' + ref)
   return runGitOutput(repo, args)
 }
 
