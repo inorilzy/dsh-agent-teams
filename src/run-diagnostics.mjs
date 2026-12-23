@@ -18,6 +18,52 @@ function depSatisfied(ticket, depId, byId, supersessions) {
 }
 
 /**
+ * Whether `depId` has an effective supersession matching the ledger contract:
+ * `supersessions` must carry a replacement record (never a bare Set), the
+ * cancelled target must be non-final and unlanded, and its replacement row must
+ * exist, be integrated and non-final, cover target checks when present, and
+ * match `replacementSha` when recorded.
+ */
+export function isEffectiveSupersession(depId, byId, supersessions) {
+  if (!supersessions || typeof supersessions !== 'object' || supersessions instanceof Set) return false
+  let entry
+  if (supersessions instanceof Map) {
+    if (!supersessions.has(depId)) return false
+    entry = supersessions.get(depId)
+  } else {
+    if (!Object.hasOwn(supersessions, depId)) return false
+    entry = supersessions[depId]
+  }
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false
+  const replacementId = entry.replacementId
+  if (typeof replacementId !== 'string' || !replacementId || replacementId === depId) return false
+  const dep = byId?.get(depId)
+  if (!dep || dep.status !== 'CANCELLED' || dep.finalVerifier || dep.landedSha) return false
+  if (dep.attempt !== undefined && (!Number.isInteger(dep.attempt) || dep.attempt < 1)) return false
+  if (entry.attempt !== undefined && dep.attempt !== entry.attempt) return false
+  const replacement = byId.get(replacementId)
+  if (!replacement || replacement.status !== 'INTEGRATED' || replacement.finalVerifier) return false
+  if (Object.hasOwn(entry, 'replacementSha') &&
+      (typeof entry.replacementSha !== 'string' || !entry.replacementSha || replacement.landedSha !== entry.replacementSha)) {
+    return false
+  }
+  if (Array.isArray(dep.verify) && dep.verify.length &&
+      (!Array.isArray(replacement.verify) || !dep.verify.every((name) => replacement.verify.includes(name)))) {
+    return false
+  }
+  return true
+}
+
+/**
+ * Whether a single ticket's dependency `depId` is satisfied by integration or
+ * (for `finalVerifier` only) by an effective supersession.
+ */
+export function isDependencySatisfied(ticket, depId, byId, supersessions) {
+  return byId?.get(depId)?.status === 'INTEGRATED'
+    || (Boolean(ticket?.finalVerifier) && isEffectiveSupersession(depId, byId, supersessions))
+}
+
+/**
  * Classify why a single PENDING (or queued SUBMITTED) ticket is waiting.
  * Cold/unattached reads omit `ctx.concurrency` and never fabricate live occupancy.
  */
@@ -43,7 +89,7 @@ export function classifyTicketWait(ticket, ctx = {}) {
     const byId = ctx.byId instanceof Map
       ? ctx.byId
       : new Map((ctx.rows ?? ctx.tickets ?? []).map((r) => [r.id, r]))
-    const done = deps.filter((id) => depSatisfied(ticket, id, byId, ctx.supersessions)).length
+    const done = deps.filter((id) => isDependencySatisfied(ticket, id, byId, ctx.supersessions)).length
     if (done < deps.length) return { kind: 'dependencies', done, total: deps.length }
   }
   if (ctx.budgetBlocked) return { kind: 'budget' }

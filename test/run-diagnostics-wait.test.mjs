@@ -182,18 +182,20 @@ test('diagnoseRun distinguishes host-capacity from retry-cooldown and enriches w
 
 test('classifyTicketWait lets finalVerifier with all superseded deps fall through past dependencies', () => {
   const rows = [
-    { id: 'A', status: 'CANCELLED', dependsOn: [] },
-    { id: 'B', status: 'CANCELLED', dependsOn: [] },
+    { id: 'A', status: 'CANCELLED', attempt: 1, dependsOn: [] },
+    { id: 'B', status: 'CANCELLED', attempt: 1, dependsOn: [] },
+    { id: 'R1', status: 'INTEGRATED', attempt: 1, landedSha: '1'.repeat(40), dependsOn: [] },
+    { id: 'R2', status: 'INTEGRATED', attempt: 1, landedSha: '2'.repeat(40), dependsOn: [] },
     { id: 'V', status: 'PENDING', dependsOn: ['A', 'B'], agent: 'verifier', finalVerifier: true },
   ]
   const supersessions = {
-    A: { replacementId: 'R1' },
-    B: { replacementId: 'R2' },
+    A: { replacementId: 'R1', replacementSha: '1'.repeat(40) },
+    B: { replacementId: 'R2', replacementSha: '2'.repeat(40) },
   }
 
-  assert.equal(classifyTicketWait(rows[2], { mode: 'active', rows, now, supersessions }), null)
+  assert.equal(classifyTicketWait(rows[4], { mode: 'active', rows, now, supersessions }), null)
   assert.deepEqual(
-    classifyTicketWait(rows[2], {
+    classifyTicketWait(rows[4], {
       mode: 'active',
       rows,
       now,
@@ -211,7 +213,7 @@ test('classifyTicketWait lets finalVerifier with all superseded deps fall throug
     { kind: 'role-capacity', agent: 'verifier', active: 1, limit: 1 },
   )
   assert.deepEqual(
-    classifyTicketWait(rows[2], { mode: 'active', rows, now, supersessions, budgetBlocked: true }),
+    classifyTicketWait(rows[4], { mode: 'active', rows, now, supersessions, budgetBlocked: true }),
     { kind: 'budget' },
   )
 })
@@ -219,42 +221,48 @@ test('classifyTicketWait lets finalVerifier with all superseded deps fall throug
 test('classifyTicketWait counts integrated, superseded, and pending deps accurately on finalVerifier', () => {
   const rows = [
     { id: 'A', status: 'INTEGRATED', dependsOn: [] },
-    { id: 'B', status: 'CANCELLED', dependsOn: [] },
+    { id: 'B', status: 'CANCELLED', attempt: 1, dependsOn: [] },
     { id: 'C', status: 'PENDING', dependsOn: [] },
+    { id: 'R1', status: 'INTEGRATED', attempt: 1, landedSha: '1'.repeat(40), dependsOn: [] },
     { id: 'V2', status: 'PENDING', dependsOn: ['B', 'C'], agent: 'verifier', finalVerifier: true },
     { id: 'V3', status: 'PENDING', dependsOn: ['A', 'B', 'C'], agent: 'verifier', finalVerifier: true },
     { id: 'VDone', status: 'PENDING', dependsOn: ['A', 'B'], agent: 'verifier', finalVerifier: true },
   ]
-  const supersessions = new Map([['B', { replacementId: 'R1' }]])
+  const supersessions = new Map([['B', { replacementId: 'R1', replacementSha: '1'.repeat(40) }]])
 
-  assert.deepEqual(classifyTicketWait(rows[3], { mode: 'active', rows, now, supersessions }), {
+  assert.deepEqual(classifyTicketWait(rows[4], { mode: 'active', rows, now, supersessions }), {
     kind: 'dependencies',
     done: 1,
     total: 2,
   })
-  assert.deepEqual(classifyTicketWait(rows[4], { mode: 'active', rows, now, supersessions }), {
+  assert.deepEqual(classifyTicketWait(rows[5], { mode: 'active', rows, now, supersessions }), {
     kind: 'dependencies',
     done: 2,
     total: 3,
   })
-  assert.equal(classifyTicketWait(rows[5], { mode: 'active', rows, now, supersessions }), null)
+  assert.equal(classifyTicketWait(rows[6], { mode: 'active', rows, now, supersessions }), null)
 })
 
-test('classifyTicketWait accepts Map, Set, and plain-object supersessions', () => {
+test('classifyTicketWait accepts Map and plain-object supersessions and rejects bare Set', () => {
   const rows = [
-    { id: 'A', status: 'CANCELLED', dependsOn: [] },
+    { id: 'A', status: 'CANCELLED', attempt: 1, dependsOn: [] },
+    { id: 'R1', status: 'INTEGRATED', attempt: 1, landedSha: '1'.repeat(40), dependsOn: [] },
     { id: 'V', status: 'PENDING', dependsOn: ['A'], agent: 'verifier', finalVerifier: true },
   ]
 
-  assert.equal(classifyTicketWait(rows[1], { mode: 'active', rows, now, supersessions: new Map([['A', { replacementId: 'R1' }]]) }), null)
-  assert.equal(classifyTicketWait(rows[1], { mode: 'active', rows, now, supersessions: new Set(['A']) }), null)
-  assert.equal(classifyTicketWait(rows[1], { mode: 'active', rows, now, supersessions: { A: { replacementId: 'R1' } } }), null)
-  assert.deepEqual(classifyTicketWait(rows[1], { mode: 'active', rows, now, supersessions: null }), {
+  assert.equal(classifyTicketWait(rows[2], { mode: 'active', rows, now, supersessions: new Map([['A', { replacementId: 'R1', replacementSha: '1'.repeat(40) }]]) }), null)
+  assert.equal(classifyTicketWait(rows[2], { mode: 'active', rows, now, supersessions: { A: { replacementId: 'R1', replacementSha: '1'.repeat(40) } } }), null)
+  assert.deepEqual(classifyTicketWait(rows[2], { mode: 'active', rows, now, supersessions: new Set(['A']) }), {
     kind: 'dependencies',
     done: 0,
     total: 1,
   })
-  assert.deepEqual(classifyTicketWait(rows[1], { mode: 'active', rows, now }), {
+  assert.deepEqual(classifyTicketWait(rows[2], { mode: 'active', rows, now, supersessions: null }), {
+    kind: 'dependencies',
+    done: 0,
+    total: 1,
+  })
+  assert.deepEqual(classifyTicketWait(rows[2], { mode: 'active', rows, now }), {
     kind: 'dependencies',
     done: 0,
     total: 1,
