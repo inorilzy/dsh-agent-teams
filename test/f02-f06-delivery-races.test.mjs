@@ -23,7 +23,7 @@ async function fixture(t, deliverer, onCompleteDelivery = 'manual') {
     spec_id: 'race', finalVerification: { mode: 'skip', reason: 'unit test' },
     tickets: [{ id: 'A', title: 'First', prompt: 'write', files: ['A'] }],
   }
-  const coordinator = new Coordinator({
+  const open = () => new Coordinator({
     requireApproval: false, autoCleanup: false, notify: async () => true, deliverer, onCompleteDelivery,
     launch: async ({ cwd, childId, runId, ticketId, attempt }) => ({
       childId,
@@ -38,6 +38,7 @@ async function fixture(t, deliverer, onCompleteDelivery = 'manual') {
       dispose: async () => {},
     }),
   })
+  let coordinator = open()
   t.after(async () => {
     await coordinator.close()
     await rm(cwd, { recursive: true, force: true })
@@ -56,6 +57,11 @@ async function fixture(t, deliverer, onCompleteDelivery = 'manual') {
     add: ticket => coordinator.add({ ...query, tickets: [ticket] }),
     deliver: action => coordinator.deliver(file, action, { tipSha: tip }),
     status: () => coordinator.status(query), replay: () => coordinator.start({ ...query, manifest }),
+    async reopen() {
+      await coordinator.close()
+      coordinator = open()
+      return coordinator.status(query)
+    },
   }
 }
 
@@ -124,6 +130,27 @@ test('status and replay between branch deletion and receipt preserve the merge e
   await assert.rejects(f.add(review), /already been merged/)
   await runGit(f.cwd, 'branch', 'integration/race', 'HEAD^')
   assert.equal((await f.status()).halted, true)
+})
+
+test('a PR request after fast-forward preserves the merge and blocks append across reopen', async t => {
+  let calls = 0
+  const f = await fixture(t, { mergeFastForward, async createDraftPr() {
+    calls++
+    throw new Error('unexpected PR after merge')
+  } })
+  const { delivery } = await f.deliver('merge-ff')
+  assert.equal(delivery.status, 'merged')
+  assert.equal(delivery.branchDeleted, true)
+  for (const read of [f.status, f.reopen]) {
+    const snapshot = await read()
+    assert.equal(snapshot.halted, false)
+    assert.deepEqual(snapshot.delivery, delivery)
+    assert.deepEqual((await f.deliver('pr')).delivery, delivery)
+    assert.equal(calls, 0)
+    for (const ticket of [review, code]) await assert.rejects(f.add(ticket), /already been merged/)
+    assert.deepEqual((await f.deliver('merge-ff')).delivery, delivery)
+    assert.equal(f.events().filter(e => e.type === 'delivery_merged').length, 1)
+  }
 })
 
 test('a pending fast-forward does not excuse deletion before the target advances', async t => {

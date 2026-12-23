@@ -2255,7 +2255,7 @@ export class Coordinator {
       }
       throw new Error('当前集成分支与基线提交相同，没有需要合并或创建 PR 的新提交')
     }
-    if (action === 'merge-ff' && run.db.deliveryState(m.tipSha)?.status === 'merged') {
+    if (run.db.deliveryState(m.tipSha)?.status === 'merged') {
       return null
     }
     const baseRef = await deliveryRef(m)
