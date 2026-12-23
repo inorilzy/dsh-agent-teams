@@ -38,11 +38,15 @@ export function estimate(each, prices) {
   return micros <= BigInt(Number.MAX_SAFE_INTEGER) ? { micros: Number(micros), priceVersion: prices.version } : null
 }
 
+export function validCostMicros(cost) {
+  return cost !== null && typeof cost === 'object' && count(cost.micros) ? cost.micros : null
+}
+
 export function usageSummary(rows) {
   if (!rows.length) return { state: 'unknown', requests: 0, missingUsage: 0, unpriced: 0, pricedMicros: null }
-  const missingUsage = rows.filter(r => r.usage === null).length
-  const priced = rows.filter(r => r.cost !== null)
-  const subtotal = priced.reduce((n, r) => n + r.cost.micros, 0)
+  const missingUsage = rows.filter(r => r?.usage == null).length
+  const priced = rows.map(r => validCostMicros(r?.cost)).filter(m => m !== null)
+  const subtotal = priced.reduce((n, m) => n + m, 0)
   return { state: missingUsage === rows.length ? 'unknown' : missingUsage ? 'partial' : 'reported',
     requests: rows.length, missingUsage, unpriced: rows.length - priced.length,
     pricedMicros: priced.length && Number.isSafeInteger(subtotal) ? subtotal : null }
