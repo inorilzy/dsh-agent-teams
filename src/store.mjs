@@ -11,7 +11,7 @@ import { TicketMailbox } from './mailbox.mjs'
 import { normalizeSpecSnapshot } from './spec-snapshot.mjs'
 import { artifactId, artifactRunLimit } from './artifacts.mjs'
 import { normalizeContextInputs } from './context-inputs.mjs'
-import { estimate, normalizePrices, normalizeUsage, usageSummary } from './usage-ledger.mjs'
+import { estimate, normalizePrices, normalizeUsage, usageSummary, validCostMicros } from './usage-ledger.mjs'
 import {
   candidateKey, finalCriteria, parseVerifierReceipt, readFinalChecks, readFinalVerification,
 } from './final-verification.mjs'
@@ -2016,9 +2016,9 @@ export class RunStore {
     const usage = new Map()
     for (const row of this.#db.prepare('SELECT lease,observation FROM worker_usage').all()) {
       const entry = usage.get(row.lease) ?? { observed: 0, unknown: 0 }
-      const cost = JSON.parse(row.observation).cost
-      if (cost === null) entry.unknown++
-      else entry.observed += cost.micros
+      const micros = validCostMicros(JSON.parse(row.observation)?.cost)
+      if (micros === null) entry.unknown++
+      else entry.observed += micros
       usage.set(row.lease, entry)
     }
     const reservations = this.#db.prepare('SELECT * FROM budget_reservations ORDER BY rowid').all().map(r => ({
@@ -2047,7 +2047,7 @@ export class RunStore {
       if (t.attempt === attempt && t.status === 'RUNNING')
         throw new Error('Cannot settle a running attempt')
       const observed = this.#db.prepare('SELECT observation FROM worker_usage WHERE lease=?').all(r.lease)
-        .reduce((n, row) => n + (JSON.parse(row.observation).cost?.micros ?? 0), 0)
+        .reduce((n, row) => n + (validCostMicros(JSON.parse(row.observation)?.cost) ?? 0), 0)
       if (actualMicros < observed) throw new Error('Settlement cannot be below observed priced usage')
       if (r.actual !== null) {
         if (r.actual !== actualMicros || r.reason !== reason.trim()) throw new Error('Reservation already settled')
