@@ -103,14 +103,6 @@ export async function mergeFastForward(repo, { targetRef, baseRef, tipSha, delet
   })
 }
 
-async function resolvePrTargetBranch(repo, baseRef, remote) {
-  const localRef = await git.resolveBaseBranchRef(repo, baseRef)
-  if (localRef) return localRef.replace(/^refs\/heads\//, '')
-  const fallback = await git.remoteDefaultBranch(repo, remote)
-  if (fallback) return fallback
-  return 'main'
-}
-
 /**
  * Push the integration branch and create a Draft PR (GitHub via `gh`) or
  * Draft MR (GitLab via pure `git push --push-option=...`, no extra CLI needed).
@@ -142,7 +134,9 @@ export async function createDraftPr(
     }
   }
   const provider = detectPrProvider(url, prProvider)
-  const targetBranch = await resolvePrTargetBranch(repo, baseRef, remote)
+  const localRef = await git.resolveBaseBranchRef(repo, baseRef)
+  if (!localRef) return { ok: false, error: '无法确定目标本地分支，无法创建 Draft PR / MR' }
+  const targetBranch = localRef.replace(/^refs\/heads\//, '')
   const branch = targetRef.replace(/^refs\/heads\//, '')
   const { title, body, singleLineDescription } = buildPrMeta({ runId, specId, tipSha, baseRef: targetBranch, tickets })
 
