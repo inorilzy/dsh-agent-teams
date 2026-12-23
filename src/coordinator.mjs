@@ -4309,7 +4309,9 @@ export class Coordinator {
       })
       return
     }
-    const products = tickets.filter(t => !t.finalVerifier && t.status === 'INTEGRATED')
+    // Report-only completions record the reviewed SHA as both source and landing.
+    const products = tickets.filter(t => !t.finalVerifier && t.status === 'INTEGRATED' &&
+      !isReadOnlyTicket(t) && t.sourceSha && t.sourceSha !== t.landedSha)
     const owned = new Set(products.flatMap(t => t.verify))
     // A command declared only by a verifier has no first owning merge.
     // An empty midpoint is not evidence that the last merge caused it.
@@ -4327,7 +4329,9 @@ export class Coordinator {
       this._drainOutbox(run)
     })
     if (!live()) return
-    const culprit = unassigned.length ? null : await this._bisect(run, job, tip, failed, products)
+    const { culprit, reason } = unassigned.length
+      ? { reason: 'no implementation ticket owns these final checks: ' + unassigned.join(', ') }
+      : await this._bisect(run, job, tip, failed, products)
     await serial(run, async () => {
       if (!await current()) return
       const tails = failed.map((id) => id + ':\n' + output[id]).join('\n\n').slice(-3000)
@@ -4335,11 +4339,7 @@ export class Coordinator {
       const used = run.db.finalRepairs()
       const details = { tipSha: tip, failed, culprit: culprit?.id ?? null, culpritSha: culprit?.landedSha ?? null }
       if (!culprit || used >= limit) {
-        const why = unassigned.length
-          ? 'no implementation ticket owns these final checks: ' + unassigned.join(', ')
-          : !culprit
-          ? 'no integrated merge could be blamed (the failure may be flaky or need several tickets together)'
-          : 'the run already appended ' + used + ' automatic fix tickets (maxFinalRepairs ' + limit + ')'
+        const why = reason ?? 'the run already appended ' + used + ' automatic fix tickets (maxFinalRepairs ' + limit + ')'
         run.db.recordFinal('final_verify_failed', 'Final checks failed at ' + tip + '; ' + why, { ...details, repair: null })
         this._hold(
           run,
@@ -4382,30 +4382,36 @@ export class Coordinator {
     })
   }
 
-  /**
-   * The ticket whose merge first fails, or null. Assumes failure is monotonic
-   * along the first-parent merges: the base passes and tip fails. At merge Mi
-   * only the failed IDs that tickets landed up to Mi use are run; none means pass.
-   */
+  // Each failed check must transition from passing to failing at the same merge.
+  // As in train bisection, assume monotonic failure along the first-parent chain.
   async _bisect(run, job, tip, failed, tickets) {
     const m = run.db.meta()
     const merges = await git.firstParentCommits(m.repo, m.baseSha, tip)
-    const bySha = new Map(tickets.map((t) => [t.landedSha, t]))
-    let lo = -1,
-      hi = merges.length - 1
-    for (let step = 1; hi - lo > 1; step++) {
-      const mid = Math.floor((lo + hi) / 2)
-      const landed = merges.slice(0, mid + 1).map((sha) => bySha.get(sha)).filter(Boolean)
-      const used = new Set(landed.flatMap((t) => t.verify))
-      const ids = failed.filter((id) => used.has(id))
-      const ok = ids.length
-        ? !(await this._probeChecks(run, job, merges[mid], ids, 'bisect', { step, failed: [...failed] })).failed.length
-        : true
-      run.db.recordFinal('bisect_step', merges[mid] + (ok ? ' passes' : ' fails'), { sha: merges[mid], ok, checks: ids })
-      if (ok) lo = mid
-      else hi = mid
+    const byId = new Map(tickets.map(t => [t.id, t]))
+    const landed = run.db.events().filter(e => e.type === 'integrated' && byId.has(e.ticketId))
+    if (!merges.length || merges.length !== tickets.length || landed.length !== merges.length ||
+        landed.some((e, i) => e.details?.landedSha !== merges[i] || byId.get(e.ticketId).landedSha !== merges[i])) {
+      return { reason: 'integration records do not uniquely match the first-parent merge history' }
     }
-    return bySha.get(merges[hi]) ?? null
+    let step = 0, culprit
+    for (const id of failed) {
+      const passes = async sha => {
+        const result = await this._probeChecks(run, job, sha, [id], 'bisect', { step: ++step, failed: [...failed] })
+        const ok = !result.failed.length
+        run.db.recordFinal('bisect_step', sha + (ok ? ' passes' : ' fails'), { sha, ok, checks: [id] })
+        return ok
+      }
+      if (!await passes(m.baseSha)) return { reason: 'base ' + m.baseSha + ' already fails ' + id }
+      let lo = -1, hi = merges.length - 1
+      while (hi - lo > 1) {
+        const mid = Math.floor((lo + hi) / 2)
+        if (await passes(merges[mid])) lo = mid
+        else hi = mid
+      }
+      if (culprit && culprit.landedSha !== merges[hi]) return { reason: 'failed checks point to different integration merges' }
+      culprit = byId.get(landed[hi].ticketId)
+    }
+    return { culprit }
   }
 
   close() {

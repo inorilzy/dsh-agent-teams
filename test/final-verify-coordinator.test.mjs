@@ -658,7 +658,7 @@ test('a repair ticket changes the final candidate before any detached verifier i
       return receipt(job)
     }),
   })
-  const co = coordinator({ smoke: check("process.exitCode=require('fs').existsSync('fix-A-1.txt')?0:1") })
+  const co = coordinator({ smoke: check("const fs=require('fs');if(fs.existsSync('A.txt')&&!fs.existsSync('fix-A-1.txt'))process.exit(1)") })
   await co.start({ ...q, manifest: plan([work('A', { verify: ['fast', 'smoke'] })]) })
   const done = await completed(co, q)
   assert.deepEqual(jobs.map(job => job.baseSha), [done.verifiedSha])
