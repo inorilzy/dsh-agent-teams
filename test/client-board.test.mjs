@@ -2218,7 +2218,7 @@ test('checked members get a header bulk model picker; a member row changes only 
   const host = loadHost([
     ...seeds, new Set(['implementer', 'docs']), 'T', null, null, selected.revision,
     selected.tickets.map((t) => t.id),
-    new Set(['implementer', 'docs']), new Map(), '', [], // collapsedMembers, ticketRoutes, effortNotice, clones
+    new Set(['implementer', 'docs']), new Map(), '', [], null, null, // collapsedMembers, ticketRoutes, effortNotice, clones, deliveryModeOverride, cloneError
     true, ' acme FAST-1 ', false, '', false, '', false, '', true, 'Ｄｅｅｐ 2',
   ])
   const pane = host.renderSlot('sidebar.right.pane.tab', { sessionId: 'session-captain' })

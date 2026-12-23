@@ -978,7 +978,9 @@ window.__ModuleLoader__.load({
         const [provider, model] = value ? JSON.parse(value) : ['', '']
         if (preserveEffort && a.provider === provider && a.model === model) return
         const nextEfforts = providers.find((p) => p.id === provider)?.models.find((m) => m.id === model)?.efforts ?? []
-        const reasoningEffort = preserveEffort && nextEfforts.some((e) => e.id === a.reasoningEffort) ? a.reasoningEffort : ''
+        // An empty catalog says nothing about what the model supports, so keep the saved effort.
+        const keepEffort = providers.length ? preserveEffort && nextEfforts.some((e) => e.id === a.reasoningEffort) : Boolean(model)
+        const reasoningEffort = keepEffort ? a.reasoningEffort : ''
         Object.assign(a, { provider, model, reasoningEffort })
       })
       const modelSelect = searchable ? h(SearchableModelSelect, {
@@ -2201,16 +2203,17 @@ window.__ModuleLoader__.load({
 
     const safeHttpUrl = (value) => typeof value === 'string' && /^https?:\/\/\S+$/i.test(value) ? value : null
 
+    // Same wording as the coordinator's prKindLabel; ledgers without a draft flag only ever created drafts.
+    const deliveryKind = (d) => (d.draft === false ? '' : 'Draft ') + (d.provider === 'gitlab' ? 'MR' : 'PR')
+    const deliveryNumber = (d) => d.number ? (d.provider === 'gitlab' ? ' !' : ' #') + d.number : ''
+
     function deliveryBadgeLabel(run) {
       if (!run?.complete || isSafetyHalted(run) || run.deliveryUnconfirmed) return null
       if (run.delivering || run.deliveryPending) return '交付中'
       const d = run.delivery
       if (d?.status === 'merged') return '已合并'
-      if (d?.status === 'pr_created') {
-        const tag = d.provider === 'gitlab' ? 'Draft MR' : 'Draft PR'
-        return d.number ? tag + (d.provider === 'gitlab' ? ' !' : ' #') + d.number : tag
-      }
-      if (d?.status === 'failed') return '交付失败'
+      if (d?.status === 'pr_created') return deliveryKind(d) + deliveryNumber(d)
+      if (d?.status === 'failed') return d.reason === 'mr_unconfirmed' ? 'MR 待核对' : '交付失败'
       if (d?.status === 'skipped' || run.hasChanges === false) return '无需合并'
       return '待合并'
     }
@@ -2226,6 +2229,8 @@ window.__ModuleLoader__.load({
       const validSha = typeof run.verifiedSha === 'string' && /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(run.verifiedSha)
       const noChanges = run.hasChanges === false || d?.status === 'skipped'
       const prUrl = safeHttpUrl(d?.url)
+      const unconfirmed = d?.status === 'failed' && d.reason === 'mr_unconfirmed'
+      const manual = d?.automatic === false
 
       async function trigger(action) {
         if (inFlight.current || !validSha) return
@@ -2263,13 +2268,16 @@ window.__ModuleLoader__.load({
         : d?.status === 'merged'
           ? '已快进合并到 ' + (d.targetBranch || baseRef) + (d.branchDeleted ? '（已清理集成分支）' : '')
           : d?.status === 'pr_created'
-            ? (d.provider === 'gitlab' ? '已创建 GitLab Draft MR' : '已创建 GitHub Draft PR') +
-              (d.number ? (d.provider === 'gitlab' ? ' !' : ' #') + d.number : '')
-            : d?.status === 'failed'
-              ? '自动交付失败'
-              : noChanges
-                ? '无代码提交，无需合并或创建 PR'
-                : '尚未合并到 ' + baseRef
+            ? (d.reused ? '已推送并复用现有 ' : '已创建 ') + (d.provider === 'gitlab' ? 'GitLab ' : 'GitHub ') +
+              deliveryKind(d) + deliveryNumber(d)
+            : unconfirmed
+              ? (d.upToDate ? '远端分支已是最新，本次没有新提交可推送' : '集成分支已推送成功') +
+                '，但未确认创建 GitLab MR，请人工核对是否已存在 MR，避免重复创建'
+              : d?.status === 'failed'
+                ? (manual ? '交付失败' : '自动交付失败')
+                : noChanges
+                  ? '无代码提交，无需合并或创建 PR'
+                  : '尚未合并到 ' + baseRef
       const canAct = run.attached !== false && validSha && !noChanges && d?.status !== 'merged'
       const disabled = Boolean(busy) || activeDelivering
 
@@ -2286,14 +2294,17 @@ window.__ModuleLoader__.load({
         d?.status === 'merged' && d.branchDeleteSkippedReason &&
           h('p', { className: 'dtd-hint' }, d.branchDeleteSkippedReason),
         d?.status === 'pr_created' && d.fallbackFrom === 'merge-ff' && d.fallbackReason &&
-          h('p', { className: 'dtd-hint', 'data-dag-delivery-fallback': '' }, '快进合并未成功，已自动降级为 Draft PR / MR：' + d.fallbackReason),
+          h('p', { className: 'dtd-hint', 'data-dag-delivery-fallback': '' }, '快进合并未成功，' + (manual ? '已改为' : '已自动降级为') +
+            (d.reused ? '复用现有 ' : ' ') + deliveryKind(d) + '：' + d.fallbackReason),
         prUrl &&
           h('a', { className: 'dtd-delivery-link', href: prUrl, target: '_blank', rel: 'noreferrer', 'data-dag-pr-url': '' }, prUrl),
         d?.status === 'failed' &&
           h(
             'p',
             { className: 'dtd-alert', role: 'alert', 'data-dag-delivery-error': '' },
-            (d.error || '交付失败') + (d.fallbackError ? '；降级创建 Draft PR / MR 也失败：' + d.fallbackError : ''),
+            (d.error || '交付失败') + (d.fallbackError
+              ? '；' + (manual ? '' : '降级') + (unconfirmed ? '已推送分支，但未确认创建 GitLab MR：' : '创建 Draft PR / MR 也失败：') + d.fallbackError
+              : ''),
           ),
         canAct && !d &&
           h('code', { style: { display: 'block' } }, 'git merge --ff-only ' + run.verifiedSha),
@@ -2307,7 +2318,8 @@ window.__ModuleLoader__.load({
               { className: 'dtd-primary', disabled, 'data-dag-deliver-merge': '' },
             ),
             button(
-              busy === 'deliver_pr' ? '创建中…' : d?.status === 'pr_created' ? '重新推送 Draft PR / MR' : '创建 Draft PR / MR',
+              busy === 'deliver_pr' ? '创建中…' : d?.status === 'pr_created' ? '重新推送 ' + deliveryKind(d)
+                : unconfirmed ? '核对后重试创建 Draft MR' : '创建 Draft PR / MR',
               () => trigger('deliver_pr'),
               { disabled, 'data-dag-deliver-pr': '' },
             ),
@@ -3325,8 +3337,9 @@ window.__ModuleLoader__.load({
 
     // A staged run waits for the user. Members are the presets that own tasks:
     // each member supplies defaults; work orders may override them independently. Approve starts dispatch; discard cancels the plan.
-    function PlanDeliveryBlock({ plannedMode, baseRef, disabled, onChange }) {
-      const [mode, setMode] = useState(plannedMode)
+    // PlanReview owns the choice; override is null while the plan's own mode applies.
+    function PlanDeliveryBlock({ plannedMode, override, prProvider, defaultPrProvider, baseRef, disabled, onChange }) {
+      const labelOf = (options, id) => options.find(([key]) => key === id)?.[1] ?? id
       return h(
         'section',
         { className: 'dtd-block dtd-plan-delivery', 'aria-label': '完成后交付', 'data-dag-plan-delivery': '' },
@@ -3335,12 +3348,9 @@ window.__ModuleLoader__.load({
           'select',
           {
             'aria-label': '本轮完成后交付方式',
-            value: mode,
+            value: override ?? plannedMode,
             disabled,
-            onChange: (e) => {
-              setMode(e.target.value)
-              onChange(e.target.value)
-            },
+            onChange: (e) => onChange(e.target.value),
           },
           ...deliveryModes.map(([id, label]) => h('option', { key: id, value: id }, label)),
         ),
@@ -3349,6 +3359,15 @@ window.__ModuleLoader__.load({
           { className: 'dtd-hint' },
           '目标基线：' + (baseRef || 'main') + '。可在本次启动前临时覆盖插件默认设置。',
         ),
+        override !== null &&
+          h('p', { className: 'dtd-hint', role: 'status', 'data-dag-delivery-override': '' },
+            '已修改，仅本次生效；计划原值：' + labelOf(deliveryModes, plannedMode)),
+        prProvider &&
+          h('p', { className: 'dtd-hint', 'data-dag-pr-provider': prProvider },
+            'PR / MR 平台：' + labelOf(prProviders, prProvider) +
+              (!defaultPrProvider ? ''
+                : prProvider === defaultPrProvider ? '，与插件默认一致'
+                  : '，由本计划指定，与插件默认不同（默认：' + labelOf(prProviders, defaultPrProvider) + '）')),
       )
     }
 
@@ -3380,7 +3399,10 @@ window.__ModuleLoader__.load({
       const plannedDeliveryMode = deliveryModes.some(([id]) => id === run.deliveryConfig?.mode)
         ? run.deliveryConfig.mode
         : 'manual'
-      const deliveryModeRef = useRef(null)
+      // The user's delivery choice; null keeps following the plan across refreshes.
+      const [deliveryModeOverride, setDeliveryModeOverride] = useState(null)
+      // Why the last "添加并行模型" was refused: { id, message }.
+      const [cloneError, setCloneError] = useState(null)
       const isMemberOpen = (id) => !(typeof collapsedMembers?.has === 'function' && collapsedMembers.has(id))
       const toggleMemberGroup = (id) => setCollapsedMembers((old) => {
         const next = new Set(typeof old?.has === 'function' ? old : [])
@@ -3521,18 +3543,49 @@ window.__ModuleLoader__.load({
           if (!taken.has(id.toLowerCase())) return id
         }
       }
-      const addClone = (t) => setClones((old) => {
-        const taken = new Set([...run.tickets, ...old].map((x) => x.id.toLowerCase()))
-        const id = nextCloneId(t.id, taken)
-        return [...old, { id, cloneOf: t.id, ...routeFields(ticketRoute(t).route) }]
-      })
+      // Approval copies each context input that names a source ticket once per
+      // clone; the host refuses a ticket that ends up with more than 32.
+      const maxContextInputs = 32
+      const withClone = (t, list) => {
+        for (const row of run.tickets) {
+          const inputs = row.contextInputs?.inputs ?? []
+          if (!inputs.some((input) => input.ticketId === t.id)) continue
+          const total = inputs.reduce((n, input) =>
+            n + 1 + list.filter((c) => c.cloneOf === input.ticketId).length + (input.ticketId === t.id ? 1 : 0), 0)
+          if (total > maxContextInputs)
+            throw new Error('再添加一个并行实例会让下游工单 ' + row.id + ' 的上下文输入达到 ' + total +
+              ' 项，超过上限 ' + maxContextInputs + ' 项。请先移除其他并行实例，或回到对话精简它的 context_inputs。')
+        }
+        const taken = new Set([...run.tickets, ...list].map((x) => x.id.toLowerCase()))
+        return [...list, { id: nextCloneId(t.id, taken), cloneOf: t.id, ...routeFields(ticketRoute(t).route) }]
+      }
+      const addClone = (t) => {
+        // Check here so a refusal is shown; a throw inside the updater would break the render.
+        try {
+          withClone(t, clones)
+        } catch (err) {
+          setCloneError({ id: t.id, message: err.message || '无法添加并行实例，请重试。' })
+          return
+        }
+        setCloneError(null)
+        setClones((old) => {
+          try {
+            return withClone(t, old)
+          } catch {
+            return old
+          }
+        })
+      }
       const changeClone = (id, fn) => setClones((old) => old.map((c) => {
         if (c.id !== id) return c
         const next = { ...c }
         fn(next)
         return next
       }))
-      const removeClone = (id) => setClones((old) => old.filter((c) => c.id !== id))
+      const removeClone = (id) => {
+        setCloneError(null)
+        setClones((old) => old.filter((c) => c.id !== id))
+      }
       // Siblings already fanned out by the manifest (models) share fanoutFrom.
       const fanouts = new Map()
       for (const t of run.tickets) if (t.fanoutFrom) fanouts.set(t.fanoutFrom, [...(fanouts.get(t.fanoutFrom) ?? []), t.id])
@@ -3550,7 +3603,8 @@ window.__ModuleLoader__.load({
         (owners && Object.keys(owners).length) ||
         (routes && Object.keys(routes).length) ||
         ticketRoutes.size > 0 ||
-        clones.length > 0,
+        clones.length > 0 ||
+        deliveryModeOverride !== null,
       )
       // A poll replaced the plan under review. Name the ticket difference when
       // it is cheap to compute; a change from preset or check edits has none.
@@ -3612,15 +3666,24 @@ window.__ModuleLoader__.load({
       }
       const bulkEffort = (reasoningEffort) => {
         setBulk((old) => ({ ...old, reasoningEffort, effortSet: true }))
+        // A checked member may run another model than the bulk pick; one that
+        // lacks this effort uses its model default instead.
+        const supports = (member, map) => {
+          const { provider, model } = resolveRoute(member, map)
+          return effortSupported(provider, model, reasoningEffort)
+        }
         setRoutes((old) => {
           const next = { ...(old ?? {}) }
           let touched = false
           for (const member of checkedMembers) {
-            next[member] = { ...(old?.[member] ?? {}), reasoningEffort }
+            next[member] = { ...(old?.[member] ?? {}), reasoningEffort: supports(member, old) ? reasoningEffort : '' }
             touched = true
           }
           return touched ? next : old
         })
+        const clamped = checkedMembers.filter((member) => !supports(member, routes))
+        setEffortNotice(clamped.length
+          ? clamped.map(nameOf).join('、') + '：当前模型不支持所选思考强度，已设为模型默认。' : '')
       }
       const inFlight = useRef(false)
       async function send(body) {
@@ -3684,8 +3747,7 @@ window.__ModuleLoader__.load({
           // polled one; the host refuses a different version with a 409 so
           // nothing unseen is started.
           revision: pinnedRevision,
-          ...(deliveryModeRef.current !== null &&
-            deliveryModeRef.current !== plannedDeliveryMode && { deliveryMode: deliveryModeRef.current }),
+          ...(deliveryModeOverride !== null && { deliveryMode: deliveryModeOverride }),
           // Each clone follows its source ticket and runs on its own model.
           choices: run.tickets.flatMap((t) => [
             { id: t.id, agent: currentOwners[t.id], ...ticketRoute(t).route },
@@ -3911,6 +3973,8 @@ window.__ModuleLoader__.load({
                     }),
                     incompatible && h('small', { className: 'dtd-hint' }, '当前模型不支持原思考强度，本次将使用模型默认。'),
                   ),
+                  cloneError?.id === t.id &&
+                    h('p', { className: 'dtd-alert', role: 'alert', 'data-dag-clone-error': t.id }, cloneError.message),
                   detailOpen && h('div', { className: 'dtd-ticket-files', 'data-dag-files': t.id },
                     h('div', { className: 'dtd-ticket-files-box' },
                       h('span', { className: 'dtd-hint' }, '预计修改文件：'),
@@ -3960,6 +4024,8 @@ window.__ModuleLoader__.load({
                   setBulk(null)
                   setEffortNotice('')
                   setClones([])
+                  setDeliveryModeOverride(null)
+                  setCloneError(null)
                 },
                 { disabled: busy },
               ),
@@ -4042,11 +4108,13 @@ window.__ModuleLoader__.load({
         ),
         h(PlanDeliveryBlock, {
           plannedMode: plannedDeliveryMode,
+          override: deliveryModeOverride,
+          prProvider: run.deliveryConfig?.prProvider,
+          defaultPrProvider: run.defaultPrProvider,
           baseRef: run.baseRef,
           disabled: busy,
-          onChange: (value) => {
-            deliveryModeRef.current = value
-          },
+          // Picking the planned mode again drops the override.
+          onChange: (value) => setDeliveryModeOverride(value === plannedDeliveryMode ? null : value),
         }),
         error && h('p', { className: 'dtd-alert', role: 'alert' }, error),
         h(
