@@ -2230,7 +2230,6 @@ test('checked members get a header bulk model picker; a member row changes only 
   assert.equal(field('选择 实现者').props.checked, true)
   assert.equal(field('选择 测试员').props.checked, false)
 
-  const impl = { provider: 'acme', model: 'deep-2', reasoningEffort: 'high' }
   const writer = { provider: 'acme', model: 'fast-1', reasoningEffort: '' }
   host.sets.length = 0
   const optionKeys = (within) => findAll(within, (n) => n.props['data-dag-model-option'] !== undefined)
@@ -2240,8 +2239,8 @@ test('checked members get a header bulk model picker; a member row changes only 
   assert.equal(memberOptions[0].props['data-dag-model-option'], JSON.stringify(['acme', 'deep-2']))
   memberOptions[0].props.onClick()
   let routes = nextRoutes()
-  assert.deepEqual(routes.docs, { provider: 'acme', model: 'deep-2', reasoningEffort: '' })
-  assert.deepEqual(routes.implementer, impl, 'a member row never changes another member')
+  assert.deepEqual(routes, { docs: { provider: 'acme', model: 'deep-2' } },
+    'a member row stores only its edited fields and never freezes other members')
 
   const bulk = field('批量修改模型')
   assert.equal(bulk.props['data-dag-model-value'], '__pick')
@@ -2253,9 +2252,10 @@ test('checked members get a header bulk model picker; a member row changes only 
   assert.equal(bulkOptions[0].props['data-dag-model-option'], JSON.stringify(['acme', 'fast-1']))
   bulkOptions[0].props.onClick()
   routes = nextRoutes()
-  assert.deepEqual(routes.implementer, writer)
-  assert.deepEqual(routes.docs, writer)
-  assert.deepEqual(routes['test-writer'], writer, 'unchecked members keep their own model')
+  assert.deepEqual(routes, {
+    implementer: writer,
+    docs: { provider: 'acme', model: 'fast-1' },
+  }, 'bulk edit updates only checked members and clears incompatible effort without freezing unchecked members')
   assert.equal(bulkOptions.some((n) => n.props['data-dag-model-option'] === '__pick'), false,
     'the placeholder is not a choice')
 
@@ -2265,7 +2265,8 @@ test('checked members get a header bulk model picker; a member row changes only 
   host.sets.length = 0
   owner.props.onChange({ target: { value: 'docs' } })
   const fns = host.sets.filter((v) => typeof v === 'function')
-  assert.equal(fns[1](null).T, 'docs', 'owner change writes the reassigned agent')
+  assert.deepEqual(JSON.parse(JSON.stringify(fns[1](null))), { T: 'docs' },
+    'owner change writes only the reassigned ticket')
   assert.equal(fns[2](new Set(['implementer', 'docs'])).has('docs'), false,
     'reassigning into a collapsed member expands that member so the moved ticket stays visible')
 
