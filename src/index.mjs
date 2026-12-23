@@ -694,8 +694,10 @@ export function apply(ctx, config = {}, { importer = importTickets, reporter = w
     const own = log.events.slice(log.inheritedEventCount)
     const at = own.findIndex((event) => event.type === 'subagent/descriptor')
     const label = at >= 0 ? own[at].data.label : ''
+    const afterDescriptor = own.slice(at + 1)
     const cwd =
-      own.slice(at + 1).find((event) => event.type === 'working-directory/change')?.data.cwd ??
+      afterDescriptor.find((event) => event.type === 'workspace-root/change' && event.data?.cwd)?.data.cwd ??
+      afterDescriptor.find((event) => event.type === 'working-directory/change' && event.data?.cwd)?.data.cwd ??
       agent.session.header.cwd
     const tagged = typeof label === 'string' && label.startsWith(childLabel)
     const parentId = agent.session.header.parentSession
