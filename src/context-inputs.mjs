@@ -56,7 +56,7 @@ export function selectExplicitContext(runId, row, upstreamRows, reports, artifac
         ...(saved.size !== undefined ? { size: saved.size } : {}),
       } : { ...origin, status: 'missing' }
     }
-    const reportArt = Array.isArray(artifacts)
+    const reportArt = selection.kind === 'report' && Array.isArray(artifacts)
       ? artifacts.find((a) =>
           a.ticketId === parent.id && a.name === 'report.md' &&
           a.attempt === parent.attempt && a.sourceSha === parent.sourceSha) ?? null
