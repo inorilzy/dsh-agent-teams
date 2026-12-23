@@ -449,7 +449,8 @@ export async function importTickets({ cwd, spec, repo, gh = runGh }) {
  * Report an integrated ticket on its GitHub issue: a comment naming the
  * integration branch and commit, then close when mode is "close".
  */
-export async function writeback({ cwd, source, mode, runId, ref, landedSha, gh = runGh }) {
+export async function writeback({ cwd, source, mode, runId, ref, landedSha, gh = runGhText }) {
+  if (mode !== 'comment' && mode !== 'close') return { status: 'skipped', reason: 'writeback is disabled' }
   if (source?.kind !== 'github') return { status: 'skipped', reason: 'not a GitHub ticket' }
   const target = source.repo + '#' + source.number
   const body =
