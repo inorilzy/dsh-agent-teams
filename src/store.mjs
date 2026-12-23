@@ -17,6 +17,7 @@ import {
 } from './final-verification.mjs'
 import { normalizeReviewGate, reviewCandidate } from './review-gate.mjs'
 import { DELIVERY_MODES, PR_PROVIDERS } from './delivery.mjs'
+import { effectiveSupersessions } from './run-diagnostics.mjs'
 
 export {
   AUTO_READ_ONLY_AGENT_KINDS,
@@ -74,9 +75,18 @@ export function allowsNoChangesCompletion(ticket) {
 
 // Only an explicit owner receipt resolves a cancelled leaf for completion.
 export function readSupersessions(db) {
-  return new Map(db.prepare(
+  const out = new Map()
+  for (const { ticketId, details } of db.prepare(
     "SELECT e.ticketId,e.details FROM events e JOIN tickets t ON t.id=e.ticketId AND t.attempt=e.attempt WHERE e.type='ticket_superseded' AND t.status='CANCELLED' ORDER BY e.rowid",
-  ).all().map(({ ticketId, details }) => [ticketId, JSON.parse(details)]))
+  ).all()) {
+    try {
+      out.set(ticketId, JSON.parse(details))
+    } catch {
+      // Fail closed on corrupted receipt JSON so it cannot satisfy completion or mask an invalid latest record.
+      out.set(ticketId, null)
+    }
+  }
+  return out
 }
 
 function sameDispatch(run, ticket, identity) {
@@ -448,7 +458,7 @@ function buildReadOnlyReportArtifact(detail) {
 
 function ticketProduces(ticket) {
   const list = ticket.produces ?? []
-  return allowsNoChangesCompletion(ticket) && !list.includes(READ_ONLY_REPORT_ARTIFACT)
+  return isReadOnlyTicket(ticket) && !list.includes(READ_ONLY_REPORT_ARTIFACT)
     ? [...list, READ_ONLY_REPORT_ARTIFACT]
     : list
 }
@@ -568,10 +578,11 @@ function normalizeTickets(list, checkRegistry, agentRegistry, { allowSupersedes 
       for (const [index, entry] of raw.models.entries()) {
         const entryField = origId + '.models[' + index + ']'
         record(entry, entryField)
+        const defaultSuffix = '-' + (index + 1)
         const siblingId =
           entry.id !== undefined
             ? safeTicketId(entry.id, entryField + '.id')
-            : safeTicketId(origId + '-' + (index + 1), entryField + '.id')
+            : safeTicketId(origId.slice(0, Math.max(1, 80 - defaultSuffix.length)) + defaultSuffix, entryField + '.id')
         registerFinalId(siblingId)
         const entryAgent = entry.agent !== undefined ? safeId(entry.agent, siblingId + '.agent') : parentAgent
         const baseSpec = entryAgent !== undefined ? agentSpec(agentRegistry, entryAgent) : null
@@ -703,7 +714,10 @@ function normalizeTickets(list, checkRegistry, agentRegistry, { allowSupersedes 
 }
 
 // Dependencies must name listed tickets without a cycle, and every consumed
-// artifact must come from a transitive dependency or an external input.
+// artifact must come from a dependency or an external input. User-declared
+// `produces` propagate transitively (runtime dag_artifact/evidence expose only
+// direct dependsOn); implicit `report.md` from read-only tickets is scoped to
+// direct dependsOn only, matching runtime access rules.
 function checkGraph(tickets, externalInputs) {
   const byId = new Map(tickets.map((t) => [t.id, t]))
   const downstream = new Map(tickets.map((t) => [t.id, []]))
@@ -721,20 +735,26 @@ function checkGraph(tickets, externalInputs) {
         throw new TypeError(ticket.id + ': artifact is not declared by the selected dependency: ' + input.name)
     }
   }
-  // A topological walk also carries the transitive set of declared artifacts.
+  // A topological walk carries the transitive set of explicitly declared
+  // artifacts; implicit read-only report.md is added only for direct dependents.
   const ready = tickets.filter((t) => !t.dependsOn.length).map((t) => t.id)
-  const availableAt = new Map()
+  const declaredAt = new Map()
   for (let index = 0; index < ready.length; index++) {
     const id = ready[index]
     const ticket = byId.get(id)
-    const available = new Set(externalInputs)
-    for (const dep of ticket.dependsOn) for (const artifact of availableAt.get(dep)) available.add(artifact)
+    const declared = new Set(externalInputs)
+    let hasDirectReadOnlyReport = false
+    for (const dep of ticket.dependsOn) {
+      for (const artifact of declaredAt.get(dep)) declared.add(artifact)
+      if (isReadOnlyTicket(byId.get(dep))) hasDirectReadOnlyReport = true
+    }
     for (const artifact of ticket.consumes ?? []) {
-      if (!available.has(artifact))
+      const available = declared.has(artifact) || (artifact === READ_ONLY_REPORT_ARTIFACT && hasDirectReadOnlyReport)
+      if (!available)
         throw new TypeError(id + ': no declared dependency or external input produces ' + artifact)
     }
-    for (const artifact of ticketProduces(ticket)) available.add(artifact)
-    availableAt.set(id, available)
+    for (const artifact of ticket.produces ?? []) declared.add(artifact)
+    declaredAt.set(id, declared)
     for (const next of downstream.get(id)) {
       const count = remaining.get(next) - 1
       remaining.set(next, count)
@@ -931,30 +951,82 @@ function integrationMode(value, field) {
   return value
 }
 
-function normalizeDelivery(raw, defaults) {
-  let mode
-  let prProvider
+function parseDeliveryEntry(raw, field) {
   if (typeof raw === 'string') {
-    mode = raw
-  } else if (raw !== undefined) {
-    record(raw, 'delivery')
-    mode = raw.mode
-    prProvider = raw.prProvider ?? raw.pr_provider
+    if (!DELIVERY_MODES.includes(raw))
+      throw new TypeError(field + ' must be one of ' + DELIVERY_MODES.join(', '))
+    return { mode: raw }
   }
-  mode ??= defaults.onCompleteDelivery ?? 'manual'
-  prProvider ??= defaults.prProvider ?? 'auto'
-  if (!DELIVERY_MODES.includes(mode))
+  record(raw, field)
+  const hasCamel = raw.prProvider !== undefined
+  const hasSnake = raw.pr_provider !== undefined
+  if (hasCamel && hasSnake && raw.prProvider !== raw.pr_provider) {
+    throw new TypeError(field + ' cannot specify conflicting prProvider and pr_provider')
+  }
+  const mode = raw.mode
+  const prProvider = hasCamel ? raw.prProvider : raw.pr_provider
+  if (mode !== undefined && !DELIVERY_MODES.includes(mode))
     throw new TypeError('delivery.mode must be one of ' + DELIVERY_MODES.join(', '))
-  if (!PR_PROVIDERS.includes(prProvider))
+  if (prProvider !== undefined && !PR_PROVIDERS.includes(prProvider))
     throw new TypeError('delivery.prProvider must be one of ' + PR_PROVIDERS.join(', '))
-  return { mode, prProvider }
+  return {
+    ...(mode !== undefined ? { mode } : {}),
+    ...(prProvider !== undefined ? { prProvider } : {}),
+  }
+}
+
+function normalizeDelivery(input) {
+  const aliases = [
+    ['delivery', input.delivery],
+    ['onCompleteDelivery', input.onCompleteDelivery],
+    ['on_complete_delivery', input.on_complete_delivery],
+  ].filter(([, value]) => value !== undefined)
+  if (!aliases.length) return undefined
+  let mode
+  let modeSource
+  let prProvider
+  let providerSource
+  for (const [name, value] of aliases) {
+    const parsed = parseDeliveryEntry(value, name)
+    if (parsed.mode !== undefined) {
+      if (mode !== undefined && mode !== parsed.mode) {
+        throw new TypeError(
+          'conflicting delivery mode between ' + modeSource + ' (' + mode + ') and ' + name + ' (' + parsed.mode + ')',
+        )
+      }
+      mode = parsed.mode
+      modeSource = name
+    }
+    if (parsed.prProvider !== undefined) {
+      if (prProvider !== undefined && prProvider !== parsed.prProvider) {
+        throw new TypeError(
+          'conflicting delivery prProvider between ' +
+            providerSource +
+            ' (' +
+            prProvider +
+            ') and ' +
+            name +
+            ' (' +
+            parsed.prProvider +
+            ')',
+        )
+      }
+      prProvider = parsed.prProvider
+      providerSource = name
+    }
+  }
+  if (mode === undefined && prProvider === undefined) return undefined
+  return {
+    ...(mode !== undefined ? { mode } : {}),
+    ...(prProvider !== undefined ? { prProvider } : {}),
+  }
 }
 
 /**
  * Read a ledger's effective post-completion delivery config:
- * approval-time `deliveryMode` override (when chosen in Plan Review) > manifest delivery > defaults.
+ * approval-time `deliveryMode` override (when chosen in Plan Review) > explicit manifest delivery > defaults ('manual'/'auto' fallback).
  */
-export function readDeliveryConfig(db, manifestDelivery) {
+export function readDeliveryConfig(db, manifestDelivery, defaults = {}) {
   const row = db
     .prepare("SELECT details FROM events WHERE type='run_approved' ORDER BY rowid DESC LIMIT 1")
     .get()
@@ -962,12 +1034,14 @@ export function readDeliveryConfig(db, manifestDelivery) {
   const base = manifestDelivery !== undefined
     ? manifestDelivery
     : JSON.parse(db.prepare('SELECT manifest FROM run WHERE singleton=1').get()?.manifest ?? '{}').delivery
+  const defaultMode = DELIVERY_MODES.includes(defaults?.onCompleteDelivery) ? defaults.onCompleteDelivery : 'manual'
+  const defaultProvider = PR_PROVIDERS.includes(defaults?.prProvider) ? defaults.prProvider : 'auto'
   const mode = DELIVERY_MODES.includes(chosen)
     ? chosen
     : DELIVERY_MODES.includes(base?.mode)
       ? base.mode
-      : 'manual'
-  const prProvider = PR_PROVIDERS.includes(base?.prProvider) ? base.prProvider : 'auto'
+      : defaultMode
+  const prProvider = PR_PROVIDERS.includes(base?.prProvider) ? base.prProvider : defaultProvider
   return { mode, prProvider }
 }
 
@@ -1137,7 +1211,7 @@ export function normalizeManifest(input, checkRegistry = {}, agentRegistry = {},
   const usagePrices = normalizePrices(input.usagePrices ?? input.usage_prices)
   const specSnapshot = normalizeSpecSnapshot(input.specSnapshot ?? input.spec_snapshot)
   const integration = normalizeIntegration(input.integration, defaults)
-  const delivery = normalizeDelivery(input.delivery ?? input.onCompleteDelivery ?? input.on_complete_delivery, defaults)
+  const delivery = normalizeDelivery(input)
   const used = new Set(tickets.flatMap((t) => t.verify))
   const checkMeta = normalizeCheckMeta(input.check_meta ?? input.checkMeta, defaults.checkMeta, used)
   // Optional fields (including maxWorkers) are written only when explicitly set,
@@ -1155,9 +1229,7 @@ export function normalizeManifest(input, checkRegistry = {}, agentRegistry = {},
     ...(externalInputs.length ? { externalInputs } : {}),
     ...(Object.keys(checks).length ? { checks } : {}),
     ...(integration.mode !== 'each' || integration.selectChecksByFiles ? { integration } : {}),
-    ...(delivery.mode !== 'manual' || delivery.prProvider !== 'auto'
-      ? { delivery: { mode: delivery.mode, ...(delivery.prProvider !== 'auto' ? { prProvider: delivery.prProvider } : {}) } }
-      : {}),
+    ...(delivery ? { delivery } : {}),
     ...(Object.keys(checkMeta).length ? { checkMeta } : {}),
   }
 }
@@ -1363,7 +1435,7 @@ export class RunStore {
     }
   }
 
-  #event(type, ticket, message, details = {}, notify = false) {
+  #event(type, ticket, message, details = {}, notify = false, createdAt = Date.now()) {
     const id = randomUUID()
     this.#db
       .prepare('INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?)')
@@ -1374,7 +1446,7 @@ export class RunStore {
         ticket?.attempt ?? null,
         message,
         JSON.stringify(details),
-        Date.now(),
+        createdAt,
       )
     if (notify)
       this.#db
@@ -1636,8 +1708,8 @@ export class RunStore {
   }
 
   /** Effective post-completion delivery config (approval override, else manifest, else default). */
-  deliveryConfig() {
-    return readDeliveryConfig(this.#db, this.meta()?.manifest?.delivery)
+  deliveryConfig(defaults) {
+    return readDeliveryConfig(this.#db, this.meta()?.manifest?.delivery, defaults)
   }
 
   /** Latest delivery outcome recorded for tipSha, or null if undelivered. */
@@ -1653,6 +1725,67 @@ export class RunStore {
   /** The manifest check IDs the user saw and approved; empty before approval and for older approvals. */
   approvedChecks() {
     return this.#approvals().flatMap((row) => JSON.parse(row.details).planChecks ?? [])
+  }
+
+  /**
+   * Tickets whose route the user approved: every ticket except those appended
+   * after approval (all appended ones when no approval exists). Causal order is
+   * determined strictly by SQLite `events.rowid` between `tickets_appended`
+   * (matched via `details.batch`) and `run_approved`, falling back to strict
+   * `batch.createdAt > approval.createdAt` only when either event row is absent
+   * in legacy ledgers.
+   */
+  approvedTickets(approval) {
+    let approvalRowid = null
+    let approvalCreatedAt = null
+    let hasApproval = false
+    if (approval === undefined) {
+      const row = this.#db
+        .prepare("SELECT rowid, createdAt FROM events WHERE type='run_approved' ORDER BY rowid LIMIT 1")
+        .get()
+      if (row) {
+        hasApproval = true
+        approvalRowid = row.rowid
+        approvalCreatedAt = row.createdAt
+      }
+    } else if (approval) {
+      hasApproval = true
+      approvalCreatedAt = approval.createdAt
+      const eventId = approval.eventId ?? approval.id
+      if (typeof eventId === 'string' && eventId) {
+        const row = this.#db.prepare('SELECT rowid, createdAt FROM events WHERE id=?').get(eventId)
+        if (row) {
+          approvalRowid = row.rowid
+          if (approvalCreatedAt === undefined) approvalCreatedAt = row.createdAt
+        }
+      }
+    }
+    const appendedRowidByBatch = new Map()
+    if (approvalRowid !== null) {
+      for (const row of this.#db
+        .prepare("SELECT rowid, details FROM events WHERE type='tickets_appended' ORDER BY rowid")
+        .all()) {
+        try {
+          const batch = JSON.parse(row.details)?.batch
+          if (Number.isInteger(batch) && !appendedRowidByBatch.has(batch)) {
+            appendedRowidByBatch.set(batch, row.rowid)
+          }
+        } catch {}
+      }
+    }
+    const late = new Set(
+      this.appended()
+        .filter((b) => {
+          if (!hasApproval) return true
+          const batchRowid = appendedRowidByBatch.get(b.batch)
+          if (approvalRowid !== null && batchRowid !== undefined) {
+            return batchRowid > approvalRowid
+          }
+          return b.createdAt > approvalCreatedAt
+        })
+        .flatMap((b) => b.tickets.map((t) => t.id)),
+    )
+    return this.tickets().filter((t) => !late.has(t.id))
   }
 
   #approvals() {
@@ -1847,7 +1980,7 @@ export class RunStore {
             verifier.lease && retired.get(verifier.path) === verifier.baseSha)) this.#reopenVerifier(verifier)
       }
       const ids = tickets.map((t) => t.id)
-      this.#event('tickets_appended', null, 'Appended ' + ids.join(', '), { batch, tickets: ids })
+      this.#event('tickets_appended', null, 'Appended ' + ids.join(', '), { batch, tickets: ids }, false, createdAt)
       return { batch, appendedAt: createdAt, tickets: ids, added: true }
     }
   }
@@ -2811,11 +2944,13 @@ export class RunStore {
   supersessions() { return readSupersessions(this.#db) }
 
   allResolved({ productsOnly = false } = {}) {
-    return !this.#db.prepare(`SELECT 1 FROM tickets t WHERE status != 'INTEGRATED'
-      AND (?=0 OR json_extract(t.definition,'$.finalVerifier') IS NOT 1)
-      AND NOT (status='CANCELLED' AND EXISTS (SELECT 1 FROM events e
-        WHERE e.type='ticket_superseded' AND e.ticketId=t.id AND e.attempt=t.attempt)) LIMIT 1`)
-      .get(productsOnly ? 1 : 0)
+    const rows = this.tickets()
+    const unresolved = rows.filter((t) =>
+      t.status !== 'INTEGRATED' && (!productsOnly || !t.finalVerifier))
+    if (!unresolved.length) return true
+    const byId = new Map(rows.map((t) => [t.id, t]))
+    const valid = effectiveSupersessions(this.supersessions(), byId)
+    return unresolved.every((t) => t.status === 'CANCELLED' && valid.has(t.id))
   }
 
   productsResolved() { return this.allResolved({ productsOnly: true }) }
