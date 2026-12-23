@@ -6,7 +6,7 @@ import { formatRoute, normalizeFallbackModels } from './agents.mjs'
 import { assertFinalVerifierKind, AUTO_READ_ONLY_AGENT_KINDS, compileGlob, inferTicketKind, isReadOnlyTicket, READ_ONLY_KINDS } from './selection.mjs'
 import { decodeWorkerReport, normalizeWorkerReport, parseWorkerOutcome, WORKER_OUTCOMES, WORKER_REPORT_LIMIT } from './handoffs.mjs'
 import { readWorkerLifecycles } from './lifecycle.mjs'
-import { dispatchForTicket, dispatchPhases, latestDispatches } from './dispatch.mjs'
+import { dispatchForTicket, dispatchIdentity, dispatchPhases, latestDispatches } from './dispatch.mjs'
 import { TicketMailbox } from './mailbox.mjs'
 import { normalizeSpecSnapshot } from './spec-snapshot.mjs'
 import { artifactId, artifactRunLimit } from './artifacts.mjs'
@@ -2043,6 +2043,70 @@ export class RunStore {
     })
   }
 
+  #releaseUnusedReservation({ ticketId, attempt, childId, lease }) {
+    if (!lease) return false
+    const hasUsage = this.#db.prepare(
+      'SELECT 1 FROM worker_usage WHERE lease=? OR childId=? OR (ticketId=? AND attempt=?) LIMIT 1',
+    ).get(lease, childId, ticketId, attempt)
+    if (hasUsage) return false
+    const hadActivity = this.#db.prepare(
+      'SELECT 1 FROM worker_lifecycle WHERE ticketId=? AND lease=? AND lastActivityKind IS NOT NULL LIMIT 1',
+    ).get(ticketId, lease)
+    if (hadActivity) return false
+    return this.#db.prepare(
+      'DELETE FROM budget_reservations WHERE lease=? AND ticketId=? AND attempt=? AND actual IS NULL',
+    ).run(lease, ticketId, attempt).changes === 1
+  }
+
+  #prelaunchDispatch(ticket) {
+    const prior = dispatchForTicket(latestDispatches(this.events()), ticket)
+    return prior && prior.lease === ticket.lease && ['claimed', 'workspace_ready'].includes(prior.phase) ? prior : null
+  }
+
+  reconcileUnusedReservations() {
+    return this.#transaction(() => {
+      const run = this.meta()
+      if (!run) return 0
+      const unsettled = this.#db.prepare(
+        'SELECT lease,ticketId,attempt FROM budget_reservations WHERE actual IS NULL',
+      ).all()
+      if (!unsettled.length) return 0
+      const byAttempt = new Map()
+      for (const event of this.events()) {
+        const d = event.details
+        if (!d || !event.ticketId || !Number.isInteger(event.attempt) || d.runId !== run.runId) continue
+        const key = `${event.ticketId}\0${event.attempt}\0${d.lease}`
+        if (event.type === 'claimed' && d.dispatchVersion === 1) {
+          byAttempt.set(key, {
+            runId: d.runId, ticketId: event.ticketId, attempt: event.attempt,
+            childId: d.childId, lease: d.lease, phase: 'claimed', outcome: null, code: null,
+          })
+        } else if (event.type === 'dispatch_phase' || event.type === 'dispatch_reconciled') {
+          const prev = byAttempt.get(key)
+          if (!prev || prev.childId !== d.childId) continue
+          if (event.type === 'dispatch_phase') prev.phase = d.phase
+          else {
+            prev.outcome = d.outcome
+            if (d.code) prev.code = d.code
+          }
+        }
+      }
+      let released = 0
+      for (const r of unsettled) {
+        const ticket = this.get(r.ticketId)
+        if (ticket?.status === 'RUNNING' && ticket.lease === r.lease) continue
+        const state = byAttempt.get(`${r.ticketId}\0${r.attempt}\0${r.lease}`)
+        if (!state) continue
+        const provablyUnstarted =
+          ['claimed', 'workspace_ready'].includes(state.phase) ||
+          (state.phase === 'launch_requested' && state.outcome === 'not_started' && state.code === 'ACTIVATION_LIMIT_REACHED')
+        if (!provablyUnstarted) continue
+        if (this.#releaseUnusedReservation(state)) released++
+      }
+      return released
+    })
+  }
+
   usageSummary() {
     return usageSummary(this.#db.prepare('SELECT observation FROM worker_usage').all()
       .map(row => JSON.parse(row.observation)))
@@ -2111,13 +2175,15 @@ export class RunStore {
   // Revocation and its durable receipt commit before the adapter receives stop.
   stopWorker(id, lease) {
     return this.#transaction(() => {
-      const t = this.get(id)
+      const t = this.get(id), run = this.meta()
       if (t?.status !== 'RUNNING' || t.lease !== lease || this.#hasIntent(id)) return false
+      const prelaunch = run ? this.#prelaunchDispatch(t) : null
       const now = Date.now()
       this.#db.prepare(`UPDATE worker_lifecycle SET stopRequestedAt=? WHERE ticketId=? AND lease=?`)
         .run(now, id, lease)
       this.#db.prepare("UPDATE tickets SET status='NEEDS_ATTENTION',lease=NULL,message=? WHERE id=? AND lease=?")
         .run('Stop requested; worker authorization revoked. Waiting for termination confirmation.', id, lease)
+      if (prelaunch) this.#releaseUnusedReservation(dispatchIdentity(run.runId, t))
       this.#event('worker_stop_requested', t, 'Worker stop requested; execution lease revoked', { lease, at: now })
       return true
     })
@@ -2209,10 +2275,37 @@ export class RunStore {
       if (outcome === 'not_started' && !['claimed', 'workspace_ready'].includes(prior.phase)) return false
       this.#db.prepare('UPDATE tickets SET status=?,lease=?,sourceSha=?,message=? WHERE id=? AND lease=?')
         .run(target, target === 'PENDING' ? null : ticket.lease, sourceSha, message, id, ticket.lease)
+      const budgetReleased = outcome === 'not_started' ? this.#releaseUnusedReservation(identity) : false
       if (target === 'SUBMITTED' && handoff) this.#storeHandoff(ticket, run, sourceSha, handoff)
-      this.#event('dispatch_reconciled', ticket, message, { ...identity, outcome, phase: prior.phase })
+      this.#event('dispatch_reconciled', ticket, message, {
+        ...identity, outcome, phase: prior.phase, ...(budgetReleased && { budgetReleased: true }),
+      })
       this.#event(target.toLowerCase(), ticket, message,
         { from: 'RUNNING', to: target, lease: ticket.lease, sourceSha }, target === 'NEEDS_ATTENTION')
+      return true
+    })
+  }
+
+  requeueRejectedActivation(id, identity, { code = 'ACTIVATION_LIMIT_REACHED', message }) {
+    if (code !== 'ACTIVATION_LIMIT_REACHED') throw new TypeError('unsupported activation rejection code')
+    text(message, 'activation rejection message')
+    return this.#transaction(() => {
+      const ticket = this.get(id), run = this.meta()
+      if (!ticket || !run || run.mode === 'cancelled' || ticket.status !== 'RUNNING' ||
+          !sameDispatch(run, ticket, identity)) return false
+      const prior = dispatchForTicket(latestDispatches(this.events()), ticket)
+      if (!prior || prior.lease !== ticket.lease || prior.phase !== 'launch_requested') return false
+      this.#db.prepare("UPDATE tickets SET status='PENDING',lease=NULL,message=? WHERE id=? AND status='RUNNING' AND lease=?")
+        .run(message, id, ticket.lease)
+      const budgetReleased = this.#releaseUnusedReservation(identity)
+      this.#event('dispatch_reconciled', ticket, message, {
+        ...identity, outcome: 'not_started', phase: prior.phase, code,
+        ...(budgetReleased && { budgetReleased: true }),
+      })
+      this.#event('pending', ticket, message, {
+        from: 'RUNNING', to: 'PENDING', lease: ticket.lease, message, code,
+        ...(budgetReleased && { budgetReleased: true }),
+      })
       return true
     })
   }
@@ -2226,9 +2319,9 @@ export class RunStore {
       if (value !== null && typeof value !== 'string') throw new TypeError('invalid value for ' + field)
     }
     return this.#transaction(() => {
-      const ticket = this.get(id)
+      const ticket = this.get(id), run = this.meta()
       if (!ticket || ticket.status !== from || ticket.lease !== lease) return false
-      if (this.meta()?.mode === 'cancelled' && (to === 'PENDING' || to === 'SUBMITTED')) return false
+      if (run?.mode === 'cancelled' && (to === 'PENDING' || to === 'SUBMITTED')) return false
       if (ticket.status === 'NEEDS_ATTENTION' && this.#hasIntent(id)) return false
       if (to === 'SUBMITTED') {
         if (ticket.finalVerifier || lease === null) return false
@@ -2242,11 +2335,16 @@ export class RunStore {
               : ticket.sourceSha
         text(source, 'submitted sourceSha')
       }
+      const releasePrelaunch =
+        from === 'RUNNING' &&
+        !['SUBMITTED', 'PUBLISHING', 'INTEGRATED'].includes(to) &&
+        Boolean(run && this.#prelaunchDispatch(ticket))
       const fields = ['status=?', ...entries.map(([field]) => field + '=?')]
       if (to === 'PENDING') fields.push('lease=NULL')
       this.#db
         .prepare('UPDATE tickets SET ' + fields.join(',') + ' WHERE id=? AND status=? AND lease IS ?')
         .run(to, ...entries.map(([, v]) => v), id, from, lease)
+      if (releasePrelaunch) this.#releaseUnusedReservation(dispatchIdentity(run.runId, ticket))
       if (from === 'PUBLISHING' && to === 'SUBMITTED')
         this.#db.prepare('DELETE FROM intents WHERE ticketId=? AND lease=?').run(id, lease)
       this.#event(
@@ -2718,11 +2816,17 @@ export class RunStore {
       { candidateSha: ticket.baseSha })
   }
 
-  retireStaleVerification(identity, key) {
+  retireStaleVerification(identity, key, { activationRejected = false } = {}) {
     return this.#transaction(() => {
       const ticket = this.get(identity.ticketId), run = this.meta()
       if (!ticket?.finalVerifier || ticket.status !== 'RUNNING' || run.mode === 'cancelled' ||
           !sameDispatch(run, ticket, identity) || key === this.candidateKey()) return false
+      const prior = dispatchForTicket(latestDispatches(this.events()), ticket)
+      const canRelease = Boolean(prior && prior.lease === ticket.lease && (
+        ['claimed', 'workspace_ready'].includes(prior.phase) ||
+        (activationRejected && prior.phase === 'launch_requested')
+      ))
+      if (canRelease) this.#releaseUnusedReservation(identity)
       this.#reopenVerifier(ticket)
       return true
     })
@@ -3093,7 +3197,10 @@ export class RunStore {
       throw new TypeError('maxRetries must be a nonnegative integer')
     text(message, 'defer message')
     return this.#transaction(() => {
-      if (this.meta()?.mode !== 'active') return false
+      const run = this.meta(), ticketBefore = this.get(id)
+      if (run?.mode !== 'active' || !ticketBefore || ticketBefore.status !== 'RUNNING' || ticketBefore.lease !== lease)
+        return false
+      const prelaunch = this.#prelaunchDispatch(ticketBefore)
       const result = this.#db
         .prepare(
           `UPDATE tickets SET status='PENDING', lease=NULL, retryAt=?, autoRetries=autoRetries+1, message=?
@@ -3101,6 +3208,7 @@ export class RunStore {
         )
         .run(at, message, id, lease, maxRetries)
       if (result.changes !== 1) return false
+      if (prelaunch) this.#releaseUnusedReservation(dispatchIdentity(run.runId, ticketBefore))
       const ticket = this.get(id)
       this.#event('retry_deferred', ticket, message, { oldLease: lease, at, autoRetries: ticket.autoRetries })
       return true

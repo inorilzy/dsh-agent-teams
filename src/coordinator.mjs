@@ -1135,6 +1135,7 @@ export class Coordinator {
           : 'Activation may have started; its stopped state is unconfirmed. No duplicate worker was launched. Reconcile the child or request an isolated retry.'),
       })
     }
+    if (!run.haltError || resuming) run.db.reconcileUnusedReservations()
   }
 
   // An owner dashboard can only observe an already-attached run through this
@@ -3678,7 +3679,7 @@ export class Coordinator {
         await this._recordUndeclared(run, row, sourceSha)
       }
     } catch (err) {
-      job.atCapacity = launching && !job.handle && err.code === capacityCode
+      job.atCapacity = launching && !job.handle && err?.code === capacityCode
       if (!launching || job.atCapacity) job.quiet = true
       throw err
     } finally {
@@ -3770,14 +3771,21 @@ export class Coordinator {
       return
     }
     if (row.finalVerifier && job.quiet &&
-        run.db.retireStaleVerification(dispatchIdentity(m.runId, row), job.key)) return
-    if (!this.stopping && job.quiet && job.atCapacity) {
-      const until = Date.now() + 1000
-      run.capacityUntil = until
-      this.hostCapacityByParent.set(run.parentId, Math.max(this.hostCapacityByParent.get(run.parentId) ?? 0, until))
-      run.db.move(row.id, row.lease, 'RUNNING', 'PENDING', patch)
-      for (const other of this.runs.values()) {
-        if (other.parentId === run.parentId) this._later(other, until)
+        run.db.retireStaleVerification(dispatchIdentity(m.runId, row), job.key, {
+          activationRejected: Boolean(job.atCapacity),
+        })) return
+    if (job.quiet && job.atCapacity) {
+      run.db.requeueRejectedActivation(row.id, dispatchIdentity(m.runId, row), {
+        code: capacityCode,
+        message: note,
+      })
+      if (!this.stopping) {
+        const until = Date.now() + 1000
+        run.capacityUntil = until
+        this.hostCapacityByParent.set(run.parentId, Math.max(this.hostCapacityByParent.get(run.parentId) ?? 0, until))
+        for (const other of this.runs.values()) {
+          if (other.parentId === run.parentId) this._later(other, until)
+        }
       }
       return
     }
