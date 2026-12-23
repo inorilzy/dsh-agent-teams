@@ -64,6 +64,20 @@ export function isDependencySatisfied(ticket, depId, byId, supersessions) {
 }
 
 /**
+ * Filter a supersession Map or plain object to entries passing
+ * `isEffectiveSupersession`. Returns a new Map so callers share one rule.
+ */
+export function effectiveSupersessions(supersessions, byId) {
+  const result = new Map()
+  if (!supersessions || typeof supersessions !== 'object' || supersessions instanceof Set) return result
+  const entries = supersessions instanceof Map ? supersessions.entries() : Object.entries(supersessions)
+  for (const [id, entry] of entries) {
+    if (isEffectiveSupersession(id, byId, supersessions)) result.set(id, entry)
+  }
+  return result
+}
+
+/**
  * Classify why a single PENDING (or queued SUBMITTED) ticket is waiting.
  * Cold/unattached reads omit `ctx.concurrency` and never fabricate live occupancy.
  */
