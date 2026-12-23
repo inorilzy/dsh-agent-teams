@@ -110,10 +110,14 @@ export function bodyBlockers(body) {
   return [...new Set([...text.matchAll(/(?:^|[^\w/])#(\d+)\b/g)].map((m) => Number(m[1])))]
 }
 
-// [T01] Title -> T01; titles without a usable tag fall back to the caller's ID.
+const reservedTicketIds = new Set(['captain'])
+
+// [T01] Title -> T01; reserved names get a safe suffix; unusable tags fall back to the caller's ID.
 function tagOf(title) {
   const tag = /^\s*\[([A-Za-z0-9][A-Za-z0-9_.-]{0,40})\]\s*(.*)$/.exec(title)
-  return tag && idPattern.test(tag[1]) ? { id: tag[1], title: tag[2].trim() || title } : null
+  if (!tag || !idPattern.test(tag[1])) return null
+  const id = reservedTicketIds.has(tag[1].toLowerCase()) ? tag[1] + '-ticket' : tag[1]
+  return { id, title: tag[2].trim() || title }
 }
 
 // Ticket IDs from tags when they are unique, otherwise from the fallback for every ticket.
@@ -448,6 +452,8 @@ export async function importTickets({ cwd, spec, repo, gh = runGh }) {
 /**
  * Report an integrated ticket on its GitHub issue: a comment naming the
  * integration branch and commit, then close when mode is "close".
+ * If closing fails after the comment succeeds, the thrown error carries
+ * target, commentResult and closeFailed = true so callers can avoid re-commenting.
  */
 export async function writeback({ cwd, source, mode, runId, ref, landedSha, gh = runGhText }) {
   if (mode !== 'comment' && mode !== 'close') return { status: 'skipped', reason: 'writeback is disabled' }
@@ -456,7 +462,17 @@ export async function writeback({ cwd, source, mode, runId, ref, landedSha, gh =
   const body =
     'dsh-agent-teams run `' + runId + '` integrated this ticket into `' + ref.replace(/^refs\/heads\//, '') +
     '` at ' + landedSha + '. It is not on the default branch until that branch is merged.'
-  await gh(cwd, ['issue', 'comment', String(source.number), '--repo', source.repo, '--body', body])
-  if (mode === 'close') await gh(cwd, ['issue', 'close', String(source.number), '--repo', source.repo, '--reason', 'completed'])
+  const commentResult = await gh(cwd, ['issue', 'comment', String(source.number), '--repo', source.repo, '--body', body])
+  if (mode === 'close') {
+    try {
+      await gh(cwd, ['issue', 'close', String(source.number), '--repo', source.repo, '--reason', 'completed'])
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err))
+      error.target = target
+      error.commentResult = commentResult
+      error.closeFailed = true
+      throw error
+    }
+  }
   return { status: mode === 'close' ? 'closed' : 'commented', target }
 }
