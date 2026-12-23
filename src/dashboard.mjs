@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, statSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { routeKey } from './agents.mjs'
-import { classifyTicketWait, isDependencySatisfied } from './run-diagnostics.mjs'
+import { classifyTicketWait, effectiveSupersessions, isDependencySatisfied } from './run-diagnostics.mjs'
 import { fileOverlaps, isReadOnlyTicket } from './selection.mjs'
 import { approvedRouteOf, DELIVERY_MODES, effectiveWorkerLimit, END_MODES, integrationOf, latestModelRoutes, latestUndeclared, latestWorkerReports, latestWorkerResults, planRevision, READ_ONLY_REPORT_ARTIFACT, readDeliveryConfig, readDeliveryState, readIntegrity, readSupersessions, readWorkerLimit } from './store.mjs'
 import { runTiming } from './timing.mjs'
@@ -20,7 +20,7 @@ const route = '/api/agent-teams.dashboard'
 const noStore = { 'cache-control': 'no-store' }
 const unreadableDiagnostic = '无法读取这轮任务的 SQLite 记录。请确认原仓库及运行记录仍然可用。'
 // Version prefix invalidates older cached summaries that froze omitted caps or skipped approval overrides.
-const summaryVersion = 'v2'
+const summaryVersion = 'v3'
 
 // A ledger writes recent pages to its -wal file, so both files decide whether a
 // cached summary is current. A settled run never changes and stays cached; only
@@ -350,6 +350,30 @@ export class RunCatalog {
           tickets: [],
         }
       }
+      if (data.supersessions && Array.isArray(data.tickets)) {
+        const rawEntries = Object.entries(data.supersessions)
+        const ticketById = new Map(data.tickets.map((row) => [row.id, row]))
+        const valid = effectiveSupersessions(data.supersessions, ticketById)
+        const dropped = rawEntries.filter(([id]) => !valid.has(id))
+        if (dropped.length) {
+          const counts = { ...(data.counts ?? {}) }
+          if (Object.hasOwn(counts, 'SUPERSEDED')) {
+            const prev = counts.SUPERSEDED
+            const next = Math.max(0, prev - dropped.length)
+            const restored = Math.min(prev - next, dropped.filter(([id]) => ticketById.get(id)?.status === 'CANCELLED').length)
+            if (next > 0) counts.SUPERSEDED = next
+            else delete counts.SUPERSEDED
+            if (restored) counts.CANCELLED = (counts.CANCELLED ?? 0) + restored
+          }
+          const { supersessions: _ignored, ...rest } = data
+          data = {
+            ...rest,
+            counts,
+            complete: Boolean(data.complete && dropped.every(([id]) => ticketById.get(id)?.status === 'INTEGRATED')),
+            ...(valid.size ? { supersessions: Object.fromEntries(valid) } : {}),
+          }
+        }
+      }
       const summaryRow = {
         ...entry,
         attached,
@@ -511,7 +535,24 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
         .map((row) => [row.status, row.n]),
     )
     const total = Object.values(counts).reduce((sum, n) => sum + n, 0)
-    const supersessions = readSupersessions(db)
+    const rawSupersessions = readSupersessions(db)
+    let supersessions = rawSupersessions
+    if (rawSupersessions.size) {
+      const statusRows = db
+        .prepare(
+          `SELECT id,status,attempt,landedSha,
+            json_extract(definition,'$.finalVerifier') AS finalVerifier,
+            json_extract(definition,'$.verify') AS checkIds FROM tickets`,
+        )
+        .all()
+      const statusById = new Map(
+        statusRows.map(({ checkIds, finalVerifier, ...row }) => [
+          row.id,
+          { ...row, finalVerifier: Boolean(finalVerifier), verify: checkIds ? JSON.parse(checkIds) : [] },
+        ]),
+      )
+      supersessions = effectiveSupersessions(rawSupersessions, statusById)
+    }
     if (supersessions.size) {
       counts.SUPERSEDED = supersessions.size
       counts.CANCELLED -= supersessions.size

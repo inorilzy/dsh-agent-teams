@@ -1843,7 +1843,11 @@ window.__ModuleLoader__.load({
     }
 
     function replacementFor(supersessions, id) {
-      return supersessions && Object.hasOwn(supersessions, id) ? supersessions[id] : null
+      if (!supersessions || typeof supersessions !== 'object' || !Object.hasOwn(supersessions, id)) return null
+      const entry = supersessions[id]
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null
+      if (typeof entry.replacementId !== 'string' || !entry.replacementId || entry.replacementId === id) return null
+      return entry
     }
 
     function verificationReceipt(run, ticket) {
@@ -4422,7 +4426,8 @@ window.__ModuleLoader__.load({
       )
     }
 
-    const countSuperseded = (run) => run.counts?.SUPERSEDED ?? Object.keys(run.supersessions ?? {}).length
+    const countSuperseded = (run) => run.counts?.SUPERSEDED ??
+      Object.keys(run.supersessions ?? {}).filter((id) => replacementFor(run.supersessions, id)).length
     const eligibleSupersessions = (tickets) => tickets.filter((t) => !t.finalVerifier && failedStatuses.includes(t.status) && t.attempt > 0 &&
       !tickets.some((child) => !child.finalVerifier && child.dependsOn.includes(t.id)))
 

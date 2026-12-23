@@ -3,6 +3,7 @@ import {
   diagnoseRun,
   diagnosticIdentity,
   diagnosticNotice,
+  effectiveSupersessions,
   isEffectiveSupersession,
 } from './run-diagnostics.mjs'
 import { manifestReplayKey, specSnapshotPrompt, specSnapshotSummary } from './spec-snapshot.mjs'
@@ -1560,9 +1561,7 @@ export class Coordinator {
     const rawReplacements = run.db.supersessions()
     const rows = run.db.tickets()
     const byId = new Map(rows.map((r) => [r.id, r]))
-    const replacements = new Map(
-      [...rawReplacements].filter(([id]) => isEffectiveSupersession(id, byId, rawReplacements)),
-    )
+    const replacements = effectiveSupersessions(rawReplacements, byId)
     const live = run.work.size ? run.db.workerLifecycles() : new Map()
     const alive = [...run.work].map(([id, job]) => ({
       id, at: live.get(id)?.lease === job.row?.lease ? live.get(id)?.lastActivityAt : undefined,
@@ -1605,7 +1604,9 @@ export class Coordinator {
       unapproved = unapprovedChecks(run.db, m, run.checks)
     const appendedAt = new Map(run.db.appended().flatMap((b) => b.tickets.map((t) => [t.id, b.createdAt])))
     const planCommands = Object.entries(m.manifest.checks ?? {}).filter(([id]) => !unapproved.includes(id))
-    const supersessions = run.db.supersessions()
+    const byId = new Map(tickets.map((t) => [t.id, t]))
+    const rawSupersessions = run.db.supersessions()
+    const supersessions = effectiveSupersessions(rawSupersessions, byId)
     const counts = Object.create(null)
     for (const t of tickets) counts[t.status] = (counts[t.status] ?? 0) + 1
     if (supersessions.size) {
@@ -1625,7 +1626,6 @@ export class Coordinator {
     const runReview = run.db.reviewStatus()
     const concurrency = this._concurrencySnapshot(run, now)
     const diagnosis = quietly(() => this._runDiagnosis(run, now), null)
-    const byId = new Map(tickets.map((t) => [t.id, t]))
     const budget = m.manifest.budget ? run.db.budgetStatus(m.manifest.budget) : null
     const budgetBlocked = Boolean(budget?.blocked)
     const verificationJobs = [run.integration, ...run.verifying.values()].filter(Boolean)
@@ -1634,7 +1634,7 @@ export class Coordinator {
       submitted.length && !verificationJobs.length && trainMode(m.manifest) && run.trainAt > now ? run.trainAt : 0
     // Final verification and the optional owner review gate still define completion.
     const finalVerification = run.db.finalVerification()
-    const complete = !run.haltError && run.db.complete()
+    const complete = !run.haltError && run.db.complete() && supersessions.size === rawSupersessions.size
     return {
       runId: m.runId,
       ...(diagnosis?.kind ? { runDiagnosis: diagnosis } : {}),
