@@ -11,8 +11,10 @@
 //
 // queueMs is submitted until the integration lane starts on the ticket, and
 // verifyMs sums its finished check commands. A ticket with no verify_started has
-// neither number (null), and totals are null while any integrated ticket lacks
-// one: a ledger from before these events cannot split the two.
+// neither number (null), and totals are null while any merge-lane integrated
+// ticket lacks one: a ledger from before these events cannot split the two.
+// Non-merge completions (readOnly, noChanges, finalVerifier) never enter the
+// lane, so they do not mark totals unknown.
 //
 // A run-level check_finished (no ticket: a final full check, a bisect step or a
 // merge train) counts in the run totals but in no ticket. skippedChecks sums the
@@ -171,7 +173,8 @@ export function runTiming(events, now) {
         inAttention.add(t)
         break
       case 'integrated':
-        t.integrated = true
+        if (e.details?.readOnly !== true && e.details?.noChanges !== true && e.details?.finalVerifier !== true)
+          t.integrated = true
         break
       case 'conflict_requeued':
         totals.conflicts++
