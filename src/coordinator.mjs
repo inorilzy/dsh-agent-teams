@@ -1840,6 +1840,8 @@ export class Coordinator {
           ...workerReportView(reports.get(id), { id, status, attempt, childId, sourceSha }, m.runId),
           ...(contextByTicket.get(id)?.attempt === attempt && contextByTicket.get(id)?.childId === childId
             ? { contextInputAudit: contextByTicket.get(id) } : {}),
+          // The plan review counts these before it offers another parallel instance.
+          ...(m.mode === 'staged' && t.contextInputs ? { contextInputs: t.contextInputs } : {}),
           dispatch: dispatchForTicket(dispatches, { id, attempt, childId }),
           source: source ?? null,
           files: files ?? [],

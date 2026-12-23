@@ -416,6 +416,8 @@ export class RunCatalog {
           baseRef: data.baseRef ?? null,
           ...(data.hasChanges !== undefined && { hasChanges: Boolean(data.hasChanges) }),
           ...(data.deliveryConfig && { deliveryConfig: data.deliveryConfig }),
+          // A cold read resolves deliveryConfig without the host default, so only a live run can be compared with it.
+          ...(attached && coordinator.prProvider && { defaultPrProvider: coordinator.prProvider }),
           ...(data.delivery !== undefined && { delivery: data.delivery }),
           ...(cursor ? { eventCursor: cursor } : {}),
           verificationActivity,
@@ -475,6 +477,7 @@ export class RunCatalog {
             blocker: ticketBlocker(t, data, ticketById),
             waitReason: t.waitReason ?? null,
             ...(t.contextInputAudit ? { contextInputAudit: t.contextInputAudit } : {}),
+            ...(t.contextInputs ? { contextInputs: t.contextInputs } : {}),
             title: t.title,
             kind: t.kind ?? null,
             kindInferred: Boolean(t.kindInferred),
