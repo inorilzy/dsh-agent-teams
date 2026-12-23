@@ -21,8 +21,8 @@ function depSatisfied(ticket, depId, byId, supersessions) {
  * Whether `depId` has an effective supersession matching the ledger contract:
  * `supersessions` must carry a replacement record (never a bare Set), the
  * cancelled target must be non-final and unlanded, and its replacement row must
- * exist, be integrated and non-final, cover target checks when present, and
- * match `replacementSha` when recorded.
+ * exist, be integrated and non-final with a non-empty `landedSha`, cover target
+ * checks when present, and match `replacementSha` when recorded.
  */
 export function isEffectiveSupersession(depId, byId, supersessions) {
   if (!supersessions || typeof supersessions !== 'object' || supersessions instanceof Set) return false
@@ -43,6 +43,7 @@ export function isEffectiveSupersession(depId, byId, supersessions) {
   if (entry.attempt !== undefined && dep.attempt !== entry.attempt) return false
   const replacement = byId.get(replacementId)
   if (!replacement || replacement.status !== 'INTEGRATED' || replacement.finalVerifier) return false
+  if (typeof replacement.landedSha !== 'string' || !replacement.landedSha) return false
   if (Object.hasOwn(entry, 'replacementSha') &&
       (typeof entry.replacementSha !== 'string' || !entry.replacementSha || replacement.landedSha !== entry.replacementSha)) {
     return false
