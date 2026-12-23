@@ -94,7 +94,7 @@ async function checkIdentity(repo) {
 // Absolute host git, keyed by PATH and PATHEXT. cwd is not part of the key: a
 // checkout must not be able to change which git later commands run.
 const gitPrograms = new Map()
-function gitProgram(env) {
+export function gitProgram(env) {
   const key = (envValue(env, 'PATH') ?? '') + '\0' + (envValue(env, 'PATHEXT') ?? '')
   let found = gitPrograms.get(key)
   if (!found) {
@@ -1567,7 +1567,7 @@ function pathexts(env, native) {
  * resolves against cwd. Missing programs fail loudly.
  * `native` limits Windows to .com/.exe, which execFile can start without a shell.
  */
-async function resolveProgram(command, cwd, env, { native = false } = {}) {
+export async function resolveProgram(command, cwd, env, { native = false } = {}) {
   const exts = pathexts(env, native)
   // Windows does not append PATHEXT when the name already contains a dot.
   const names = !isWindows || extname(command) ? [command] : exts.map((ext) => command + ext)

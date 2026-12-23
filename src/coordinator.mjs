@@ -335,7 +335,7 @@ function readOnlyRules(row) {
     .filter(Boolean)
     .join('\n')
 }
-async function readOnlyDiffContext(cwd, fromSha, toSha) {
+export async function readOnlyDiffContext(cwd, fromSha, toSha) {
   if (!fromSha || !toSha || fromSha === toSha) return ''
   const env = { ...process.env, GIT_TERMINAL_PROMPT: '0' }
   for (const key of [
@@ -351,14 +351,17 @@ async function readOnlyDiffContext(cwd, fromSha, toSha) {
     delete env[key]
   try {
     const range = fromSha + '...' + toSha
-    const { stdout: statOut } = await execFileAsync('git', ['diff', '--stat', '--no-ext-diff', range], {
+    const program = await git.gitProgram(env)
+    const { stdout: statOut } = await execFileAsync(program, ['diff', '--stat', '--no-ext-diff', range], {
       cwd,
       env,
+      windowsHide: true,
       maxBuffer: 2 * 1024 * 1024,
     })
-    const { stdout: diffOut } = await execFileAsync('git', ['diff', '--no-ext-diff', range], {
+    const { stdout: diffOut } = await execFileAsync(program, ['diff', '--no-ext-diff', range], {
       cwd,
       env,
+      windowsHide: true,
       maxBuffer: 4 * 1024 * 1024,
     })
     const stat = statOut.trim()

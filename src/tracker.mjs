@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process'
 import { readdir, readFile, stat } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
+import { resolveProgram } from './git.mjs'
 import { captureSpecSnapshot, fitSpecBody, normalizeSpecSnapshot } from './spec-snapshot.mjs'
 
 // Reads the spec and tickets that /to-spec and /to-tickets publish, and turns
@@ -22,13 +23,15 @@ const doneStatus = /^(?:done|closed|resolved|merged|completed|wontfix)$/i
 export async function runGhText(cwd, args) {
   let stdout
   try {
-    ;({ stdout } = await exec('gh', args, {
+    const env = { ...process.env, GH_PROMPT_DISABLED: '1', NO_COLOR: '1' }
+    const program = await resolveProgram('gh', null, env, { native: true })
+    ;({ stdout } = await exec(program, args, {
       cwd,
       encoding: 'utf8',
       shell: false,
       windowsHide: true,
       maxBuffer: maxOutput,
-      env: { ...process.env, GH_PROMPT_DISABLED: '1', NO_COLOR: '1' },
+      env,
     }))
   } catch (err) {
     if (err.code === 'ENOENT') throw new Error('The GitHub CLI (gh) is not installed or not on PATH')
