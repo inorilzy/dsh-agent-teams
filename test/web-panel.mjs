@@ -34,10 +34,15 @@ const fixtureCheck = "process.exitCode = require('fs').existsSync('A.txt') ? 0 :
 async function openBundle(page) {
   // On first launch DSH can show its preview notice before the sidebar is interactive.
   await page.waitForSelector('button[aria-label="插件"]', { visible: true })
-  const intro = await page.$('::-p-aria(继续[role="button"])')
-  if (intro) {
-    await intro.click()
-    await page.waitForFunction(() => !document.querySelector('[role="dialog"]'))
+  const dialog = await page.waitForSelector('[role="dialog"]', { timeout: 2500 }).catch(() => null)
+  if (dialog) {
+    const intro = await page
+      .waitForSelector('::-p-aria(继续[role="button"])', { visible: true, timeout: 2500 })
+      .catch(() => null)
+    if (intro) {
+      await intro.click()
+      await page.waitForFunction(() => !document.querySelector('[role="dialog"]'))
+    }
   }
   await page.locator('button[aria-label="插件"]').click()
   await page.locator('button[aria-label="查看 dsh-agent-teams"]').click()
