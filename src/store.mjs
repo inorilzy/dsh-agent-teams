@@ -1530,12 +1530,18 @@ export class RunStore {
         return next
       }
 
-      const approvedExisting = plan.map((old, i) => {
+      // A staged append also extends the terminal barrier in the tickets table.
+      // Derive both original tickets and cloneOf siblings from the effective
+      // pre-expansion definitions so references expand once and stay aligned.
+      const effectivePlan = plan.map((old) =>
+        old.finalVerifier ? { ...old, dependsOn: [...this.get(old.id).dependsOn] } : old,
+      )
+      const effectiveById = new Map(effectivePlan.map((t) => [t.id, t]))
+
+      const approvedExisting = effectivePlan.map((old, i) => {
         const entry = baseEntries[i]
         const { agent, agentSpec: _spec, route: _route, ...rest } = old
         let next = { ...rest }
-        // A staged append also extends the terminal barrier.
-        if (old.finalVerifier) next.dependsOn = this.get(old.id).dependsOn
         if (entry.agent !== undefined) next.agent = safeId(entry.agent, old.id + '.agent')
         if (entry.agentSpec !== undefined) next.agentSpec = record(entry.agentSpec, old.id + '.agentSpec')
         next = reconcileInferredKind(old, next)
@@ -1560,7 +1566,7 @@ export class RunStore {
         for (const existing of approvedExisting) {
           ordered.push(existing)
           const clones = clonesBySource.get(existing.id) ?? []
-          const src = planById.get(existing.id)
+          const src = effectiveById.get(existing.id)
           for (const c of clones) {
             const { agent: _a, agentSpec: _s, route: _r, ...rest } = src
             let next = { ...rest, id: c.id }
