@@ -3507,11 +3507,20 @@ window.__ModuleLoader__.load({
       // A clone whose source left the plan is dropped rather than sent.
       const clonesOf = (id) => clones.filter((c) => c.cloneOf === id)
       const liveClones = clones.filter((c) => byId.has(c.cloneOf))
+      const nextCloneId = (sourceId, taken) => {
+        for (let n = 2; ; n++) {
+          const suffix = '-m' + n
+          const maxBase = 80 - suffix.length
+          if (maxBase < 1) throw new Error('无法为工单生成唯一并行实例 ID：' + sourceId)
+          const id = sourceId.slice(0, maxBase) + suffix
+          if (!validId(id)) throw new Error('无法为工单生成合法并行实例 ID：' + sourceId)
+          if (!taken.has(id.toLowerCase())) return id
+        }
+      }
       const addClone = (t) => setClones((old) => {
         const taken = new Set([...run.tickets, ...old].map((x) => x.id.toLowerCase()))
-        let n = 2
-        while (taken.has((t.id + '-m' + n).toLowerCase())) n++
-        return [...old, { id: t.id + '-m' + n, cloneOf: t.id, ...routeFields(ticketRoute(t).route) }]
+        const id = nextCloneId(t.id, taken)
+        return [...old, { id, cloneOf: t.id, ...routeFields(ticketRoute(t).route) }]
       })
       const changeClone = (id, fn) => setClones((old) => old.map((c) => {
         if (c.id !== id) return c
