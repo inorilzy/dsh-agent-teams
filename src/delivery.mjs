@@ -294,6 +294,17 @@ export async function createDraftPr(
           error: 'gh pr list 返回了非数组结果，无法核对现有开放 PR 身份',
         }
       }
+      if (Array.isArray(existingList) && existingList.length >= 100) {
+        return {
+          ok: false,
+          pushed: true,
+          provider,
+          branch,
+          remote,
+          targetBranch,
+          error: 'gh pr list 返回了 100 条开放 PR（已达查询上限），可能存在被截断的同源 PR，请先在 GitHub 核对',
+        }
+      }
       const matches = []
       const seenUrls = new Set()
       const conflicts = []

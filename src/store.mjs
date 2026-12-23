@@ -1094,6 +1094,7 @@ export function readDeliveryState(db, tipSha) {
     ...(details.fallbackError && { fallbackError: details.fallbackError }),
     ...(details.error && { error: details.error }),
     ...(details.reason && { reason: details.reason }),
+    ...(details.upToDate !== undefined && { upToDate: Boolean(details.upToDate) }),
     at: row.createdAt,
   }
 }

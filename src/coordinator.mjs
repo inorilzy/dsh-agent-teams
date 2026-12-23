@@ -10,8 +10,8 @@ import { manifestReplayKey, specSnapshotPrompt, specSnapshotSummary } from './sp
 import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { access, lstat, mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { access, lstat, mkdir, readFile, readdir, realpath, writeFile } from 'node:fs/promises'
+import { dirname, isAbsolute, join, relative } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { promisify } from 'node:util'
 import { publicWorkerLifecycle } from './lifecycle.mjs'
@@ -55,6 +55,7 @@ import { verifierPrompt } from './final-verification.mjs'
 const hash = (text) => createHash('sha256').update(text).digest('hex')
 const execFileAsync = promisify(execFile)
 const READ_ONLY_DIFF_LIMIT = 24000
+const writebackSkipped = Symbol('writeback_skipped')
 const message = (err) => String(err?.message ?? err).slice(-3500)
 const keyOf = (id) => 't-' + hash(id).slice(0, 24)
 const transient =
@@ -305,14 +306,34 @@ function reviewText(meta, first) {
 }
 // Tickets whose route the user chose: every ticket except those dag_add
 // appended after the approval (all appended ones when the run needed none).
-function approvedTickets(db, approval = db.events().find((e) => e.type === 'run_approved')) {
-  const late = new Set(
-    db
-      .appended()
-      .filter((b) => !approval || b.createdAt > approval.createdAt)
-      .flatMap((b) => b.tickets.map((t) => t.id)),
-  )
-  return db.tickets().filter((t) => !late.has(t.id))
+function approvedTickets(db, approval) {
+  return db.approvedTickets(approval)
+}
+
+function writebackFailureDetails(mode, err) {
+  const details = { mode }
+  if (err?.target) details.target = String(err.target)
+  if (err?.closeFailed === true) {
+    details.closeFailed = true
+    details.commented = true
+    if (err.commentResult !== undefined) {
+      details.commentResult = typeof err.commentResult === 'string'
+        ? err.commentResult.slice(0, 500)
+        : err.commentResult
+    }
+  }
+  return details
+}
+
+function requiresDeliveryApproval(delivery, defaults) {
+  if (!delivery) return false
+  if (delivery.mode !== undefined && delivery.mode !== 'manual' && delivery.mode !== defaults.onCompleteDelivery) {
+    return true
+  }
+  if (delivery.prProvider !== undefined && delivery.prProvider !== defaults.prProvider) {
+    return true
+  }
+  return false
 }
 
 // For heterogeneous approvals, use the explicit role default rather than the
@@ -393,13 +414,13 @@ export async function readOnlyDiffContext(cwd, fromSha, toSha) {
   try {
     const range = fromSha + '...' + toSha
     const program = await git.gitProgram(env)
-    const { stdout: statOut } = await execFileAsync(program, ['diff', '--stat', '--no-ext-diff', range], {
+    const { stdout: statOut } = await execFileAsync(program, ['diff', '--stat', '--no-ext-diff', '--no-textconv', range], {
       cwd,
       env,
       windowsHide: true,
       maxBuffer: 2 * 1024 * 1024,
     })
-    const { stdout: diffOut } = await execFileAsync(program, ['diff', '--no-ext-diff', range], {
+    const { stdout: diffOut } = await execFileAsync(program, ['diff', '--no-ext-diff', '--no-textconv', range], {
       cwd,
       env,
       windowsHide: true,
@@ -888,7 +909,9 @@ export class Coordinator {
     const id = safeId(runId ?? 'r-' + hash(parentId + '\0' + manifest.specId).slice(0, 20))
     // Commands the captain wrote run only after the user approves them, even
     // with requireApproval off.
-    const mode = this.requireApproval || manifest.checks ? 'staged' : 'active'
+    // A manifest that escalates delivery side effects or changes prProvider also requires approval.
+    const escalatesDelivery = requiresDeliveryApproval(manifest.delivery, defaults)
+    const mode = this.requireApproval || manifest.checks || escalatesDelivery ? 'staged' : 'active'
     let old
     const legacyManifest = legacyInput ? () => (old ??= normalize(legacyInput)) : undefined
     const seed = { manifest, checks, mode, maxWorkers, legacyManifest }
@@ -1454,6 +1477,64 @@ export class Coordinator {
       this._releaseKept(run, 'pin', 'refs/dsh-agent-teams/candidates/' + sha, err)
     }
   }
+  async _reclaimAbandonedCandidate(run, repo, sha) {
+    if (!sha || run.db.intents().some((other) => other.candidateSha === sha)) return
+    const env = { ...process.env, GIT_TERMINAL_PROMPT: '0' }
+    for (const key of [
+      'GIT_DIR',
+      'GIT_WORK_TREE',
+      'GIT_COMMON_DIR',
+      'GIT_INDEX_FILE',
+      'GIT_NAMESPACE',
+      'GIT_OBJECT_DIRECTORY',
+      'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+      'GIT_PREFIX',
+    ])
+      delete env[key]
+    let kept = false
+    try {
+      const program = await git.gitProgram(env)
+      const { stdout } = await execFileAsync(program, ['worktree', 'list', '--porcelain', '-z'], {
+        cwd: repo.root,
+        env,
+        windowsHide: true,
+      })
+      const candidatesRoot = await realpath(join(run.root, 'candidates')).catch(() => null)
+      for (const rec of stdout.split('\0\0')) {
+        const fields = rec.split('\0')
+        const head = fields.find((f) => f.startsWith('HEAD '))?.slice('HEAD '.length)
+        if (head !== sha) continue
+        const wtPath = fields.find((f) => f.startsWith('worktree '))?.slice('worktree '.length)
+        if (!wtPath) {
+          kept = true
+          continue
+        }
+        const realWt = await realpath(wtPath).catch(() => wtPath)
+        const rel = candidatesRoot ? relative(candidatesRoot, realWt) : '..'
+        const insideCandidates = Boolean(rel) && !rel.startsWith('..') && !isAbsolute(rel)
+        if (!insideCandidates) {
+          kept = true
+          continue
+        }
+        try {
+          await git.releaseCandidate(repo, wtPath, sha)
+        } catch (err) {
+          this._releaseKept(run, 'candidate', wtPath, err)
+          kept = true
+        }
+      }
+    } catch (err) {
+      this._releaseKept(run, 'pin', 'refs/dsh-agent-teams/candidates/' + sha, err)
+      return
+    }
+    if (!kept) await this._unpin(run, repo, sha)
+  }
+  _deliveryConfig(run) {
+    return run.db.deliveryConfig({
+      onCompleteDelivery: this.onCompleteDelivery,
+      prProvider: this.prProvider,
+    })
+  }
   // Leftover probe and candidate checkouts of a run, removed under the same
   // rules as release. Skipped while this run has a probe or candidate in use;
   // that cannot change during the call, because jobs start inside the same serial queue.
@@ -1538,7 +1619,9 @@ export class Coordinator {
         this._writeback(run, i.id)
       } else if (actual === i.oldTip) {
         if (m.mode === 'cancelled') {
-          run.db.abandonIntent(i.id, i.lease)
+          if (run.db.abandonIntent(i.id, i.lease)) {
+            await this._reclaimAbandonedCandidate(run, m.repo, i.candidateSha)
+          }
           continue
         }
         if (m.mode !== 'active' || run.haltError || !publish) continue
@@ -1660,7 +1743,7 @@ export class Coordinator {
       integrationRef: m.ref,
       baseRef: m.manifest.baseRef,
       hasChanges: m.tipSha !== m.baseSha,
-      deliveryConfig: run.db.deliveryConfig(),
+      deliveryConfig: this._deliveryConfig(run),
       delivery: run.db.deliveryState(m.tipSha),
       deliveryPending: m.mode !== 'cancelled' && (run.delivering !== null ||
         (!this.stopping && complete && this._deliveryDue(run, tickets))),
@@ -1865,7 +1948,11 @@ export class Coordinator {
       allowsNoChangesCompletion(producer) &&
       requester?.dependsOn.includes(data.ticketId) &&
       (!requester.contextInputs ||
-        requester.contextInputs.inputs.some((input) => input.ticketId === data.ticketId))
+        requester.contextInputs.inputs.some(
+          (input) =>
+            input.ticketId === data.ticketId &&
+            (input.kind === 'report' || (input.kind === 'artifact' && input.name === READ_ONLY_REPORT_ARTIFACT)),
+        ))
     requireValue(
       data &&
         (actor.kind === 'captain' ||
@@ -1930,7 +2017,7 @@ export class Coordinator {
         this._setMode(run, 'active')
         run.haltError = ''
         await this._reconcile(run)
-        await this._trustedTip(run)
+        await this._trustedTip(run, { pendingMerge: run.delivering?.action === 'merge-ff' })
         requireValue(epoch === run.haltEpoch, run.haltError)
         rmSync(run.haltFile, { force: true })
       } catch (err) {
@@ -2108,7 +2195,10 @@ export class Coordinator {
       const registry = registryOf(this.checks, run.db.meta().manifest)
       const tickets = normalizeAppend(q.tickets, { ...registry, ...run.checks }, this.agents)
       const unapproved = unapprovedChecks(run.db, run.db.meta(), run.checks)
-      const supersessions = run.db.supersessions()
+      const rawSupersessions = run.db.supersessions()
+      const supersessions = rawSupersessions.size
+        ? effectiveSupersessions(rawSupersessions, new Map(run.db.tickets().map((r) => [r.id, r])))
+        : rawSupersessions
       for (const t of tickets) {
         requireValue(!t.dependsOn.some((id) => supersessions.has(id)), 'A superseded ticket cannot be a new prerequisite')
         const id = t.verify.find((name) => unapproved.includes(name))
@@ -2246,7 +2336,7 @@ export class Coordinator {
     if (this.stopping || run.haltError || run.delivering || !rows.length || !run.db.complete()) return false
     if (run.db.pendingNotifications().length) return false
     if (this._cleanupDue(run, rows)) return false
-    const config = run.db.deliveryConfig()
+    const config = this._deliveryConfig(run)
     if (config.mode === 'manual') return false
     const m = run.db.meta()
     if (run.db.deliveryState(m.tipSha)) return false
@@ -2280,7 +2370,7 @@ export class Coordinator {
       requireValue(m.tipSha === expectedTipSha, 'Integrated candidate changed; refresh before delivering')
     }
     await this._trustedTip(run)
-    const config = run.db.deliveryConfig()
+    const config = this._deliveryConfig(run)
     const tickets = run.db.tickets()
     if (m.tipSha === m.baseSha) {
       if (automatic) {
@@ -2315,7 +2405,7 @@ export class Coordinator {
 
   // Runs outside serial(run) so network/git delivery never blocks reads or deadlocks _pump.
   async _executeDelivery(run, { action, automatic, m, config, tickets, baseRef, key }) {
-    const effectiveProvider = config.prProvider !== 'auto' ? config.prProvider : this.prProvider
+    const effectiveProvider = config.prProvider
     const prArgs = {
       targetRef: m.ref,
       baseRef,
@@ -2416,6 +2506,7 @@ export class Coordinator {
                   reason: 'mr_unconfirmed',
                   pushed: true,
                   mrConfirmed: false,
+                  ...(typeof prRes?.upToDate === 'boolean' && { upToDate: prRes.upToDate }),
                 }),
               },
             }
@@ -2489,6 +2580,7 @@ export class Coordinator {
                 reason: 'mr_unconfirmed',
                 pushed: true,
                 mrConfirmed: false,
+                ...(typeof prRes?.upToDate === 'boolean' && { upToDate: prRes.upToDate }),
               }),
             },
           }
@@ -2513,7 +2605,29 @@ export class Coordinator {
       await serial(run, () => {
         run.delivering = null
         run.deliveryPromise = null
-        if (outcome && !run.closed && !run.haltError && run.db.candidateKey() === key) {
+        if (!outcome) return
+        const externalEffect = outcome.status === 'merged' || outcome.status === 'pr_created'
+        if (externalEffect) {
+          try {
+            const duplicate = run.db.events().some(
+              (e) =>
+                e.type === 'delivery_' + outcome.status &&
+                e.details?.tipSha === m.tipSha &&
+                (!e.details?.key || e.details.key === key) &&
+                (outcome.status === 'merged' ||
+                  (e.details?.url === (outcome.details.url ?? null) &&
+                    e.details?.number === (outcome.details.number ?? null))),
+            )
+            if (!duplicate) {
+              run.db.recordDelivery(outcome.status, outcome.message, { ...outcome.details, key }, automatic)
+              if (automatic && !run.closed && !run.haltError) this._drainOutbox(run)
+            }
+          } catch {
+            // Ignore if the SQLite handle is already closed so we don't mask manualError.
+          }
+          return
+        }
+        if (!run.closed && !run.haltError && run.db.candidateKey() === key) {
           run.db.recordDelivery(outcome.status, outcome.message, { ...outcome.details, key }, automatic)
           if (automatic) this._drainOutbox(run)
         }
@@ -2525,7 +2639,7 @@ export class Coordinator {
   // Called inside _pump (already inside serial(run)). Claims delivery synchronously
   // and runs git/network work outside serial(run).
   async _startAutoDelivery(run) {
-    const action = run.db.deliveryConfig().mode
+    const action = this._deliveryConfig(run).mode
     if (action === 'manual') return
     const prepared = await this._prepareDelivery(run, { action, automatic: true })
     if (!prepared) return
@@ -3457,6 +3571,7 @@ export class Coordinator {
         if (job.ctrl.signal.aborted) void this._disposeWorker(run, row, job, handle).catch(() => {})
         return handle
       })
+      launchingTask.catch(() => {})
       const handle = await Promise.race([launchingTask, job.interrupted])
       if (handle === workerStopped) throw new Error('Worker stopped during launch; termination not yet confirmed')
       let result
@@ -3775,7 +3890,7 @@ export class Coordinator {
     }
     if (job.stopRequested) {
       saveReport()
-      if (!job.quiet) this._stopEvidence(run, row, { confirmed: false, error: note })
+      this._stopEvidence(run, row, job.quiet ? { confirmed: true } : { confirmed: false, error: note })
       return
     }
     if (m.mode === 'cancelled') {
@@ -3864,16 +3979,30 @@ export class Coordinator {
     if (this.trackerWriteback === 'off' || !this.writeback) return
     const t = run.db.get(id)
     if (t?.status !== 'INTEGRATED' || t.source?.kind !== 'github' || isReadOnlyTicket(t)) return
-    if (run.db.events().some((e) => e.ticketId === id && e.type === 'writeback_done')) return
+    const alreadyReported = () =>
+      run.db.events().some(
+        (e) =>
+          e.ticketId === id &&
+          (e.type === 'writeback_done' || (e.type === 'writeback_failed' && e.details?.closeFailed === true)),
+      )
+    if (alreadyReported()) return
     const m = run.db.meta()
     const mode = this.trackerWriteback
     run.writebacks = (run.writebacks ?? Promise.resolve())
-      .then(() =>
-        this.writeback({ cwd: m.repo.root, source: t.source, mode, runId: m.runId, ref: m.ref, landedSha: t.landedSha }),
-      )
+      .then(() => {
+        if (run.closed || alreadyReported()) return writebackSkipped
+        return this.writeback({ cwd: m.repo.root, source: t.source, mode, runId: m.runId, ref: m.ref, landedSha: t.landedSha })
+      })
       .then(
-        (r) => run.db.recordWriteback(id, 'done', id + ' reported on ' + (r?.target ?? 'its issue'), { mode, ...r }),
-        (err) => run.db.recordWriteback(id, 'failed', id + ' could not be reported: ' + message(err), { mode }),
+        (r) => {
+          if (r === writebackSkipped) return
+          run.db.recordWriteback(id, 'done', id + ' reported on ' + (r?.target ?? 'its issue'), { mode, ...r })
+        },
+        (err) => {
+          const details = writebackFailureDetails(mode, err)
+          const suffix = details.closeFailed ? ' (comment already posted; close failed)' : ''
+          run.db.recordWriteback(id, 'failed', id + ' could not be reported' + suffix + ': ' + message(err), details)
+        },
       )
       .catch(() => {})
   }
@@ -4094,11 +4223,20 @@ export class Coordinator {
     try {
       built = await git.buildTrain(m.repo, path, tip, cars.map((t) => t.sourceSha))
     } catch (err) {
-      // buildTrain already dropped the pins of the merges before the failure; a pin it could
-      // not drop is reported here. The checkout goes too when it is clean at the last merge.
+      // buildTrain keeps pins intact by default until the preserved checkout is released.
+      // Release the checkout first, then drop the pins of its merges once release succeeds.
       for (const f of err.unpinFailures ?? [])
         this._releaseKept(run, 'pin', 'refs/dsh-agent-teams/candidates/' + f.sha, new Error(f.message))
-      if (err.headSha) await this._dropCandidate(run, path, err.headSha)
+      if (err.headSha) {
+        const released = await this._dropCandidate(run, path, err.headSha, {
+          keepPin: (sha) => sha === tip,
+        })
+        if (released) {
+          for (const x of err.merges ?? []) {
+            if (x.sha !== err.headSha && x.sha !== tip) await this._unpin(run, m.repo, x.sha)
+          }
+        }
+      }
       throw err
     }
     const { merges, conflicts } = built
@@ -4457,10 +4595,17 @@ export class Coordinator {
         return
       }
       const owner = this._repairOwner(run, culprit)
+      const existingIds = new Set(run.db.tickets().map((t) => t.id.toLowerCase()))
+      let seq = used + 1
+      let fixId = 'fix-' + culprit.id.slice(0, 70) + '-' + seq
+      while (existingIds.has(fixId.toLowerCase())) {
+        seq++
+        fixId = 'fix-' + culprit.id.slice(0, 70) + '-' + seq
+      }
       const fix = normalizeAppend(
         [
           {
-            id: 'fix-' + culprit.id.slice(0, 70) + '-' + (used + 1),
+            id: fixId,
             title: 'Fix final check failure from ' + culprit.id,
             prompt:
               'The final full check of this run failed after every ticket was integrated. Failed check IDs: ' +
