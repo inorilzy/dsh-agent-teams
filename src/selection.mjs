@@ -24,6 +24,13 @@ export function isReadOnlyTicket(ticket) {
   return typeof kind === 'string' && READ_ONLY_KINDS.has(kind)
 }
 
+export function assertFinalVerifierKind(ticket) {
+  const kind = typeof ticket.kind === 'string' && ticket.kind.trim().toLowerCase()
+  if (isReadOnlyTicket(kind)) {
+    throw new TypeError(ticket.id + ': read-only ticket (' + kind + ') cannot be a final verifier. Set final_verifier: false and use a separate final verifier.')
+  }
+}
+
 /**
  * Resolve `{ kind, kindInferred }` for a raw or normalized ticket definition.
  *

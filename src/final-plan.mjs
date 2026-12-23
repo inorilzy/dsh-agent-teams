@@ -1,3 +1,5 @@
+import { assertFinalVerifierKind } from './selection.mjs'
+
 // Public dag_run plans (inline, file, template or tracker) converge here before
 // approval. Persist the role independently of the preset/model selected later.
 const defaultCriterion = 'Verify the integrated result against the frozen goal and acceptance criteria through the relevant real entry points.'
@@ -40,7 +42,10 @@ export function prepareFinalPlan(input, agents = {}) {
     // those deliverables away by switching to an evidence-only checkout.
     const writes = ticket.files?.length || ticket.produces?.length
     if (explicit && writes) throw new Error(ticket.id + ': a final verifier cannot declare files or produces')
-    if (explicit ?? (ticket.agent === 'verifier' && !writes && !referenced.has(ticket.id))) finals.add(ticket)
+    if (explicit ?? (ticket.agent === 'verifier' && !writes && !referenced.has(ticket.id))) {
+      assertFinalVerifierKind(ticket)
+      finals.add(ticket)
+    }
   }
   if (policy.mode === 'skip') {
     if (finals.size) throw new Error('Cannot both request final verifier tickets and skip final verification')

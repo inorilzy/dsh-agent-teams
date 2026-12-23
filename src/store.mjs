@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { formatRoute, normalizeFallbackModels } from './agents.mjs'
-import { AUTO_READ_ONLY_AGENT_KINDS, compileGlob, inferTicketKind, isReadOnlyTicket, READ_ONLY_KINDS } from './selection.mjs'
+import { assertFinalVerifierKind, AUTO_READ_ONLY_AGENT_KINDS, compileGlob, inferTicketKind, isReadOnlyTicket, READ_ONLY_KINDS } from './selection.mjs'
 import { decodeWorkerReport, normalizeWorkerReport, parseWorkerOutcome, WORKER_OUTCOMES, WORKER_REPORT_LIMIT } from './handoffs.mjs'
 import { readWorkerLifecycles } from './lifecycle.mjs'
 import { dispatchForTicket, dispatchPhases, latestDispatches } from './dispatch.mjs'
@@ -44,6 +44,7 @@ export function isVerifierTicket(ticket) {
  * Explicit kinds (`Boolean(oldTicket?.kind) && !oldTicket?.kindInferred`) are never overwritten.
  */
 export function reconcileInferredKind(oldTicket, nextTicket) {
+  if (nextTicket.finalVerifier ?? nextTicket.final_verifier) assertFinalVerifierKind(nextTicket)
   if (oldTicket?.kind && !oldTicket?.kindInferred) return nextTicket
   const inferred = inferTicketKind({
     ...nextTicket,
@@ -498,6 +499,7 @@ function normalizeTickets(list, checkRegistry, agentRegistry, { allowSupersedes 
     const acceptance = strings(raw.acceptance, origId + '.acceptance')
     const final = raw.finalVerifier ?? raw.final_verifier
     if (final !== undefined && typeof final !== 'boolean') throw new TypeError(origId + ': invalid final_verifier flag')
+    if (final) assertFinalVerifierKind(raw)
     if (final && !acceptance.length) throw new TypeError(origId + ': a final verifier needs acceptance criteria')
     const files = strings(raw.files, origId + '.files', fileGlob)
     const produces = raw.produces !== undefined ? strings(raw.produces, origId + '.produces') : undefined
@@ -1895,6 +1897,7 @@ export class RunStore {
       const readOnly = isReadOnlyTicket(previous)
       if (previous.status !== 'PENDING') return null
       if (previous.finalVerifier) {
+        assertFinalVerifierKind(previous)
         if (branch !== null || baseSha !== run.tipSha || !this.productsResolved() || !this.finalChecksSettled(baseSha)) return null
       } else if (!readOnly) {
         text(branch, 'branch')
