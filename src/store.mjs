@@ -224,6 +224,17 @@ function text(value, field) {
   return value
 }
 
+const RESERVED_TICKET_IDS = Object.freeze(new Set(['captain']))
+
+function assertTicketIdAllowed(id, field = 'ticket ID') {
+  if (typeof id === 'string' && RESERVED_TICKET_IDS.has(id.toLowerCase())) {
+    throw new TypeError(
+      field + ' "' + id + '" is reserved for the mailbox captain recipient (case-insensitive); choose another ticket ID',
+    )
+  }
+  return id
+}
+
 function safeId(value, field) {
   if (
     typeof value !== 'string' ||
@@ -236,6 +247,10 @@ function safeId(value, field) {
     throw new TypeError(field + ' is not a safe ID')
   }
   return value
+}
+
+function safeTicketId(value, field) {
+  return assertTicketIdAllowed(safeId(value, field), field)
 }
 
 function gitRef(value) {
@@ -458,7 +473,7 @@ function normalizeTickets(list, checkRegistry, agentRegistry, { allowSupersedes 
 
   for (const raw of list) {
     record(raw, 'ticket')
-    const origId = safeId(raw.id, 'ticket ID')
+    const origId = safeTicketId(raw.id, 'ticket ID')
     const rawKey = origId.toLowerCase()
     if (rawNames.has(rawKey)) throw new TypeError('duplicate ticket ID (case-insensitive): ' + origId)
     rawNames.add(rawKey)
@@ -555,8 +570,8 @@ function normalizeTickets(list, checkRegistry, agentRegistry, { allowSupersedes 
         record(entry, entryField)
         const siblingId =
           entry.id !== undefined
-            ? safeId(entry.id, entryField + '.id')
-            : safeId(origId + '-' + (index + 1), entryField + '.id')
+            ? safeTicketId(entry.id, entryField + '.id')
+            : safeTicketId(origId + '-' + (index + 1), entryField + '.id')
         registerFinalId(siblingId)
         const entryAgent = entry.agent !== undefined ? safeId(entry.agent, siblingId + '.agent') : parentAgent
         const baseSpec = entryAgent !== undefined ? agentSpec(agentRegistry, entryAgent) : null
@@ -1502,7 +1517,7 @@ export class RunStore {
       const clonesBySource = new Map()
       for (const entry of cloneEntries) {
         record(entry, 'clone ticket')
-        const cloneId = safeId(entry.id, 'clone ticket ID')
+        const cloneId = safeTicketId(entry.id, 'clone ticket ID')
         const lower = cloneId.toLowerCase()
         if (seenLower.has(lower)) throw new TypeError('duplicate ticket ID (case-insensitive): ' + cloneId)
         seenLower.add(lower)
@@ -1705,6 +1720,7 @@ export class RunStore {
       const appendedIds = new Set(batches.flatMap((b) => b.tickets.map((t) => t.id)))
       const known = new Map(existing.map((t) => [t.id.toLowerCase(), t.id]))
       for (const t of tickets) {
+        assertTicketIdAllowed(t.id, 'ticket ID')
         const old = known.get(t.id.toLowerCase())
         if (old === t.id && appendedIds.has(t.id))
           throw new TypeError(t.id + ' was already appended with a different definition')
