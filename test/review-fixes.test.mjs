@@ -81,11 +81,37 @@ test('a malformed files_undeclared row is skipped instead of failing the read (C
 
 // A fake run ledger for _repairOwner: tickets in plan order, appended batches and the approval.
 function ledger({ tickets, appended = [], approvedAt = 100 }) {
+  const eventRows = approvedAt === null ? [] : [{ type: 'run_approved', createdAt: approvedAt }]
   return {
     db: {
       tickets: () => tickets,
       appended: () => appended,
-      events: () => (approvedAt === null ? [] : [{ type: 'run_approved', createdAt: approvedAt }]),
+      events: () => eventRows,
+      approvedTickets(approval) {
+        const effective = approval === undefined ? eventRows.find((e) => e.type === 'run_approved') : approval
+        const approvalRowid = effective?.rowid ?? null
+        const appendedRowidByBatch = new Map()
+        if (approvalRowid !== null) {
+          for (const e of eventRows) {
+            if (e.type !== 'tickets_appended') continue
+            const batch = e.details?.batch
+            if (Number.isInteger(batch) && e.rowid !== undefined && !appendedRowidByBatch.has(batch)) {
+              appendedRowidByBatch.set(batch, e.rowid)
+            }
+          }
+        }
+        const late = new Set(
+          appended
+            .filter((b) => {
+              if (!effective) return true
+              const batchRowid = appendedRowidByBatch.get(b.batch)
+              if (approvalRowid !== null && batchRowid !== undefined) return batchRowid > approvalRowid
+              return b.createdAt > effective.createdAt
+            })
+            .flatMap((b) => b.tickets.map((t) => t.id)),
+        )
+        return tickets.filter((t) => !late.has(t.id))
+      },
     },
   }
 }

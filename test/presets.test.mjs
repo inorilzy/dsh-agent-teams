@@ -169,7 +169,9 @@ test('a repair keeps the route the user approved for debugger in this run; witho
     launch: async () => {},
   })
   // The repair route reads the approval and appended batches too; this ledger has neither.
-  const run = (tickets) => ({ db: { tickets: () => tickets, events: () => [], appended: () => [] } })
+  const run = (tickets) => ({
+    db: { tickets: () => tickets, events: () => [], appended: () => [], approvedTickets: () => tickets },
+  })
   const culprit = { id: 'L', agent: 'implementer', agentSpec: { instructions: 'Build it.', model: 'mid-1' } }
   assert.deepEqual(co._repairOwner(run([culprit]), culprit), {
     agent: 'debugger',
@@ -234,6 +236,7 @@ test('an explicit host-default member clears one-off settings even with a malfor
   } }
   const run = { db: {
     tickets: () => [culprit], appended: () => [],
+    approvedTickets: () => [culprit],
     events: () => [{ type: 'run_approved', details: { memberDefaults: [{ agent: 'builder', agentSpec: {} }] } }],
   } }
   assert.deepEqual(co._repairOwner(run, culprit), { agent: 'builder', spec: { instructions: 'Build it.' } })
