@@ -3393,8 +3393,8 @@ window.__ModuleLoader__.load({
       const presets = run.presets ?? []
       const presetOf = (id) => presets.find((p) => p.id === id)
       const plannedOwners = Object.fromEntries(run.tickets.map((t) => [t.id, t.agent ?? '']))
-      // Overlay the user's edits on the current plan: a ticket appended while the
-      // plan is under review keeps its planned owner until the user changes it.
+      // Overlay only the user's actual owner edits on the current plan so
+      // unedited and appended tickets keep following plan refreshes.
       const currentOwners = { ...plannedOwners, ...(owners ?? {}) }
       // Every possible owner, in a stable order that also fixes each member colour.
       const allIds = [
@@ -3413,30 +3413,61 @@ window.__ModuleLoader__.load({
           return [id, uniform ? first : fallback]
         }),
       )
-      const currentRoutes = routes ?? plannedRoutes
-      const routeOf = (id) => currentRoutes[id] ?? routeFields(presetOf(id))
+      const plannedRouteOf = (id) => plannedRoutes[id] ?? routeFields(presetOf(id))
+      const effortSupported = (provider, model, effort) => {
+        if (!effort) return true
+        if (!model) return false
+        const known = models?.providers?.find((p) => p.id === provider)?.models.find((m) => m.id === model)
+        return !known || known.efforts.some((e) => e.id === effort)
+      }
+      const patchRouteDelta = (prev, before, next) => {
+        const modelChanged = next.provider !== before.provider || next.model !== before.model
+        const effortChanged = next.reasoningEffort !== before.reasoningEffort
+        if (!modelChanged && !effortChanged) return null
+        const delta = { ...(prev ?? {}) }
+        if (modelChanged) {
+          delta.provider = next.provider
+          delta.model = next.model
+        }
+        if (effortChanged) delta.reasoningEffort = next.reasoningEffort
+        return delta
+      }
+      const resolveRoute = (id, map) => {
+        const base = plannedRouteOf(id)
+        const delta = map?.[id]
+        if (!delta) return base
+        const merged = { ...base, ...delta }
+        return effortSupported(merged.provider, merged.model, merged.reasoningEffort)
+          ? merged
+          : { ...merged, reasoningEffort: '' }
+      }
+      const routeOf = (id) => resolveRoute(id, routes)
       const owned = (id) => run.tickets.filter((t) => currentOwners[t.id] === id)
       const manifestRoute = (t) => {
         const owner = plannedOwners[t.id]
         if (currentOwners[t.id] !== owner || !t.route) return null
         const planned = routeFields(t.route)
-        if (!hasRoute(planned) || sameRoute(planned, plannedRoutes[owner] ?? routeFields(presetOf(owner)))) return null
+        if (!hasRoute(planned) || sameRoute(planned, plannedRouteOf(owner))) return null
         return planned
       }
       const ticketEdit = (t) => {
+        const owner = currentOwners[t.id]
         const edit = ticketRoutes.get(t.id)
-        if (edit?.owner === currentOwners[t.id]) return edit.fields
+        if (edit?.owner === owner) {
+          if (edit.fields === null) return null
+          const manifest = edit.clearedManifest ? null : manifestRoute(t)
+          return manifest ? { ...manifest, ...edit.fields } : edit.fields
+        }
         return manifestRoute(t)
       }
       const ticketRoute = (t) => {
         const fields = ticketEdit(t)
         const route = { ...routeOf(currentOwners[t.id]), ...fields }
-        const known = models?.providers?.find((p) => p.id === route.provider)?.models.find((m) => m.id === route.model)
-        const incompatible = Boolean(fields && route.reasoningEffort &&
-          (!route.model || (known && !known.efforts.some((e) => e.id === route.reasoningEffort))))
+        const incompatible = Boolean(fields && !effortSupported(route.provider, route.model, route.reasoningEffort))
         return { route: incompatible ? { ...route, reasoningEffort: '' } : route, incompatible }
       }
       const dropTicketRoute = (id) => setTicketRoutes((old) => {
+        if (!old.has(id)) return old
         const next = new Map(old)
         next.delete(id)
         return next
@@ -3454,8 +3485,14 @@ window.__ModuleLoader__.load({
         fn(next)
         const modelChanged = next.provider !== before.provider || next.model !== before.model
         if (!modelChanged && next.reasoningEffort === before.reasoningEffort) return
-        const fields = modelChanged ? next : { ...ticketEdit(t), reasoningEffort: next.reasoningEffort }
-        setTicketRoutes((old) => new Map(old).set(t.id, { owner, fields }))
+        setTicketRoutes((old) => {
+          const prev = old.get(t.id)
+          const sameOwner = prev?.owner === owner
+          const clearedManifest = Boolean(sameOwner && (prev.fields === null || prev.clearedManifest))
+          const fields = patchRouteDelta(sameOwner ? prev.fields : null, before, next)
+          if (!fields) return old
+          return new Map(old).set(t.id, clearedManifest ? { owner, fields, clearedManifest: true } : { owner, fields })
+        })
         setEffortNotice(modelChanged && before.reasoningEffort && !next.reasoningEffort
           ? t.id + '：新模型不支持原思考强度，已设为模型默认。' : '')
       }
@@ -3496,7 +3533,12 @@ window.__ModuleLoader__.load({
         users: run.tickets.filter((t) => (t.verify ?? []).includes(id)).map((t) => t.id),
       }))
       const unchecked = run.tickets.filter((t) => !t.finalVerifier && !(t.verify ?? []).length).map((t) => t.id)
-      const changed = owners !== null || routes !== null || ticketRoutes.size > 0 || clones.length > 0
+      const changed = Boolean(
+        (owners && Object.keys(owners).length) ||
+        (routes && Object.keys(routes).length) ||
+        ticketRoutes.size > 0 ||
+        clones.length > 0,
+      )
       // A poll replaced the plan under review. Name the ticket difference when
       // it is cheap to compute; a change from preset or check edits has none.
       const planChanged = pinnedRevision !== run.revision
@@ -3516,41 +3558,55 @@ window.__ModuleLoader__.load({
         setPinnedIds(currentIds)
         setError('')
       }
-      const allChecked = memberIds.length > 0 && memberIds.every((id) => checked.has(id))
+      const checkedMembers = memberIds.filter((id) => checked.has(id))
+      const allChecked = memberIds.length > 0 && checkedMembers.length === memberIds.length
       const toggle = (id) =>
         setChecked((old) => {
           const next = new Set(old)
           if (!next.delete(id)) next.add(id)
           return next
         })
-      // A member row changes only that member.
+      // A member row changes only that member's edited fields, leaving other
+      // members and unedited fields free to follow plan refreshes.
       const changeRoute = (id, fn) => {
         const before = routeOf(id)
         const next = { ...before }
         fn(next)
-        setRoutes((old) => ({ ...(old ?? plannedRoutes), [id]: next }))
-        setEffortNotice(before.reasoningEffort && !next.reasoningEffort &&
-          (before.provider !== next.provider || before.model !== next.model)
+        const modelChanged = next.provider !== before.provider || next.model !== before.model
+        if (!modelChanged && next.reasoningEffort === before.reasoningEffort) return
+        setRoutes((old) => {
+          const delta = patchRouteDelta(old?.[id], before, next)
+          return delta ? { ...(old ?? {}), [id]: delta } : old
+        })
+        setEffortNotice(before.reasoningEffort && !next.reasoningEffort && modelChanged
           ? nameOf(id) + '：新模型不支持原思考强度，已设为模型默认。' : '')
       }
-      // The header picker writes to every checked member.
-      const changeChecked = (fn) =>
-        setRoutes((old) => {
-          const next = structuredClone(old ?? plannedRoutes)
-          for (const member of checked) {
-            next[member] = { ...(next[member] ?? routeFields(presetOf(member))) }
-            fn(next[member])
-          }
-          return next
-        })
+      // The header picker writes only the edited fields to checked members.
       const bulkModel = (provider, model) => {
         setBulk({ provider, model, reasoningEffort: '', effortSet: false })
-        changeChecked((r) => Object.assign(r, { provider, model, reasoningEffort: '' }))
+        setRoutes((old) => {
+          const next = { ...(old ?? {}) }
+          let touched = false
+          for (const member of checkedMembers) {
+            const before = resolveRoute(member, old)
+            const delta = { ...(old?.[member] ?? {}), provider, model }
+            if (!effortSupported(provider, model, before.reasoningEffort)) delta.reasoningEffort = ''
+            next[member] = delta
+            touched = true
+          }
+          return touched ? next : old
+        })
       }
       const bulkEffort = (reasoningEffort) => {
         setBulk((old) => ({ ...old, reasoningEffort, effortSet: true }))
-        changeChecked((r) => {
-          r.reasoningEffort = reasoningEffort
+        setRoutes((old) => {
+          const next = { ...(old ?? {}) }
+          let touched = false
+          for (const member of checkedMembers) {
+            next[member] = { ...(old?.[member] ?? {}), reasoningEffort }
+            touched = true
+          }
+          return touched ? next : old
         })
       }
       const inFlight = useRef(false)
@@ -3688,10 +3744,10 @@ window.__ModuleLoader__.load({
                 disabled: busy,
                 onChange: (e) => setChecked(e.target.checked ? new Set(memberIds) : new Set()),
               }),
-              h('h4', null, 'Agent 模板', checked.size > 0 && h('small', { className: 'dtd-hint' }, ' 已选 ' + checked.size)),
+              h('h4', null, 'Agent 模板', checkedMembers.length > 0 && h('small', { className: 'dtd-hint' }, ' 已选 ' + checkedMembers.length)),
             ),
             h('span', { className: 'dtd-hint dtd-member-head-tasks' }, 'Worker 实例（工单）'),
-            checked.size > 0
+            checkedMembers.length > 0
               ? h(BulkPicker, { bulk, catalog: models, disabled: busy, onModel: bulkModel, onEffort: bulkEffort })
               : [h('span', { key: 'm', className: 'dtd-hint' }, '模型'), h('span', { key: 'e', className: 'dtd-hint' }, '思考强度')],
           ),
@@ -3823,7 +3879,7 @@ window.__ModuleLoader__.load({
                           const nextOwner = e.target.value
                           dropTicketRoute(t.id)
                           setEffortNotice('')
-                          setOwners((old) => ({ ...(old ?? plannedOwners), [t.id]: nextOwner }))
+                          setOwners((old) => ({ ...(old ?? {}), [t.id]: nextOwner }))
                           openMemberGroup(nextOwner)
                         },
                       },
@@ -3888,6 +3944,7 @@ window.__ModuleLoader__.load({
                   setOwners(null)
                   setRoutes(null)
                   setTicketRoutes(new Map())
+                  setBulk(null)
                   setEffortNotice('')
                   setClones([])
                 },
