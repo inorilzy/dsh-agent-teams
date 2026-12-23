@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { routeKey } from './agents.mjs'
 import { classifyTicketWait } from './run-diagnostics.mjs'
 import { fileOverlaps, isReadOnlyTicket } from './selection.mjs'
-import { approvedRouteOf, DELIVERY_MODES, effectiveWorkerLimit, END_MODES, integrationOf, latestModelRoutes, latestUndeclared, latestWorkerReports, latestWorkerResults, planRevision, readDeliveryConfig, readDeliveryState, readIntegrity, readSupersessions, readWorkerLimit } from './store.mjs'
+import { approvedRouteOf, DELIVERY_MODES, effectiveWorkerLimit, END_MODES, integrationOf, latestModelRoutes, latestUndeclared, latestWorkerReports, latestWorkerResults, planRevision, READ_ONLY_REPORT_ARTIFACT, readDeliveryConfig, readDeliveryState, readIntegrity, readSupersessions, readWorkerLimit } from './store.mjs'
 import { runTiming } from './timing.mjs'
 import { workerReportView } from './handoffs.mjs'
 import { publicWorkerLifecycle, readWorkerLifecycles } from './lifecycle.mjs'
@@ -437,6 +437,7 @@ export class RunCatalog {
             title: t.title,
             kind: t.kind ?? null,
             kindInferred: Boolean(t.kindInferred),
+            hasUserProduces: Boolean(t.hasUserProduces),
             readOnly: t.readOnly ?? isReadOnlyTicket(t),
             status: t.status,
             agent: t.agent ?? null,
@@ -566,6 +567,7 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
           `SELECT id,json_extract(definition,'$.title') AS title,
         json_extract(definition,'$.kind') AS kind,
         json_extract(definition,'$.kindInferred') AS kindInferred,
+        json_extract(definition,'$.produces') AS produces,
         json_extract(definition,'$.fanoutFrom') AS fanoutFrom,
         json_extract(definition,'$.instanceLabel') AS instanceLabel,
         json_extract(definition,'$.dependsOn') AS deps,json_extract(definition,'$.verify') AS checkIds,
@@ -578,10 +580,11 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
         json_extract(definition,'$.agentSpec') AS frozenRoute FROM tickets ORDER BY position`,
         )
         .all()
-        .map(({ deps, checkIds, declared, provider, modelId, frozenRoute, verifier, replaces, replaceReason, ...row }) => ({
+        .map(({ deps, checkIds, declared, produces, provider, modelId, frozenRoute, verifier, replaces, replaceReason, ...row }) => ({
           ...row,
           kind: row.kind ?? null,
           kindInferred: Boolean(row.kindInferred),
+          hasUserProduces: Boolean(produces && JSON.parse(produces).some((name) => !row.kindInferred || name !== READ_ONLY_REPORT_ARTIFACT)),
           readOnly: isReadOnlyTicket(row),
           fanoutFrom: row.fanoutFrom ?? null,
           instanceLabel: row.instanceLabel ?? null,

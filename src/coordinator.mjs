@@ -1697,6 +1697,7 @@ export class Coordinator {
           title,
           kind: kind ?? null,
           kindInferred: Boolean(t.kindInferred),
+          hasUserProduces: Boolean(t.produces?.some((name) => !t.kindInferred || name !== READ_ONLY_REPORT_ARTIFACT)),
           readOnly: isReadOnlyTicket(t),
           status,
           waitReason,

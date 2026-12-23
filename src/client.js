@@ -1805,11 +1805,11 @@ window.__ModuleLoader__.load({
     const autoReadOnlyKinds = { reviewer: 'review', auditor: 'audit', explorer: 'explore' }
     function effectiveKind(ticket, ownerId) {
       if (typeof ticket?.kind === 'string' && ticket.kind.trim() && !ticket.kindInferred) return ticket.kind.trim().toLowerCase()
-      const produces = (ticket?.produces ?? []).filter((p) =>
+      const hasProduces = ticket?.hasUserProduces ?? (ticket?.produces ?? []).some((p) =>
         !ticket?.kindInferred || (typeof p === 'string' ? p : p?.name) !== 'report.md')
       const hasFiles = (ticket?.files ?? []).some((f) => typeof f === 'string' && f.trim())
       const agent = typeof ownerId === 'string' ? ownerId.trim() : ''
-      if (ticket?.finalVerifier || ticket?.final_verifier || hasFiles || produces.length || (ticket?.verify ?? []).length) return undefined
+      if (ticket?.finalVerifier || ticket?.final_verifier || hasFiles || hasProduces || (ticket?.verify ?? []).length) return undefined
       return Object.hasOwn(autoReadOnlyKinds, agent) ? autoReadOnlyKinds[agent] : undefined
     }
 
