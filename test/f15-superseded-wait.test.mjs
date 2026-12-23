@@ -339,7 +339,9 @@ test('F15: live Coordinator snapshot and RunCatalog align on valid supersession,
   assert.deepEqual(okBoard.waitReason, { kind: 'budget' })
   assert.equal(okSnap.runDiagnosis?.kind, 'budget')
 
-  // Cold read on the same ledger file clears dependency wait cleanly.
-  const coldOk = readLedger(ledgerFile, ledgerMeta, true, 16, {}, Date.now()).tickets.find((r) => r.id === 'final-verify')
-  assert.equal(coldOk.waitReason, null)
+  // Cold read on the same ledger file clears dependency wait and reports the persisted budget block.
+  const coldRead = readLedger(ledgerFile, ledgerMeta, true, 16, {}, Date.now())
+  assert.equal(coldRead.budget?.blocked, true)
+  const coldOk = coldRead.tickets.find((r) => r.id === 'final-verify')
+  assert.deepEqual(coldOk.waitReason, { kind: 'budget' })
 })

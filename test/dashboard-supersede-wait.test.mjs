@@ -93,7 +93,7 @@ test('the catalog keeps the legacy shape of a live replacement record without mo
       supersessions: { A: { replacementId: 'C', reason: 'old' },
         B: { replacementId: 'C', reason: 'new', mode: 'auto', actor: 'dag_add', hidden: true } },
       tickets: [{ id: 'A', status: 'CANCELLED', supersedes: [] }, { id: 'B', status: 'CANCELLED' },
-        { id: 'C', status: 'INTEGRATED', supersedes: ['B'], supersedeReason: 'new' }],
+        { id: 'C', status: 'INTEGRATED', landedSha: 'b'.repeat(40), supersedes: ['B'], supersedeReason: 'new' }],
     }),
   }, null)
   assert.deepEqual(selected.supersessions, { A: { replacementId: 'C', reason: 'old' },
