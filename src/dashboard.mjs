@@ -15,6 +15,7 @@ import { mailboxSummaries, readMailbox } from './mailbox.mjs'
 import { specSnapshotSummary } from './spec-snapshot.mjs'
 import { reviewCandidate } from './review-gate.mjs'
 import { readFinalChecks, readFinalVerification } from './final-verification.mjs'
+import { usageSummary, validCostMicros } from './usage-ledger.mjs'
 
 const route = '/api/agent-teams.dashboard'
 const noStore = { 'cache-control': 'no-store' }
@@ -356,21 +357,35 @@ export class RunCatalog {
         const valid = effectiveSupersessions(data.supersessions, ticketById)
         const dropped = rawEntries.filter(([id]) => !valid.has(id))
         if (dropped.length) {
-          const counts = { ...(data.counts ?? {}) }
-          if (Object.hasOwn(counts, 'SUPERSEDED')) {
-            const prev = counts.SUPERSEDED
-            const next = Math.max(0, prev - dropped.length)
-            const restored = Math.min(prev - next, dropped.filter(([id]) => ticketById.get(id)?.status === 'CANCELLED').length)
-            if (next > 0) counts.SUPERSEDED = next
-            else delete counts.SUPERSEDED
-            if (restored) counts.CANCELLED = (counts.CANCELLED ?? 0) + restored
+          const counts = {}
+          for (const t of data.tickets) counts[t.status] = (counts[t.status] ?? 0) + 1
+          if (valid.size) {
+            counts.SUPERSEDED = valid.size
+            counts.CANCELLED = Math.max(0, (counts.CANCELLED ?? 0) - valid.size)
           }
+          const filteredSupersessions = valid.size ? Object.fromEntries(valid) : undefined
+          const budgetBlocked = Boolean(data.budget?.blocked)
+          const tickets = data.tickets.map((t) => {
+            if (!t.finalVerifier || t.status !== 'PENDING') return t
+            return {
+              ...t,
+              waitReason: classifyTicketWait(t, {
+                mode: data.mode,
+                byId: ticketById,
+                supersessions: filteredSupersessions,
+                budgetBlocked,
+                concurrency: data.concurrency ?? null,
+                now,
+              }),
+            }
+          })
           const { supersessions: _ignored, ...rest } = data
           data = {
             ...rest,
             counts,
+            tickets,
             complete: Boolean(data.complete && dropped.every(([id]) => ticketById.get(id)?.status === 'INTEGRATED')),
-            ...(valid.size ? { supersessions: Object.fromEntries(valid) } : {}),
+            ...(filteredSupersessions ? { supersessions: filteredSupersessions } : {}),
           }
         }
       }
@@ -510,6 +525,72 @@ export class RunCatalog {
   }
 }
 
+function parseObservation(raw) {
+  try {
+    return JSON.parse(raw)
+  } catch {
+    return null
+  }
+}
+
+// Read persisted usage/budget summaries in read-only mode, tolerating older
+// ledgers that predate worker_usage or budget_reservations and malformed rows.
+function readColdUsageAndBudget(db, budgetPolicy) {
+  const hasTable = (name) => Boolean(
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name),
+  )
+  const usageRows = hasTable('worker_usage')
+    ? db.prepare('SELECT lease,observation FROM worker_usage').all()
+    : []
+  const observations = usageRows.map((row) => parseObservation(row.observation))
+  const usage = usageSummary(observations)
+
+  const validPolicy =
+    budgetPolicy && typeof budgetPolicy === 'object' && !Array.isArray(budgetPolicy) &&
+    Number.isSafeInteger(budgetPolicy.capMicros) && Number.isSafeInteger(budgetPolicy.perAttemptMicros) &&
+    budgetPolicy.perAttemptMicros > 0 && budgetPolicy.capMicros >= budgetPolicy.perAttemptMicros &&
+    budgetPolicy.capMicros <= 1_000_000_000_000
+      ? { capMicros: budgetPolicy.capMicros, perAttemptMicros: budgetPolicy.perAttemptMicros }
+      : null
+  if (!validPolicy) return { usage, budget: null }
+
+  const byLease = new Map()
+  for (let i = 0; i < usageRows.length; i++) {
+    const lease = usageRows[i].lease
+    const entry = byLease.get(lease) ?? { observed: 0, unknown: 0 }
+    const micros = validCostMicros(observations[i]?.cost)
+    if (micros === null) entry.unknown++
+    else entry.observed += micros
+    byLease.set(lease, entry)
+  }
+  const reservationRows = hasTable('budget_reservations')
+    ? db.prepare('SELECT * FROM budget_reservations ORDER BY rowid').all()
+    : []
+  const reservations = reservationRows.map((r) => ({
+    ...r,
+    ...(byLease.get(r.lease) ?? { observed: 0, unknown: 0 }),
+  }))
+  let spentMicros = 0
+  let reservedMicros = 0
+  for (const r of reservations) {
+    const actual = r.actual ?? null
+    spentMicros += Math.max(actual ?? 0, r.observed)
+    if (actual === null) reservedMicros += Math.max(0, r.reserved - r.observed)
+  }
+  return {
+    usage,
+    budget: {
+      ...validPolicy,
+      spentMicros,
+      reservedMicros,
+      unsettled: reservations.filter((r) => (r.actual ?? null) === null).length,
+      overcommitted: spentMicros + reservedMicros > validPolicy.capMicros,
+      blocked: spentMicros + reservedMicros + validPolicy.perAttemptMicros > validPolicy.capMicros,
+      reservations: reservations.map(({ lease, ...r }) => r),
+    },
+  }
+}
+
 // Read one ledger. `detail` also loads each ticket row; otherwise only the run
 // summary and the evidence needed to decide completion are read. Exported so the history benchmark can measure
 // the pre-cache cost without duplicating the queries.
@@ -592,9 +673,13 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
       // One shared read of the integrity rows: the same rows RunStore.integrity()
       // returns, so the append list and plan revision cannot drift from the writer.
       const integrity = readIntegrity(db)
+      const manifest = JSON.parse(integrity.run.manifest)
+      const { usage, budget } = readColdUsageAndBudget(db, manifest.budget)
+      result.usage = usage
+      if (budget) result.budget = budget
       if (supersessions.size) result.supersessions = Object.fromEntries(supersessions)
       if (finalVerification) result.finalVerification = finalVerification
-      result.integration = integrationOf(JSON.parse(integrity.run.manifest))
+      result.integration = integrationOf(manifest)
       const appended = new Map(integrity.appended.map((r) => [r.ticketId, r.createdAt]))
       const workerResults = latestWorkerResults(db)
       const undeclared = latestUndeclared(db)
@@ -657,8 +742,9 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
       // Cold/unattached reads compute only static wait reasons (staged, paused,
       // unmet dependencies, retry cooldown) and omit live concurrency occupancy.
       const byId = new Map(result.tickets.map((t) => [t.id, t]))
+      const budgetBlocked = Boolean(budget?.blocked)
       for (const t of result.tickets) {
-        t.waitReason = classifyTicketWait(t, { mode: run.mode, byId, supersessions, now })
+        t.waitReason = classifyTicketWait(t, { mode: run.mode, byId, supersessions, budgetBlocked, now })
       }
       result.presets = presetsView(agents)
       // The same rule as Coordinator#_snapshot, from the same ticket fields.
@@ -670,7 +756,7 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
       }
       // A plan waiting for approval shows the captain's commands even before its captain reopens.
       if (run.mode === 'staged') {
-        const checks = JSON.parse(integrity.run.manifest).checks ?? {}
+        const checks = manifest.checks ?? {}
         result.checks = checks
         result.planChecks = Object.keys(checks)
         // The same revision RunStore.revision() computes, built from the shared
@@ -870,6 +956,11 @@ async function checkChoices(choices, getLlm, { isTickets = false } = {}) {
     if (isTickets) {
       if (!isSafeId(c.id)) throw new ChoiceError('id is not a safe ticket ID: ' + String(c.id ?? ''))
       const lowerId = c.id.toLowerCase()
+      if (lowerId === 'captain') {
+        throw new ChoiceError(
+          'id "' + c.id + '" is reserved for the mailbox captain recipient (case-insensitive); choose another ticket ID',
+        )
+      }
       if (seenIds.has(lowerId)) throw new ChoiceError('Duplicate ticket ID in approval: ' + c.id)
       seenIds.add(lowerId)
       if (c.cloneOf !== undefined) {

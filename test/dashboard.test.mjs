@@ -1197,7 +1197,7 @@ test('selected live view separates replacements and exposes only the current ver
       counts: { SUPERSEDED: 1, CANCELLED: 0, INTEGRATED: 1, PENDING: 1, NEEDS_ATTENTION: 1 },
       supersessions: { A: { replacementId: 'B', reason: 'absorbed', hidden: true } },
       tickets: [
-        { id: 'A', status: 'CANCELLED' }, { id: 'B', status: 'INTEGRATED' },
+        { id: 'A', status: 'CANCELLED' }, { id: 'B', status: 'INTEGRATED', landedSha: tipSha },
         { id: 'V', status: 'NEEDS_ATTENTION', finalVerifier: true, attempt: 2 },
         { id: 'W', status: 'PENDING', finalVerifier: true, dependsOn: ['A', 'B'] },
       ],
