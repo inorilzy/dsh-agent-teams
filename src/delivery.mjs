@@ -28,6 +28,38 @@ export function parseRemoteHost(remoteUrl) {
   return ''
 }
 
+/** Extract { host, owner, name } from a hosted HTTPS, HTTP, SSH, or SCP-style 2-segment remote URL. */
+export function parseRemoteRepo(remoteUrl) {
+  if (typeof remoteUrl !== 'string') return null
+  const trimmed = remoteUrl.trim()
+  if (!trimmed) return null
+  let host = ''
+  let path = ''
+  if (/^(?:https?|ssh|git):\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed)
+      host = parsed.hostname.toLowerCase()
+      path = parsed.pathname
+    } catch {
+      return null
+    }
+  } else if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
+    return null
+  } else if (/^[A-Za-z]:[\\/]/.test(trimmed)) {
+    return null
+  } else {
+    const scp = /^(?:[^@\s/]+@)?(\[[^\]]+\]|[^:\s/]+):(.+)$/.exec(trimmed)
+    if (!scp) return null
+    host = scp[1].replace(/^\[|\]$/g, '').toLowerCase()
+    path = scp[2]
+  }
+  if (!host) return null
+  const cleaned = path.replace(/^\/+/, '').replace(/\/+$/, '').replace(/\.git$/i, '')
+  const parts = cleaned.split('/').filter(Boolean)
+  if (parts.length !== 2) return null
+  return { host, owner: parts[0], name: parts[1] }
+}
+
 /**
  * Determine which PR/MR provider to use:
  * - explicit 'github' or 'gitlab' wins;
@@ -53,17 +85,106 @@ export function sanitizePushOptionValue(value, maxLen = 200) {
 /** Parse a GitLab MR URL and IID from `git push` stdout/stderr banners. */
 export function parseGitLabMrOutput(output) {
   const text = String(output ?? '')
-  const match = /(https?:\/\/[^\s"'<>()]+?\/(?:-\/)?merge_requests\/(\d+))/i.exec(text)
+  const match = /(https?:\/\/[^\s"'<>()]+?\/(?:-\/)?merge_requests\/(\d+))(?:[.,;:!?]*(?:\s|$|["'<>()]))/i.exec(text)
   if (!match) return { url: null, number: null }
-  return { url: match[1].replace(/[.,;:]+$/, ''), number: Number(match[2]) }
+  const number = Number(match[2])
+  if (!Number.isSafeInteger(number) || number <= 0) return { url: null, number: null }
+  return { url: match[1].replace(/[.,;:]+$/, ''), number }
 }
 
 /** Parse a GitHub PR URL and number from `gh pr create` stdout. */
 export function parseGitHubPrUrl(output) {
   const text = String(output ?? '')
-  const match = /(https?:\/\/[^\s"'<>()]+?\/pull\/(\d+))/i.exec(text)
+  const match = /(https?:\/\/[^\s"'<>()]+?\/pull\/(\d+))(?:[.,;:!?]*(?:\s|$|["'<>()]))/i.exec(text)
   if (!match) return { url: null, number: null }
-  return { url: match[1].replace(/[.,;:]+$/, ''), number: Number(match[2]) }
+  const number = Number(match[2])
+  if (!Number.isSafeInteger(number) || number <= 0) return { url: null, number: null }
+  return { url: match[1].replace(/[.,;:]+$/, ''), number }
+}
+
+const shaPattern = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i
+
+function parseGitHubPrRepo(prUrl) {
+  if (typeof prUrl !== 'string') return null
+  let parsed
+  try {
+    parsed = new URL(prUrl.trim())
+  } catch {
+    return null
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+  const match = /^\/([^/]+)\/([^/]+)\/pull\/(\d+)\/?$/.exec(parsed.pathname)
+  if (!match) return null
+  const number = Number(match[3])
+  if (!Number.isSafeInteger(number) || number <= 0) return null
+  return {
+    url: parsed.origin + '/' + match[1] + '/' + match[2] + '/pull/' + number,
+    host: parsed.hostname.toLowerCase(),
+    owner: match[1],
+    name: match[2],
+    number,
+  }
+}
+
+function classifyGitHubPrCandidate(pr, { targetBranch, branch, tipSha, remoteRepo }) {
+  if (!pr || typeof pr !== 'object') return { kind: 'ignore' }
+  if (pr.state !== undefined && String(pr.state).toUpperCase() !== 'OPEN') return { kind: 'ignore' }
+
+  const baseRefName = typeof pr.baseRefName === 'string' ? pr.baseRefName : null
+  const headRefName = typeof pr.headRefName === 'string' ? pr.headRefName : null
+  if (baseRefName !== null && baseRefName !== targetBranch) return { kind: 'ignore' }
+  if (headRefName !== null && headRefName !== branch) return { kind: 'ignore' }
+
+  const parsedUrl = parseGitHubPrRepo(pr.url)
+  const headOwner = typeof pr.headRepositoryOwner?.login === 'string' ? pr.headRepositoryOwner.login.trim() : ''
+  const headName = typeof pr.headRepository?.name === 'string' ? pr.headRepository.name.trim() : ''
+  const headRepoKey = headOwner && headName ? (headOwner + '/' + headName).toLowerCase() : null
+  const baseRepoKey = parsedUrl ? (parsedUrl.owner + '/' + parsedUrl.name).toLowerCase() : null
+  const remoteRepoKey = remoteRepo ? (remoteRepo.owner + '/' + remoteRepo.name).toLowerCase() : null
+
+  if (remoteRepo) {
+    if (parsedUrl && parsedUrl.host !== remoteRepo.host) return { kind: 'ignore' }
+    if (headRepoKey && headRepoKey !== remoteRepoKey) return { kind: 'ignore' }
+    if (pr.isCrossRepository === true && baseRepoKey === remoteRepoKey) return { kind: 'ignore' }
+  } else {
+    if (pr.isCrossRepository === true) return { kind: 'ignore' }
+    if (headRepoKey && baseRepoKey && headRepoKey !== baseRepoKey) return { kind: 'ignore' }
+  }
+
+  const sameSlot =
+    baseRefName === targetBranch &&
+    headRefName === branch &&
+    Boolean(headRepoKey) &&
+    (remoteRepoKey ? headRepoKey === remoteRepoKey : Boolean(baseRepoKey && headRepoKey === baseRepoKey))
+
+  if (!sameSlot) return { kind: 'ignore' }
+
+  if (!parsedUrl || !Number.isSafeInteger(pr.number) || pr.number !== parsedUrl.number) {
+    return { kind: 'conflict', reason: '已存在同源同目标的开放 PR，但缺少有效的 PR 链接或编号，无法确认复用' }
+  }
+  if (typeof pr.isCrossRepository !== 'boolean') {
+    return { kind: 'conflict', reason: '已存在开放 PR #' + pr.number + '，但缺少 isCrossRepository 字段，无法确认来源仓库身份' }
+  }
+  const expectedCross = headRepoKey !== baseRepoKey
+  if (pr.isCrossRepository !== expectedCross) {
+    return { kind: 'conflict', reason: '已存在开放 PR #' + pr.number + '，但仓库来源标记与仓库信息不一致，无法确认复用' }
+  }
+  if (typeof pr.isDraft !== 'boolean') {
+    return { kind: 'conflict', reason: '已存在开放 PR #' + pr.number + '，但缺少 isDraft 状态字段，无法确认草稿状态' }
+  }
+  const headOid = typeof pr.headRefOid === 'string' ? pr.headRefOid.trim() : ''
+  if (!shaPattern.test(headOid)) {
+    return { kind: 'conflict', reason: '已存在开放 PR #' + pr.number + '，但缺少有效的 headRefOid，无法核对提交 SHA' }
+  }
+  if (headOid.toLowerCase() !== tipSha.toLowerCase()) {
+    return {
+      kind: 'conflict',
+      reason:
+        '已存在开放 PR #' + pr.number + '（' + parsedUrl.url + '），但其 HEAD 提交为 ' +
+        headOid.slice(0, 12) + '，与本次推送的 ' + tipSha.slice(0, 12) + ' 不一致，未复用',
+    }
+  }
+  return { kind: 'match', pr: { url: parsedUrl.url, number: pr.number, draft: pr.isDraft } }
 }
 
 /** Build concise title/body/single-line description for a run's Draft PR or MR. */
@@ -144,32 +265,93 @@ export async function createDraftPr(
     try {
       await git.pushBranch(repo, { remote, ref: targetRef, expectedSha: tipSha })
     } catch (err) {
-      return { ok: false, provider, error: '推送集成分支失败：' + errorText(err) }
+      return { ok: false, pushed: false, provider, branch, remote, targetBranch, error: '推送集成分支失败：' + errorText(err) }
     }
+    const remoteRepo = parseRemoteRepo(url)
     try {
       const existingList = await gh(repo.root, [
-        'pr', 'list', '--head', branch, '--state', 'open', '--json', 'url,number,isDraft', '--limit', '1',
+        'pr',
+        'list',
+        '--base',
+        targetBranch,
+        '--head',
+        branch,
+        '--state',
+        'open',
+        '--json',
+        'url,number,isDraft,baseRefName,headRefName,headRefOid,isCrossRepository,headRepository,headRepositoryOwner',
+        '--limit',
+        '100',
       ])
-      const existing = Array.isArray(existingList) ? existingList[0] : null
-      if (existing?.url) {
+      if (existingList !== null && !Array.isArray(existingList)) {
         return {
-          ok: true,
+          ok: false,
+          pushed: true,
           provider,
           branch,
           remote,
           targetBranch,
-          url: existing.url,
-          number: Number.isSafeInteger(existing.number) ? existing.number : null,
-          draft: existing.isDraft !== false,
+          error: 'gh pr list 返回了非数组结果，无法核对现有开放 PR 身份',
+        }
+      }
+      const matches = []
+      const seenUrls = new Set()
+      const conflicts = []
+      for (const item of existingList ?? []) {
+        const verdict = classifyGitHubPrCandidate(item, { targetBranch, branch, tipSha, remoteRepo })
+        if (verdict.kind === 'match' && !seenUrls.has(verdict.pr.url)) {
+          seenUrls.add(verdict.pr.url)
+          matches.push(verdict.pr)
+        } else if (verdict.kind === 'conflict') {
+          conflicts.push(verdict.reason)
+        }
+      }
+      if (matches.length === 1) {
+        return {
+          ok: true,
+          pushed: true,
+          provider,
+          branch,
+          remote,
+          targetBranch,
+          url: matches[0].url,
+          number: matches[0].number,
+          draft: matches[0].draft,
           reused: true,
         }
+      }
+      if (matches.length > 1) {
+        return {
+          ok: false,
+          pushed: true,
+          provider,
+          branch,
+          remote,
+          targetBranch,
+          error: '找到多个身份匹配的开放 GitHub PR（' + matches.map((m) => '#' + m.number).join(', ') + '），无法确定应复用哪一条',
+        }
+      }
+      if (conflicts.length > 0) {
+        return { ok: false, pushed: true, provider, branch, remote, targetBranch, error: conflicts[0] }
       }
       const created = await ghText(repo.root, [
         'pr', 'create', '--draft', '--base', targetBranch, '--head', branch, '--title', title, '--body', body,
       ])
       const parsed = parseGitHubPrUrl(created)
+      if (!parsed.url || !Number.isSafeInteger(parsed.number) || parsed.number <= 0) {
+        return {
+          ok: false,
+          pushed: true,
+          provider,
+          branch,
+          remote,
+          targetBranch,
+          error: '已推送分支 ' + branch + '，但未能从 gh pr create 输出解析到有效的 GitHub PR 链接，请先在 GitHub 核对',
+        }
+      }
       return {
         ok: true,
+        pushed: true,
         provider,
         branch,
         remote,
@@ -179,7 +361,7 @@ export async function createDraftPr(
         draft: true,
       }
     } catch (err) {
-      return { ok: false, provider, error: '创建 GitHub Draft PR 失败：' + errorText(err) }
+      return { ok: false, pushed: true, provider, branch, remote, targetBranch, error: '创建 GitHub Draft PR 失败：' + errorText(err) }
     }
   }
 
@@ -195,9 +377,34 @@ export async function createDraftPr(
   ]
   try {
     const out = await git.pushBranch(repo, { remote, ref: targetRef, expectedSha: tipSha, pushOptions })
-    const parsed = parseGitLabMrOutput((out.stderr ?? '') + '\n' + (out.stdout ?? ''))
+    const combined = (out.stderr ?? '') + '\n' + (out.stdout ?? '')
+    const parsed = parseGitLabMrOutput(combined)
+    if (!parsed.url || !Number.isSafeInteger(parsed.number) || parsed.number <= 0) {
+      const upToDate = /Everything up-to-date/i.test(combined)
+      const shortSha = tipSha.slice(0, 12)
+      return {
+        ok: false,
+        pushed: true,
+        mrConfirmed: false,
+        reason: 'mr_unconfirmed',
+        upToDate,
+        provider,
+        branch,
+        remote,
+        targetBranch,
+        tipSha,
+        url: null,
+        number: null,
+        draft: true,
+        error: upToDate
+          ? '远端 ' + remote + ' 分支 ' + branch + ' 已指向提交 ' + shortSha + '（Everything up-to-date），未返回 GitLab MR 链接，无法确认目标分支 ' + targetBranch + ' 的 MR 状态，请先在 GitLab 核对'
+          : '已将提交 ' + shortSha + ' 推送到 ' + remote + '/' + branch + '，但远端未返回 GitLab MR 链接，无法确认目标分支 ' + targetBranch + ' 的 MR 已创建，请先在 GitLab 核对',
+      }
+    }
     return {
       ok: true,
+      pushed: true,
+      mrConfirmed: true,
       provider,
       branch,
       remote,
@@ -211,7 +418,12 @@ export async function createDraftPr(
     const unsupported = /does not support push options|push options are not supported/i.test(detail)
     return {
       ok: false,
+      pushed: false,
+      mrConfirmed: false,
       provider,
+      branch,
+      remote,
+      targetBranch,
       error: unsupported
         ? '远端 Git 服务器不支持 Git push options（merge_request.create），请检查 GitLab 服务端配置：' + detail
         : '推送并创建 GitLab Draft MR 失败：' + detail,

@@ -46,6 +46,7 @@ async function initBareRemote(dir, { withGitLabHook = false, captureFile = null 
   await runGit(dir, 'init', '--bare', '-b', 'main')
   await runGit(dir, 'config', 'receive.advertisePushOptions', 'true')
   if (withGitLabHook && captureFile) {
+    await mkdir(join(dir, 'hooks'), { recursive: true })
     const hookPath = join(dir, 'hooks', 'post-receive')
     const safeCapture = captureFile.replace(/\\/g, '/')
     const script = [
@@ -289,7 +290,17 @@ test('createDraftPr uses pure git push options for GitLab (no extra CLI) and gh 
       runId: 'gl-run',
       specId: 'lan-feature',
       prProvider: 'github',
-      gh: async () => [{ url: 'https://github.com/org/repo/pull/88', number: 88, isDraft: true }],
+      gh: async () => [{
+        url: 'https://github.com/org/repo/pull/88',
+        number: 88,
+        isDraft: true,
+        baseRefName: 'main',
+        headRefName: 'integration/gl-run',
+        headRefOid: tipSha,
+        isCrossRepository: false,
+        headRepository: { name: 'repo' },
+        headRepositoryOwner: { login: 'org' },
+      }],
       ghText: async () => { throw new Error('should not call pr create when open PR exists') },
     })
     assert.equal(reuseRes.ok, true)

@@ -186,6 +186,19 @@ function outcomeMessage(row, parsed) {
   return 'Worker completed' + reason
 }
 
+function prKindLabel(provider, draft) {
+  const kind = provider === 'gitlab' ? 'MR' : 'PR'
+  return draft === false ? kind : 'Draft ' + kind
+}
+
+function isUnconfirmedGitLabMr(prRes) {
+  return (
+    prRes?.provider === 'gitlab' &&
+    ((prRes?.pushed === true && prRes?.mrConfirmed === false) ||
+      (prRes?.ok === true && (!prRes.url || !Number.isSafeInteger(prRes.number) || prRes.number <= 0)))
+  )
+}
+
 function eventText(meta, event, review = '') {
   const branch = meta.ref.replace(/^refs\/heads\//, '')
   const branchNote =
@@ -214,15 +227,30 @@ function eventText(meta, event, review = '') {
     body = '已快进合并到 ' + (details.targetBranch || meta.manifest.baseRef) +
       (details.branchDeleted ? '，并已清理本地集成分支 ' + branch : '')
   } else if (event.type === 'delivery_pr_created') {
-    const label = details.provider === 'gitlab' ? 'GitLab Draft MR' : 'GitHub Draft PR'
-    body = '已推送并创建 ' + label + (details.url ? '：' + details.url : '（分支 ' + (details.branch || branch) + '）')
+    const kindLabel = prKindLabel(details.provider, details.draft)
+    const label = (details.provider === 'gitlab' ? 'GitLab ' : 'GitHub ') + kindLabel
+    const verb = details.reused ? '已推送并复用 ' : '已推送并创建 '
+    body = verb + label + (details.url ? '：' + details.url : '（分支 ' + (details.branch || branch) + '）')
     if (details.fallbackFrom === 'merge-ff' && details.fallbackReason) {
-      actionHint = '快进合并未成功，已自动降级为 Draft PR / MR：' + details.fallbackReason
+      actionHint = '快进合并未成功，已自动降级为 ' + kindLabel + '：' + details.fallbackReason
     }
   } else if (event.type === 'delivery_failed') {
-    body = '自动交付未完成：' + (details.error || event.message)
-    if (details.fallbackError) {
-      actionHint = '降级创建 Draft PR / MR 也失败：' + details.fallbackError
+    if (details.reason === 'mr_unconfirmed' && !details.fallbackAttempted) {
+      body = '已推送集成分支，但未确认创建 GitLab MR：' + (details.error || event.message)
+      actionHint =
+        '请先在远端 ' +
+        (details.remote || 'origin') +
+        ' 核对分支 ' +
+        (details.branch || branch) +
+        (details.tipSha ? '（提交 ' + String(details.tipSha).slice(0, 12) + '）' : '') +
+        '是否已存在 MR，避免重复创建。'
+    } else {
+      body = '自动交付未完成：' + (details.error || event.message)
+      if (details.fallbackError) {
+        actionHint =
+          (details.reason === 'mr_unconfirmed' ? '降级已推送分支，但未确认创建 GitLab MR：' : '降级创建 Draft PR / MR 也失败：') +
+          details.fallbackError
+      }
     }
   } else if (event.type === 'ticket_supersede_skipped') {
     const target = event.ticketId || details.targetId || ''
@@ -2318,12 +2346,17 @@ export class Coordinator {
         } else if (automatic && mergeRes?.fallbackEligible !== false) {
           const fallbackReason = mergeRes?.reason || '无法快进合并'
           const prRes = await this.deliverer.createDraftPr(m.repo, prArgs)
-          if (prRes?.ok) {
+          const unconfirmedGitLab = isUnconfirmedGitLabMr(prRes)
+          if (prRes?.ok && !unconfirmedGitLab) {
+            const draft = prRes.draft !== false
+            const reused = Boolean(prRes.reused)
+            const kindLabel = prKindLabel(prRes.provider, draft)
             outcome = {
               status: 'pr_created',
               message:
-                'Fast-forward merge fell back to Draft ' +
-                (prRes.provider === 'gitlab' ? 'MR' : 'PR') +
+                'Fast-forward merge fell back to ' +
+                (reused ? 'existing ' : '') +
+                kindLabel +
                 (prRes.url ? ': ' + prRes.url : ''),
               details: {
                 tipSha: m.tipSha,
@@ -2333,25 +2366,46 @@ export class Coordinator {
                 provider: prRes.provider,
                 url: prRes.url ?? null,
                 number: prRes.number ?? null,
-                draft: prRes.draft !== false,
-                reused: Boolean(prRes.reused),
+                draft,
+                reused,
                 automatic,
                 fallbackFrom: 'merge-ff',
                 fallbackReason,
               },
             }
           } else {
+            const branch = prRes?.branch || m.ref.replace(/^refs\/heads\//, '')
+            const remote = prRes?.remote || 'origin'
+            const fallbackError =
+              prRes?.error ||
+              (unconfirmedGitLab
+                ? '已推送分支 ' + branch + ' 到 ' + remote + '，但未确认创建 GitLab MR，请先在 GitLab 核对'
+                : '创建 Draft PR / MR 失败')
             outcome = {
               status: 'failed',
-              message: 'Fast-forward merge and Draft PR fallback both failed',
+              message: unconfirmedGitLab
+                ? 'Fast-forward merge failed; branch pushed but GitLab MR creation was not confirmed'
+                : 'Fast-forward merge and Draft PR fallback both failed',
               details: {
                 tipSha: m.tipSha,
-                baseRef: m.manifest.baseRef,
+                baseRef: prRes?.targetBranch || m.manifest.baseRef,
+                ...(prRes?.branch && { branch: prRes.branch }),
+                ...(prRes?.remote && { remote: prRes.remote }),
+                ...(prRes?.provider && { provider: prRes.provider }),
                 action,
                 automatic,
                 error: fallbackReason,
+                fallbackFrom: 'merge-ff',
+                fallbackReason,
                 fallbackAttempted: true,
-                fallbackError: prRes?.error || '创建 Draft PR / MR 失败',
+                fallbackError,
+                ...(unconfirmedGitLab && {
+                  branch,
+                  remote,
+                  reason: 'mr_unconfirmed',
+                  pushed: true,
+                  mrConfirmed: false,
+                }),
               },
             }
           }
@@ -2372,12 +2426,16 @@ export class Coordinator {
         }
       } else {
         const prRes = await this.deliverer.createDraftPr(m.repo, prArgs)
-        if (prRes?.ok) {
+        const unconfirmedGitLab = isUnconfirmedGitLabMr(prRes)
+        if (prRes?.ok && !unconfirmedGitLab) {
+          const draft = prRes.draft !== false
+          const reused = Boolean(prRes.reused)
+          const kindLabel = prKindLabel(prRes.provider, draft)
           outcome = {
             status: 'pr_created',
             message:
-              'Created Draft ' +
-              (prRes.provider === 'gitlab' ? 'MR' : 'PR') +
+              (reused ? 'Reused ' : 'Created ') +
+              kindLabel +
               (prRes.url ? ': ' + prRes.url : ''),
             details: {
               tipSha: m.tipSha,
@@ -2387,22 +2445,40 @@ export class Coordinator {
               provider: prRes.provider,
               url: prRes.url ?? null,
               number: prRes.number ?? null,
-              draft: prRes.draft !== false,
-              reused: Boolean(prRes.reused),
+              draft,
+              reused,
               automatic,
             },
           }
         } else {
-          const errMsg = prRes?.error || '创建 Draft PR / MR 失败'
+          const branch = prRes?.branch || m.ref.replace(/^refs\/heads\//, '')
+          const remote = prRes?.remote || 'origin'
+          const errMsg =
+            prRes?.error ||
+            (unconfirmedGitLab
+              ? '已推送分支 ' + branch + ' 到 ' + remote + '，但未确认创建 GitLab MR，请先在 GitLab 核对'
+              : '创建 Draft PR / MR 失败')
           outcome = {
             status: 'failed',
-            message: 'Draft PR / MR creation failed: ' + errMsg,
+            message: unconfirmedGitLab
+              ? 'Branch pushed, but GitLab MR creation was not confirmed: ' + errMsg
+              : 'Draft PR / MR creation failed: ' + errMsg,
             details: {
               tipSha: m.tipSha,
-              baseRef: m.manifest.baseRef,
+              baseRef: prRes?.targetBranch || m.manifest.baseRef,
+              ...(prRes?.branch && { branch: prRes.branch }),
+              ...(prRes?.remote && { remote: prRes.remote }),
+              ...(prRes?.provider && { provider: prRes.provider }),
               action,
               automatic,
               error: errMsg,
+              ...(unconfirmedGitLab && {
+                branch,
+                remote,
+                reason: 'mr_unconfirmed',
+                pushed: true,
+                mrConfirmed: false,
+              }),
             },
           }
           if (!automatic) manualError = new Error(errMsg)
