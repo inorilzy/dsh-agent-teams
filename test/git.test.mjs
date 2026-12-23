@@ -428,6 +428,9 @@ test('sweep removes leftover probes and candidates, and keeps anything with loca
   const a = join(root, 'a')
   await prepareWorktree(repo, a, 'ticket/test-run/A', base)
   const aTip = await finish(a, 'A.txt', 'A', 'Finish A')
+  const b = join(root, 'b')
+  await prepareWorktree(repo, b, 'ticket/test-run/B', base)
+  const bTip = await finish(b, 'B.txt', 'B', 'Finish B')
   const run = join(root, 'run')
   const probes = (name) => join(run, 'probes', name)
   const candidates = (name) => join(run, 'candidates', name)
@@ -440,7 +443,10 @@ test('sweep removes leftover probes and candidates, and keeps anything with loca
   await addProbe(repo, probes('built'), base)
   await put(probes('built'), 'node_modules/pkg/index.js')
   await addProbe(repo, probes('plain'), base)
-  const merged = await buildCandidate(repo, candidates('merged'), base, aTip)
+  const published = await buildCandidate(repo, candidates('published'), base, aTip)
+  await publishCandidate(repo, target, base, published)
+  await put(candidates('published'), 'node_modules/pkg/index.js')
+  const merged = await buildCandidate(repo, candidates('merged'), published, bTip)
   await put(candidates('merged'), 'node_modules/pkg/index.js')
   // Leftovers that must stay.
   await addProbe(repo, probes('secret'), base)
@@ -460,9 +466,10 @@ test('sweep removes leftover probes and candidates, and keeps anything with loca
 
   const results = await sweepCheckouts(repo, run)
   const by = Object.fromEntries(results.map((r) => [r.path.slice(run.length + 1).replace(/\\/g, '/'), r]))
-  for (const name of ['probes/built', 'probes/plain', 'candidates/merged', 'probes/foreign'])
+  for (const name of ['probes/built', 'probes/plain', 'candidates/published', 'probes/foreign'])
     assert.equal(by[name].status, 'removed', name)
   for (const [name, reason] of [
+    ['candidates/merged', /not reachable from any ref/],
     ['probes/secret', /ignored: "local\.env"/],
     ['probes/untracked', /local files|untracked: "notes\.txt"/],
     ['probes/detached-work', /not reachable from any ref/],
@@ -473,12 +480,13 @@ test('sweep removes leftover probes and candidates, and keeps anything with loca
     assert.match(by[name].reason, reason, name)
   }
   assert.deepEqual((await readdir(join(run, 'probes'))).sort(), ['detached-work', 'not-a-worktree', 'not-ours', 'secret', 'untracked'])
-  assert.deepEqual(await readdir(join(run, 'candidates')), [])
+  assert.deepEqual(await readdir(join(run, 'candidates')), ['merged'])
   assert.equal(await readFile(join(probes('secret'), 'local.env'), 'utf8'), 'secret')
   assert.equal(await readFile(join(run, 'probes', 'not-a-worktree', 'keep.txt'), 'utf8'), 'mine')
   assert.equal(await readFile(join(probes('untracked'), 'notes.txt'), 'utf8'), 'draft')
-  // The merge a swept candidate held stays reachable through its pin.
+  // An unpublished candidate checkout and its pin both stay reachable.
   assert.equal(await g(main, 'cat-file', '-t', merged), 'commit')
+  assert.equal(await g(main, 'show-ref', '--verify', '--hash', 'refs/dsh-agent-teams/candidates/' + merged), merged)
 
   // Tidying a kept one lets the next sweep take it; repeating is harmless.
   await rm(join(probes('secret'), 'local.env'))
@@ -491,7 +499,7 @@ test('sweep removes leftover probes and candidates, and keeps anything with loca
 
 const pins = (main) => g(main, 'for-each-ref', '--format=%(refname)', 'refs/dsh-agent-teams/candidates')
 
-test('unpinCandidate is idempotent and a failed train drops the pins of its earlier merges', async (t) => {
+test('unpinCandidate is idempotent and a failed train preserves pins until checkout release', async (t) => {
   const { root, main, repo, base } = await fixture(t)
   await initIntegration(repo, target, base)
   const a = join(root, 'a')
@@ -513,11 +521,14 @@ test('unpinCandidate is idempotent and a failed train drops the pins of its earl
   assert.match(error.message, /already belongs/)
   assert.equal(error.sourceSha, base)
   assert.equal(error.headSha, await resolveRef(train, 'HEAD'))
+  assert.deepEqual(error.merges, [{ sourceSha: aTip, sha: error.headSha }])
   assert.deepEqual(error.unpinFailures, [])
-  assert.equal(await pins(main), '')
+  assert.equal(await pins(main), 'refs/dsh-agent-teams/candidates/' + error.headSha)
   // The checkout is clean at the last merge, so the caller can release it.
   await releaseCandidate(repo, train, error.headSha)
   await assert.rejects(access(train))
+  for (const m of error.merges) await unpinCandidate(repo, m.sha)
+  assert.equal(await pins(main), '')
 })
 
 test('sweeping pins drops only a pin whose commit is reachable elsewhere and held by no checkout', async (t) => {

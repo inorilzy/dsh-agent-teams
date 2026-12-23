@@ -734,11 +734,14 @@ export async function buildCandidate(repo, path, oldTip, sourceSha) {
  * oldTip, source i) and can be published by itself with publishCandidate. A
  * source that conflicts is aborted and skipped; the next one merges onto the
  * previous merge. Each merge is pinned like a candidate until it is published
- * or unpinned. A merge that fails for another reason stops the train with
- * err.sourceSha set and the checkout preserved for inspection.
+ * or unpinned. A non-conflict failure stops the train with err.headSha,
+ * err.merges (and err.sourceSha when attributable to a source) plus
+ * err.unpinFailures set, leaving the checkout preserved for inspection. Pins
+ * stay intact by default until the caller confirms the checkout is released;
+ * pass { unpinOnFailure: true } to drop them immediately before returning.
  * @returns { merges: [{ sourceSha, sha }], conflicts: [{ sourceSha, files }] }
  */
-export async function buildTrain(repo, path, oldTip, sources) {
+export async function buildTrain(repo, path, oldTip, sources, { unpinOnFailure = false } = {}) {
   const wt = checkoutPath(path)
   const old = await resolveRef(repo, oid(oldTip))
   verify(Array.isArray(sources) && sources.length > 0, 'A merge train needs at least one source')
@@ -760,7 +763,10 @@ export async function buildTrain(repo, path, oldTip, sources) {
       const error = new Error('Source ' + source + ' already belongs to the merge train base; inspect the ticket branch')
       error.sourceSha = source
       error.headSha = head
-      error.unpinFailures = await unpinAll(repo, merges)
+      error.merges = [...merges]
+      // Keep pins until the caller confirms the preserved checkout is released
+      // unless eager unpinning is explicitly requested.
+      error.unpinFailures = unpinOnFailure ? await unpinAll(repo, merges) : []
       throw error
     }
     try {
@@ -779,9 +785,11 @@ export async function buildTrain(repo, path, oldTip, sources) {
       )
       error.sourceSha = source
       error.headSha = head
-      // The merges before it will not be published from this train. A pin that
-      // cannot be dropped is reported on the error, never swallowed.
-      error.unpinFailures = await unpinAll(repo, merges)
+      error.merges = [...merges]
+      // Keep pins until the caller confirms the preserved checkout is released
+      // unless eager unpinning is explicitly requested. A pin that cannot be
+      // dropped is reported on the error, never swallowed.
+      error.unpinFailures = unpinOnFailure ? await unpinAll(repo, merges) : []
       throw error
     }
     const sha = await resolveRef(wt, 'HEAD')
@@ -790,7 +798,14 @@ export async function buildTrain(repo, path, oldTip, sources) {
     merges.push({ sourceSha: source, sha })
     head = sha
   }
-  await assertCandidate(repo, wt, head)
+  try {
+    await assertCandidate(repo, wt, head)
+  } catch (err) {
+    err.headSha = head
+    err.merges = [...merges]
+    err.unpinFailures = unpinOnFailure ? await unpinAll(repo, merges) : []
+    throw err
+  }
   return { merges, conflicts }
 }
 
@@ -1384,11 +1399,24 @@ export async function cleanupWorktree(repo, { path, branch, target, baseRef, roo
   return { status: 'cleaned' }
 }
 
+/** Whether a commit is reachable from a non-pin ref (branch, tag, or remote). */
+async function reachableFromNonPinRef(repo, sha) {
+  return Boolean(
+    await git(
+      repo, 'for-each-ref', '--count=1', '--format=%(refname)', '--contains', sha,
+      'refs/heads', 'refs/tags', 'refs/remotes',
+    ),
+  )
+}
+
 /**
  * Whether a leftover checkout under probes/ or candidates/ may go: plugin-owned
  * (the private marker), detached, with no unfinished operation, every commit
- * still reachable from some ref, and no local files (localFilesReason). The
- * answer is { status: 'removed' } or { status: 'skipped', reason }.
+ * still reachable from a non-pin ref (branch, tag, or remote), and no local
+ * files (localFilesReason). Pins under refs/dsh-agent-teams/candidates/ do not
+ * count as reachability so an unpublished candidate checkout is never removed
+ * while leaving its pin orphaned. The answer is { status: 'removed' } or
+ * { status: 'skipped', reason }.
  */
 async function sweepCheckout(repo, wt, kind, registered, expectedSha) {
   const st = await exists(wt)
@@ -1408,8 +1436,8 @@ async function sweepCheckout(repo, wt, kind, registered, expectedSha) {
     if (expectedSha && state.head !== expectedSha) return { status: 'skipped', reason: 'verifier HEAD moved: ' + wt }
     if (state.inProgress) return { status: 'skipped', reason: 'unfinished Git operation: ' + wt }
     if (!state.clean) return { status: 'skipped', reason: 'worktree has uncommitted local files: ' + wt }
-    const refs = await git(repo, 'for-each-ref', '--count=1', '--format=%(refname)', '--contains', state.head, 'refs/')
-    if (!refs) return { status: 'skipped', reason: 'HEAD is not reachable from any ref: ' + wt }
+    if (!(await reachableFromNonPinRef(repo, state.head)))
+      return { status: 'skipped', reason: 'HEAD is not reachable from any ref outside ' + pinPrefix + ': ' + wt }
     const reason = await localFilesReason(wt)
     if (reason) return { status: 'skipped', reason }
     await git(repo, 'worktree', 'remove', '--', wt)
@@ -1479,25 +1507,35 @@ async function worktreeHeads(repo) {
  * reachable elsewhere may be a live candidate, an open publication intent or
  * unpublished work: it is reported and kept. Pins held by a checkout are left
  * to that checkout's own result. Never forces.
+ *
+ * Boundaries:
+ * - `heads.has(sha)` checks HEAD of every registered worktree across the repo
+ *   (so another run's active checkout at `sha` keeps the pin), but does not
+ *   cover commits previously switched away from (those rely on reachability).
+ * - `candidatePin(sha)` currently uses the flat shared namespace
+ *   `refs/dsh-agent-teams/candidates/<sha>` with no runId segment; optional
+ *   `{ prefix }` restricts sweeping to a validated sub-prefix inside
+ *   `pinPrefix`, while full per-runId isolation requires writing runId-scoped
+ *   refs in candidatePin and coordinator callers.
  * @returns [{ kind: 'pin', path: ref, status: 'removed' | 'skipped', reason? }]
  */
-export async function sweepCandidatePins(repo) {
-  const listed = await git(repo, 'for-each-ref', '--format=%(refname) %(objectname)', pinPrefix)
+export async function sweepCandidatePins(repo, { prefix = pinPrefix } = {}) {
+  verify(typeof prefix === 'string' && prefix.length > 0, 'Pin sweep prefix must be a non-empty string')
+  const base = prefix.endsWith('/') ? prefix : prefix + '/'
+  verify(base.startsWith(pinPrefix), 'Pin sweep prefix must be inside ' + pinPrefix)
+  if (base !== pinPrefix) await git(repo, 'check-ref-format', base + '0'.repeat(40))
+  const listed = await git(repo, 'for-each-ref', '--format=%(refname) %(objectname)', base)
   const heads = await worktreeHeads(repo)
   const results = []
   for (const line of listed.split(/\r?\n/).filter(Boolean)) {
     const [ref, sha] = line.split(' ')
-    if (ref !== pinPrefix + sha || !oidPattern.test(sha)) {
+    if (ref !== base + sha || !oidPattern.test(sha)) {
       results.push({ kind: 'pin', path: ref, status: 'skipped', reason: 'not a pin this plugin created' })
       continue
     }
     if (heads.has(sha)) continue
     try {
-      const elsewhere = await git(
-        repo, 'for-each-ref', '--count=1', '--format=%(refname)', '--contains', sha,
-        'refs/heads', 'refs/tags', 'refs/remotes',
-      )
-      if (!elsewhere) {
+      if (!(await reachableFromNonPinRef(repo, sha))) {
         results.push({ kind: 'pin', path: ref, status: 'skipped', reason: 'commit is not reachable from any branch or tag; kept' })
         continue
       }
