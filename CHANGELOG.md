@@ -2,6 +2,14 @@
 
 版本号以 `package.json` 为准。条目整理自 Git 提交记录。
 
+## 0.23.3
+
+- **兼容 DeepSeek Harness `0.3.0-rc.4` 工作目录事件并修复 Web 端到端测试弹窗竞态**：`childIdentity` 优先读取 `workspace-root/change`（兼容回退 `working-directory/change`），修复新版宿主下活动追踪恒失效及误报无活动软超时的问题；`test/web-panel.mjs` 等待并关闭异步挂载的「预览版说明」弹窗，保留全部断言。
+- **加固只读权限、审批展示一致性与可信外部程序解析**：拒绝只读工单与终验身份冲突（显式或自动选择）；在线与冷读看板透传 `hasUserProduces` 与审批 `contextInputs`，避免仅声明产物的工单在审批页误显示为只读；内部只读 `git diff` 补充 `--no-textconv` 并与 `gh` 调用统一接入可信程序路径解析。
+- **固定交付目标、消除交付竞态与完善 GitHub/GitLab 交付校验**：创建运行时冻结本地交付目标分支并拒绝猜测 detached HEAD/纯 SHA 目标；交付期间禁止 `dag_add` 追加，快进合并后所有交付动作保护已合并状态，消除删引用到入账间的查询与 `dag_resume` 竞态，并在 `finally` 中优先幂等落账已发生的外部副作用；免审批模式下清单提升交付为 `pr`/`merge-ff` 或改写 `prProvider` 时强制进入 `staged` 审批，解耦显式 `prProvider: "auto"` 与宿主默认，对交付多别名冲突做互斥校验且不再把宿主默认烘焙进清单影响重放；GitHub PR 复用核对目标分支、来源仓库/分支、SHA 与草稿状态（列表满 100 条 fail-closed）；GitLab 区分推送成功与已确认创建 MR（`mr_unconfirmed` 透传 `upToDate`）；前端 `DeliveryCard`、`PlanDeliveryBlock`（改为受控状态并展示 `prProvider`）同步更新准确文案。
+- **修复预算校验、因果序路由、替代门禁与终验归因**：统一 `validCostMicros` 校验并按 `r.usage == null` 统计 `missingUsage`，消除缺 `cost`/`micros` 或非法数值引发的 `TypeError` 与 `NaN` 绕过预算；释放有明确未启动证据的预算预留并保护未知费用与人工结算；`approvedTickets` 改按 SQLite `events.rowid` 因果序判定，防止同毫秒追加串用单票路由（同步补齐相关测试桩）；`RunStore.allResolved()`、`add()`、`RunCatalog.read()` 与冷读统一复用 `effectiveSupersessions` 并刷新等待原因，冷读详情补读持久化 `usage`/`budget` 并透出 `budgetBlocked`；最终检查二分定位按真实集成事件与第一父链归因，修复 ID 大小写无关避撞。
+- **修复克隆依赖、报告授权、回写、计时、清理与保留 ID 边界**：审批时克隆终验员同步最新追加依赖；保留直接无提交上游 `report.md` 免 `consumes` 豁免，收紧显式 `context_inputs` 仅在声明 `report` 或 `artifact report.md` 时放行全文（`summary` 不再泄露全文 `reportArtifact`）；对齐 `checkGraph` 与运行时口径并更新文档；GitHub 回写改用 `runGhText`、校验禁用模式并在入链回调内二次复查及保留 `closeFailed`/`commentResult` 元数据防重评；混合运行保留排队与检查实测计时；`sweepCheckout` 排除候选 pin 命名空间、`buildTrain` 默认延后 unpin 并补齐错误元数据、`abandonIntent` 安全回收未引用资源；长工单 ID 克隆与 `models` 扇出按实际后缀截断保唯一；保留 `captain` 邮箱收件人名称（新建/标签/克隆拦截并返回 400，保留历史账本与 `supersede` 兼容）；审批页补充 32 条 `contextInputs` 预检、空目录保留 `reasoningEffort` 与批量档位钳制。
+
 ## 0.23.2
 
 - **`dag_add` 声明式自动替代旧失败工单**：追加工单支持声明 `supersedes` 与可选 `supersede_reason`（仅 `dag_add` 允许），在追加时校验叶子节点、失败/受阻/异常状态、检查覆盖与无并发竞争替代；替代工单经普通提交、合并列车、重启恢复、只读或 `no_changes` 验收路径集成后，自动重验安全不变量并替代声明的旧失败叶子工单（写入 `mode: "auto"`、`actor: "dag_add"` 审计记录）且立即解锁终验，无需人工逐个手动选择；运行时不变量不满足时写入 `ticket_supersede_skipped` 通知队长而不中断已集成工单，且不跳过独立终验或用户签收，看板手动替代保留为兜底。
