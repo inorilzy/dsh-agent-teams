@@ -122,6 +122,13 @@ test('the captain hears what the worker modes do', () => {
   assert.match(end, /bisected to one ticket/)
 })
 
+test('the captain keeps lint, format and type checks out of final verification acceptance', () => {
+  const text = captainSection({ checks: {}, agents: {}, checkTimeoutMs: 120000, maxWorkers: 16 })
+  assert.match(text, /Final verification checks only functionality and user-visible behavior/)
+  assert.match(text, /never put lint, format or type checks in any ticket acceptance or spec acceptance criteria/)
+  assert.match(text, /implementation ticket prompt for the worker to run on its changed files before committing/)
+})
+
 const rows = (list) =>
   list.map(([createdAt, type, ticketId = null, details = {}]) => ({ type, ticketId, attempt: null, createdAt, details }))
 

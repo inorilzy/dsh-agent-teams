@@ -127,3 +127,13 @@ test('matching criterion text on different platforms must retain both ticket sco
     .map(criterion => ({ criterion, status: 'PASS', evidence: 'Installed successfully on Windows' })) })
   assert.throws(() => parseVerifierReceipt(partial, false, row.baseSha, criteria), /Missing required/)
 })
+
+test('final verification checks behavior only, not lint, format or full suites', () => {
+  const { tickets } = normalizeManifest(plan([work('A')]), {}, builtinAgents)
+  const row = { ...tickets.at(-1), baseSha: '1'.repeat(40), path: '/fixture' }
+  const prompt = verifierPrompt({ manifest: {} }, row, tickets, '', '', '/evidence')
+  assert.match(prompt, /Verify functionality and user-visible behavior only/)
+  assert.match(prompt, /do not run lint, format checks or unrelated full suites/)
+  assert.doesNotMatch(prompt, /empty\/filtered test run/)
+  assert.match(builtinAgents.verifier.instructions, /For independent final verification, check functionality only and do not run lint or format checks/)
+})
