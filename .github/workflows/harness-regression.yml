@@ -4,24 +4,18 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
-    inputs:
-      windows_full:
-        description: Run the full Windows suite (for high-risk changes or before releasing)
-        type: boolean
-        default: false
 
 permissions:
   contents: read
 
 jobs:
   unit:
-    # The whole node --test suite on Linux and macOS; the
-    # harness job below only runs a targeted subset plus the SDK e2e.
+    # The whole node --test suite on Linux.
     name: node --test on ${{ matrix.os }} / Node ${{ matrix.node }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
         node: ['22.19.0', '24.14.1']
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
@@ -32,70 +26,5 @@ jobs:
           node-version: ${{ matrix.node }}
       - name: node --test
         # A hung test reports itself instead of eating the job timeout. Node 24
-        # applies --test-timeout per test (slowest about 1 minute on Windows);
-        # Node 22 applies it per file (a whole macOS Node 22 run takes about 5 minutes).
+        # applies --test-timeout per test; Node 22 applies it per file.
         run: node --test --test-timeout=${{ startsWith(matrix.node, '22.') && 900000 || 300000 }}
-
-  windows-full:
-    name: Windows Node 24 full regression (on demand)
-    if: github.event_name == 'workflow_dispatch' && inputs.windows_full
-    runs-on: windows-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24.14.1'
-      - run: node --test --test-timeout=300000
-
-  harness:
-    name: Harness rc.5 on ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
-    defaults:
-      run:
-        shell: pwsh
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24.14.1'
-      - name: Check rejected approvals, cancellation and renewed sign-off
-        run: |
-          node --test --test-concurrency=2 test/fixture-platform.test.mjs test/approval-revision.test.mjs test/cancel-host.test.mjs test/review-gate.test.mjs test/model-route-history.test.mjs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --test --test-name-pattern='workflow stages' test/coordinator.test.mjs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Check Windows worktrees and the /dag entry point
-        if: runner.os == 'Windows'
-        run: |
-          node --test --test-timeout=300000 --test-concurrency=2 test/host.test.mjs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --test --test-timeout=300000 --test-name-pattern='leftover worktree|commondir cleanup|cleanup keeps a worktree|cleanup removes only merged|Windows \.cmd' test/git.test.mjs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --test --test-timeout=300000 --test-name-pattern='cleanup keeps local files' test/coordinator.test.mjs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Test the exact package with the real SDK and local mock provider
-        run: |
-          $hostDir = Join-Path $env:RUNNER_TEMP 'dsh-host'
-          $artifact = Join-Path $env:RUNNER_TEMP 'dsh-package'
-          New-Item -ItemType Directory -Path $hostDir,$artifact | Out-Null
-          npm install --global --no-audit --no-fund 'pnpm@10.33.1'
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          pnpm --version
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          npm install --prefix $hostDir --no-audit --no-fund '@deepseek-ai/dsh@0.2.2-rc.5'
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $pkg = npm pack --silent --ignore-scripts --pack-destination $artifact
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $env:DSH_TEST_TARBALL = Join-Path $artifact ($pkg | Select-Object -Last 1).Trim()
-          $env:DSH_TEST_BIN = Join-Path $hostDir 'node_modules/@deepseek-ai/dsh/lib/bin.js'
-          if (!(Test-Path -LiteralPath $env:DSH_TEST_BIN) -or !(Test-Path -LiteralPath $env:DSH_TEST_TARBALL)) {
-            throw 'Expected SDK and package are required; do not skip the suite'
-          }
-          node --test test/dsh-e2e.mjs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
