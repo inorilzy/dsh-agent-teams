@@ -1,0 +1,15 @@
+name: Windows Midscene host smoke
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: windows-midscene-ui
+  cancel-in-progress: false
+jobs:
+  host-smoke:
+    runs-on: [self-hosted, Windows, X64, midscene-ui]
+    timeout-minutes: 10
+    steps:
+      - name: Smoke installed DeepSeek Harness
+        shell: cmd
+        run: cd /d "%USERPROFILE%\Documents\midscene-dsh-tests" && call pnpm.cmd test > midscene-ci.log 2>&1
