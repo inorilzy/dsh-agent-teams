@@ -1,6 +1,7 @@
 name: Windows Midscene host smoke
 on:
   workflow_dispatch:
+  push: {branches: [main]}
 permissions: {}
 concurrency:
   group: windows-midscene-ui
