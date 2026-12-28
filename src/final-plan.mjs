@@ -16,10 +16,15 @@ export function prepareFinalPlan(input, agents = {}) {
   // Keep the normalizer's precise errors for malformed/empty manifests. Never
   // make an empty plan look like a valid one-ticket run by adding a verifier.
   if (!Array.isArray(input?.tickets) || !input.tickets.length) return input
+  if (input.fast !== undefined && typeof input.fast !== 'boolean')
+    throw new TypeError('manifest.fast must be a boolean')
   const { final_verification, ...manifest } = input
   if (manifest.finalVerification !== undefined && final_verification !== undefined)
     throw new TypeError('Use only one of final_verification and finalVerification')
-  const policy = manifest.finalVerification ?? final_verification ?? { mode: 'required' }
+  const policy =
+    manifest.finalVerification ??
+    final_verification ??
+    (manifest.fast ? { mode: 'skip', reason: 'fast mode (/dag fast)' } : { mode: 'required' })
   if (!['required', 'skip'].includes(policy.mode))
     throw new TypeError('final_verification.mode must be required or skip')
   const tickets = [...manifest.tickets]

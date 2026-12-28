@@ -16,7 +16,7 @@ import {
   candidateKey, finalCriteria, parseVerifierReceipt, readFinalChecks, readFinalVerification,
 } from './final-verification.mjs'
 import { normalizeReviewGate, reviewCandidate } from './review-gate.mjs'
-import { DELIVERY_MODES, PR_PROVIDERS } from './delivery.mjs'
+import { DELIVERY_FALLBACKS, DELIVERY_MODES, PR_PROVIDERS } from './delivery.mjs'
 import { effectiveSupersessions } from './run-diagnostics.mjs'
 
 export {
@@ -965,13 +965,17 @@ function parseDeliveryEntry(raw, field) {
   }
   const mode = raw.mode
   const prProvider = hasCamel ? raw.prProvider : raw.pr_provider
+  const fallback = raw.fallback
   if (mode !== undefined && !DELIVERY_MODES.includes(mode))
     throw new TypeError('delivery.mode must be one of ' + DELIVERY_MODES.join(', '))
   if (prProvider !== undefined && !PR_PROVIDERS.includes(prProvider))
     throw new TypeError('delivery.prProvider must be one of ' + PR_PROVIDERS.join(', '))
+  if (fallback !== undefined && !DELIVERY_FALLBACKS.includes(fallback))
+    throw new TypeError('delivery.fallback must be one of ' + DELIVERY_FALLBACKS.join(', '))
   return {
     ...(mode !== undefined ? { mode } : {}),
     ...(prProvider !== undefined ? { prProvider } : {}),
+    ...(fallback !== undefined ? { fallback } : {}),
   }
 }
 
@@ -986,6 +990,8 @@ function normalizeDelivery(input) {
   let modeSource
   let prProvider
   let providerSource
+  let fallback
+  let fallbackSource
   for (const [name, value] of aliases) {
     const parsed = parseDeliveryEntry(value, name)
     if (parsed.mode !== undefined) {
@@ -1014,11 +1020,29 @@ function normalizeDelivery(input) {
       prProvider = parsed.prProvider
       providerSource = name
     }
+    if (parsed.fallback !== undefined) {
+      if (fallback !== undefined && fallback !== parsed.fallback) {
+        throw new TypeError(
+          'conflicting delivery fallback between ' +
+            fallbackSource +
+            ' (' +
+            fallback +
+            ') and ' +
+            name +
+            ' (' +
+            parsed.fallback +
+            ')',
+        )
+      }
+      fallback = parsed.fallback
+      fallbackSource = name
+    }
   }
-  if (mode === undefined && prProvider === undefined) return undefined
+  if (mode === undefined && prProvider === undefined && fallback === undefined) return undefined
   return {
     ...(mode !== undefined ? { mode } : {}),
     ...(prProvider !== undefined ? { prProvider } : {}),
+    ...(fallback !== undefined ? { fallback } : {}),
   }
 }
 
@@ -1042,7 +1066,8 @@ export function readDeliveryConfig(db, manifestDelivery, defaults = {}) {
       ? base.mode
       : defaultMode
   const prProvider = PR_PROVIDERS.includes(base?.prProvider) ? base.prProvider : defaultProvider
-  return { mode, prProvider }
+  const fallback = DELIVERY_FALLBACKS.includes(base?.fallback) ? base.fallback : undefined
+  return { mode, prProvider, ...(fallback !== undefined ? { fallback } : {}) }
 }
 
 const DELIVERY_EVENT_TYPES = Object.freeze([
@@ -1091,6 +1116,7 @@ export function readDeliveryState(db, tipSha) {
     ...(details.fallbackFrom && { fallbackFrom: details.fallbackFrom }),
     ...(details.fallbackReason && { fallbackReason: details.fallbackReason }),
     ...(details.fallbackAttempted !== undefined && { fallbackAttempted: Boolean(details.fallbackAttempted) }),
+    ...(details.fallbackSkipped !== undefined && { fallbackSkipped: Boolean(details.fallbackSkipped) }),
     ...(details.fallbackError && { fallbackError: details.fallbackError }),
     ...(details.error && { error: details.error }),
     ...(details.reason && { reason: details.reason }),
@@ -1181,7 +1207,11 @@ export function normalizeManifest(input, checkRegistry = {}, agentRegistry = {},
     throw new TypeError('manifest.spec_id is required (1–80 letters, numbers, hyphens, dots or underscores)')
   }
   const specId = safeId(rawSpecId, 'specId')
-  const baseRef = gitRef(input.baseRef ?? input.base_ref ?? 'main')
+  if (input.fast !== undefined && typeof input.fast !== 'boolean') {
+    throw new TypeError('manifest.fast must be a boolean')
+  }
+  const fast = input.fast === true
+  const baseRef = gitRef(input.baseRef ?? input.base_ref ?? (fast ? 'HEAD' : 'main'))
   const rawMaxWorkers = input.maxWorkers !== undefined ? input.maxWorkers : input.max_workers
   let maxWorkers
   if (rawMaxWorkers !== undefined) {
@@ -1212,7 +1242,42 @@ export function normalizeManifest(input, checkRegistry = {}, agentRegistry = {},
   const usagePrices = normalizePrices(input.usagePrices ?? input.usage_prices)
   const specSnapshot = normalizeSpecSnapshot(input.specSnapshot ?? input.spec_snapshot)
   const integration = normalizeIntegration(input.integration, defaults)
-  const delivery = normalizeDelivery(input)
+  let delivery = normalizeDelivery(input)
+  if (fast) {
+    if (Object.keys(checks).length) {
+      throw new TypeError('fast mode does not allow custom manifest checks')
+    }
+    if (tickets.length !== 1 || tickets[0].fanoutFrom) {
+      throw new TypeError('fast mode requires exactly one ticket (no multi-ticket split or models fan-out)')
+    }
+    if (tickets[0].finalVerifier) {
+      throw new TypeError('fast mode cannot use a final verifier ticket')
+    }
+    if (isReadOnlyTicket(tickets[0])) {
+      throw new TypeError('fast mode requires a code-committing ticket, not a read-only ticket')
+    }
+    if (reviewGate) {
+      throw new TypeError('fast mode does not support review_gate')
+    }
+    if (finalVerification && finalVerification.mode !== 'skip') {
+      throw new TypeError('fast mode skips independent final verification')
+    }
+    if (!finalVerification) {
+      finalVerification = { mode: 'skip', reason: 'fast mode (/dag fast)' }
+    }
+    if (delivery) {
+      if (delivery.mode !== undefined && delivery.mode !== 'merge-ff') {
+        throw new TypeError('fast mode only supports local merge-ff delivery')
+      }
+      if (delivery.fallback !== undefined && delivery.fallback !== 'none') {
+        throw new TypeError('fast mode disables PR/MR fallback (delivery.fallback must be "none")')
+      }
+      if (delivery.prProvider !== undefined) {
+        throw new TypeError('fast mode does not push to remotes or accept delivery.prProvider')
+      }
+    }
+    delivery = { mode: 'merge-ff', fallback: 'none' }
+  }
   const used = new Set(tickets.flatMap((t) => t.verify))
   const checkMeta = normalizeCheckMeta(input.check_meta ?? input.checkMeta, defaults.checkMeta, used)
   // Optional fields (including maxWorkers) are written only when explicitly set,
@@ -1220,6 +1285,7 @@ export function normalizeManifest(input, checkRegistry = {}, agentRegistry = {},
   return {
     specId,
     baseRef,
+    ...(fast ? { fast: true } : {}),
     ...(maxWorkers !== undefined ? { maxWorkers } : {}),
     tickets,
     ...(specSnapshot ? { specSnapshot } : {}),

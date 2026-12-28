@@ -209,9 +209,22 @@ function isUnconfirmedGitLabMr(prRes) {
 
 function eventText(meta, event, review = '') {
   const branch = meta.ref.replace(/^refs\/heads\//, '')
+  const targetBranch = meta.repo?.baseBranchRef
+    ? meta.repo.baseBranchRef.replace(/^refs\/heads\//, '')
+    : meta.manifest.baseRef
   const branchNote =
     event.type === 'run_completed'
-      ? 'Integration branch: ' + branch + ' (not yet merged into your working branch; only if authorized, confirm dag_status still reports this exact completed candidate and use `git merge --ff-only ' + event.details.landedSha + '` on a clean target).'
+      ? meta.manifest.fast
+        ? 'Integration branch: ' +
+          branch +
+          ' (fast mode will automatically fast-forward merge into ' +
+          targetBranch +
+          ' and clean up the worktree; wait for the delivery notification).'
+        : 'Integration branch: ' +
+          branch +
+          ' (not yet merged into your working branch; only if authorized, confirm dag_status still reports this exact completed candidate and use `git merge --ff-only ' +
+          event.details.landedSha +
+          '` on a clean target).'
       : ''
   const details = event.details ?? {}
   const ticketPrefix = event.ticketId ? event.ticketId + ': ' : ''
@@ -258,6 +271,11 @@ function eventText(meta, event, review = '') {
         actionHint =
           (details.reason === 'mr_unconfirmed' ? '降级已推送分支，但未确认创建 GitLab MR：' : '降级创建 Draft PR / MR 也失败：') +
           details.fallbackError
+      } else if (details.fallbackSkipped) {
+        actionHint =
+          '已按 fast 模式保留本地集成分支 ' +
+          (details.branch || branch) +
+          ' 与工单工作树（未推送远端），请解决后手动合并。'
       }
     }
   } else if (event.type === 'ticket_supersede_skipped') {
@@ -529,6 +547,9 @@ function specPrompt(meta, row, upstream, handoffs = '', evidence = '', diffConte
     specSnapshotPrompt(meta.manifest.specSnapshot),
     row.prompt,
     workerRules(row),
+    meta.manifest.fast
+      ? 'Fast mode (/dag fast): no separate final verifier runs after this ticket. Before committing, run the relevant targeted tests/checks for your changes and review `git diff` yourself; report exact commands and observed results.'
+      : '',
     'Acceptance: ' + JSON.stringify(row.acceptance) + '. ' +
       (row.verify.length
         ? 'Required check IDs: ' + JSON.stringify(row.verify) +
@@ -887,7 +908,7 @@ export class Coordinator {
     for (const run of this.runs.values()) this._wake(run)
   }
 
-  async start({ cwd, parentId, runId, manifest: input, legacyInput, checks = this.checks, maxWorkers }) {
+  async start({ cwd, parentId, runId, manifest: input, legacyInput, checks = this.checks, maxWorkers, fastAuthorized = false }) {
     requireValue(
       !this.stopping && typeof parentId === 'string' && parentId.length,
       'A live captain is required',
@@ -906,12 +927,20 @@ export class Coordinator {
     const agents = this.agents
     const normalize = (raw) => normalizeManifest(raw, checks, agents, defaults)
     const manifest = normalize(input)
+    if (manifest.fast) {
+      requireValue(fastAuthorized === true, 'Fast mode requires an explicit /dag fast command from the user')
+    }
     const id = safeId(runId ?? 'r-' + hash(parentId + '\0' + manifest.specId).slice(0, 20))
     // Commands the captain wrote run only after the user approves them, even
     // with requireApproval off.
     // A manifest that escalates delivery side effects or changes prProvider also requires approval.
     const escalatesDelivery = requiresDeliveryApproval(manifest.delivery, defaults)
-    const mode = this.requireApproval || manifest.checks || escalatesDelivery ? 'staged' : 'active'
+    const mode =
+      manifest.fast && fastAuthorized
+        ? 'active'
+        : this.requireApproval || manifest.checks || escalatesDelivery
+          ? 'staged'
+          : 'active'
     let old
     const legacyManifest = legacyInput ? () => (old ??= normalize(legacyInput)) : undefined
     const seed = { manifest, checks, mode, maxWorkers, legacyManifest }
@@ -1724,6 +1753,7 @@ export class Coordinator {
       ...(artifacts.length ? { artifacts } : {}),
       ...(runReview ? { runReview } : {}),
       reviewGate: Boolean(m.manifest.reviewGate),
+      ...(m.manifest.fast ? { fast: true } : {}),
       ...(finalVerification && { finalVerification }),
       specId: m.manifest.specId,
       usage: run.db.usageSummary(),
@@ -1757,8 +1787,14 @@ export class Coordinator {
       maxWorkers: this._effectiveLimit(run),
       rawMaxWorkers: run.limit,
       counts,
-      cleanupPending: m.mode !== 'cancelled' && (run.cleaningTicket !== null ||
-        (this.autoCleanup && !this.stopping && complete && tickets.some(needsCleanup))),
+      cleanupPending:
+        m.mode !== 'cancelled' &&
+        (run.cleaningTicket !== null ||
+          ((this.autoCleanup || Boolean(m.manifest.fast)) &&
+            !this.stopping &&
+            complete &&
+            (!m.manifest.fast || run.db.deliveryState(m.tipSha)?.status === 'merged') &&
+            tickets.some(needsCleanup))),
       cleanup: {
         cleaned: tickets.filter((t) => t.cleanup === 'cleaned').length,
         skipped: tickets.filter((t) => t.cleanup === 'skipped').length,
@@ -2260,9 +2296,13 @@ export class Coordinator {
 
   // Due once every ticket is integrated and the completion notice reached the captain.
   _cleanupDue(run, rows) {
-    if (!this.autoCleanup || !rows.length || run.haltError || !run.db.complete()) return false
-    if (!rows.some(needsCleanup) || run.db.pendingNotifications().length) return false
+    if (!rows.length || run.haltError || !run.db.complete()) return false
     const m = run.db.meta()
+    if (!this.autoCleanup && !m.manifest.fast) return false
+    // In fast mode, only clean up the worktree after fast-forward merge succeeds,
+    // so a blocked merge retains both the local integration branch and the worktree.
+    if (m.manifest.fast && run.db.deliveryState(m.tipSha)?.status !== 'merged') return false
+    if (!rows.some(needsCleanup) || run.db.pendingNotifications().length) return false
     const review = run.db.reviewStatus()
     if (m.manifest.reviewGate && review?.state !== 'approved') return false
     return run.db.events().some((e) => e.type === 'run_completed' &&
@@ -2345,7 +2385,7 @@ export class Coordinator {
     const review = run.db.reviewStatus()
     if (m.manifest.reviewGate && review?.state !== 'approved') return false
     const events = run.db.events()
-    if (this.reviewOnComplete && !m.manifest.reviewGate) {
+    if (this.reviewOnComplete && !m.manifest.reviewGate && !m.manifest.fast) {
       const completedCount = events.filter((e) => e.type === 'run_completed').length
       if (completedCount < 2) return false
     }
@@ -2397,7 +2437,8 @@ export class Coordinator {
       return null
     }
     // Clean up ticket worktrees while integration/<runId> still exists.
-    if (action === 'merge-ff' && this.autoCleanup && tickets.some(needsCleanup)) {
+    // Fast mode intentionally defers worktree cleanup until after merge succeeds.
+    if (action === 'merge-ff' && this.autoCleanup && !m.manifest.fast && tickets.some(needsCleanup)) {
       await this._cleanup(run, false)
     }
     const key = run.db.candidateKey()
@@ -2446,7 +2487,7 @@ export class Coordinator {
               automatic,
             },
           }
-        } else if (automatic && mergeRes?.fallbackEligible !== false) {
+        } else if (automatic && config.fallback !== 'none' && mergeRes?.fallbackEligible !== false) {
           const fallbackReason = mergeRes?.reason || '无法快进合并'
           const prRes = await this.deliverer.createDraftPr(m.repo, prArgs)
           const unconfirmedGitLab = isUnconfirmedGitLabMr(prRes)
@@ -2515,15 +2556,18 @@ export class Coordinator {
           }
         } else {
           const reason = mergeRes?.reason || '无法快进合并'
+          const branch = m.ref.replace(/^refs\/heads\//, '')
           outcome = {
             status: 'failed',
             message: 'Fast-forward merge failed: ' + reason,
             details: {
               tipSha: m.tipSha,
               baseRef: m.manifest.baseRef,
+              branch,
               action,
               automatic,
               error: reason,
+              ...(automatic && config.fallback === 'none' && { fallbackSkipped: true }),
             },
           }
           if (!automatic) manualError = new Error(reason)
@@ -2662,6 +2706,7 @@ export class Coordinator {
     const task = this._executeDelivery(run, { action, automatic: false, ...prepared })
     run.deliveryPromise = task
     await task
+    if (!this.stopping && !run.closed) this._wake(run)
     return this._snapshot(run)
   }
 
@@ -3131,7 +3176,7 @@ export class Coordinator {
         }
         const m = run.db.meta()
         let review = ''
-        if (e.type === 'run_completed' && this.reviewOnComplete && !m.manifest.reviewGate) {
+        if (e.type === 'run_completed' && this.reviewOnComplete && !m.manifest.reviewGate && !m.manifest.fast) {
           const first = run.db.events().find((x) => x.type === 'run_completed')
           review = reviewText(m, first?.id === e.eventId)
         }

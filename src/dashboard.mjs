@@ -414,6 +414,7 @@ export class RunCatalog {
         selected = {
           ...summaryRow,
           baseRef: data.baseRef ?? null,
+          ...(data.fast ? { fast: true } : {}),
           ...(data.hasChanges !== undefined && { hasChanges: Boolean(data.hasChanges) }),
           ...(data.deliveryConfig && { deliveryConfig: data.deliveryConfig }),
           // A cold read resolves deliveryConfig without the host default, so only a live run can be compared with it.
@@ -605,6 +606,7 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
       .prepare(
         `SELECT mode,diagnostic,ref AS integrationRef,baseSha,tipSha AS verifiedSha,
         json_extract(manifest, '$.baseRef') AS baseRef,
+        json_extract(manifest, '$.fast') AS fast,
         json_extract(manifest, '$.delivery') AS deliveryJson,
         json_extract(manifest, '$.maxWorkers') AS maxWorkers,
         json_extract(manifest, '$.integration.mode') AS integrationMode, CASE WHEN json_type(manifest,'$.reviewGate') IS NOT NULL THEN manifest END AS manifestJson, policyHash FROM run
@@ -642,7 +644,7 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
       counts.CANCELLED -= supersessions.size
     }
     // Use the writer's current-candidate rules; a historical verification or a Git receipt alone is insufficient.
-    const { integrationMode, manifestJson, policyHash, baseSha, deliveryJson, ...fields } = run
+    const { integrationMode, manifestJson, policyHash, baseSha, deliveryJson, fast, ...fields } = run
     const deliveryConfig = readDeliveryConfig(db, deliveryJson ? JSON.parse(deliveryJson) : undefined)
     const delivery = readDeliveryState(db, run.verifiedSha)
     const finalVerification = readFinalVerification(db)
@@ -656,6 +658,7 @@ export function readLedger(file, entry, detail, globalLimit, agents = {}, now = 
     const rawMaxWorkers = readWorkerLimit(db, run.maxWorkers)
     const result = {
       ...fields,
+      ...(fast ? { fast: true } : {}),
       hasChanges: Boolean(run.verifiedSha && baseSha && run.verifiedSha !== baseSha),
       deliveryConfig,
       delivery,

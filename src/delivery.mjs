@@ -2,6 +2,7 @@ import * as git from './git.mjs'
 import { runGh, runGhText } from './tracker.mjs'
 
 export const DELIVERY_MODES = Object.freeze(['manual', 'pr', 'merge-ff'])
+export const DELIVERY_FALLBACKS = Object.freeze(['pr', 'none'])
 export const PR_PROVIDERS = Object.freeze(['auto', 'github', 'gitlab'])
 
 function errorText(err) {

@@ -115,6 +115,16 @@ const sourceKind = 'dsh-agent-teams'
 const commandSource = 'dsh-agent-teams-command'
 // /dag alone or followed by whitespace; /dagger and mid-sentence mentions do not count.
 const commandPattern = /^\/dag(?=$|\s)/u
+export const fastUsage = '/dag fast <goal>'
+
+export function parseFastCommand(command, { hasAttachments = false } = {}) {
+  if (typeof command !== 'string' || !/^fast(?=$|\s)/u.test(command)) return undefined
+  const goal = command.slice(4).trim()
+  if ((!goal && !hasAttachments) || goal.length > 8000 || goal.includes('\0')) {
+    return { error: 'Usage: ' + fastUsage + ' (goal: 1–8000 characters)' }
+  }
+  return { goal }
+}
 
 // How the captain verifies tickets: verify is optional and off by default unless
 // explicitly requested; profile checks are listed by ID, and manifest checks are
@@ -231,6 +241,7 @@ export function captainSection({
     'Worker duration and inactivity warnings are diagnostic only. Inspect the ticket before intervening. Use dag_stop(runId,id) to revoke and stop just one worker while other tickets continue. Pending Git or cleanup work retains its slot and workspace even after stop returns; wait for that runner to exit before any retry. Then retry in the retained worktree only after termination is confirmed; when it is unconfirmed, use dag_retry with isolated:true. A stopped attempt cannot submit a late completion.',
     'Explicit Agent Teams execution (/dag) always uses dag_run for one or more tickets, even for a small change; /dag carries the built-in captain orchestration workflow so no separate auto-dag skill is required. An ordinary request outside Agent Teams can stay direct. A quoted command, discussion, refusal, or draft-only request is not consent to start work (do not edit files or call dag_run when only discussing or previewing).',
     'Workflow templates are opt-in. Use dag_template only when the user explicitly selects one, for example ' + templateUsage + '. It drafts ordinary tickets without dispatching; normal approval still applies.',
+    'Fast mode (' + fastUsage + ') is opt-in and user-authorized only: it runs a single code ticket directly in a worktree without Plan Review or independent final verification, fast-forward merges back into the current branch on completion (retaining the local integration branch and worktree without pushing if merge fails), and cleans up the worktree after a successful merge.',
     'Before submitting a DAG, use dag_preset_subagent only for necessary read-only investigation, such as mapping dependencies and files, not implementation, running tests, or final verification. Have the investigator return evidence first. Do not use native subagent tools to bypass the DAG. Once a plan is submitted, all implementation, tests, independent verification and repairs are tickets in that run.' +
       (presetLines.length ? '\nCurrent agent preset templates:\n' + presetLines.join('\n') : ''),
     'As captain, coordinate rather than investigating or implementing yourself. Use the investigation report to specify tickets with id, title, self-contained prompt, genuine depends_on, acceptance, files, agent' +
@@ -266,21 +277,48 @@ export function captainSection({
 
 // Only an explicit /dag command in the latest user message injects the captain directive.
 function invocation(messages) {
-  const last = [...(messages ?? [])].reverse().find((m) => m?.source?.kind === 'user')
+  const list = Array.isArray(messages) ? messages : []
+  let userIndex = -1
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (list[i]?.source?.kind === 'user') {
+      userIndex = i
+      break
+    }
+  }
+  const last = userIndex >= 0 ? list[userIndex] : undefined
   const text = last?.content?.find((block) => block?.type === 'text')?.text?.trim() ?? ''
   if (commandPattern.test(text)) {
     const goal = text.slice(4).trim()
     const hasAttachments = Array.isArray(last?.content) && last.content.some((block) => block && block.type !== 'text')
-    return { trigger: 'the /dag command', goal, hasAttachments, workflow: parseTemplateCommand(goal) }
+    const fast = parseFastCommand(goal, { hasAttachments })
+    const workflow = fast ? undefined : parseTemplateCommand(goal)
+    const turnKey = userIndex + ':' + (last?.id ? 'id:' + last.id : 'text:' + text + ':' + (hasAttachments ? '1' : '0'))
+    return { trigger: 'the /dag command', goal, hasAttachments, workflow, fast, turnKey }
   }
   return undefined
 }
 
-function commandDirective({ trigger, goal, hasAttachments, workflow }, checks) {
+function commandDirective({ trigger, goal, hasAttachments, workflow, fast }, checks) {
+  if (fast?.error) return 'The fast mode command is invalid. Show this usage and do not start or stage a run: ' + fast.error
   if (workflow?.error) return 'The workflow template command is invalid. Show this usage and do not start or stage a run: ' + workflow.error
   const attachmentNote = hasAttachments
     ? 'Attachments: DAG workers run in isolated subagent sessions and cannot directly view captain chat attachments. Distill essential details from the attached images/files into spec_snapshot and ticket prompts, and include readable local paths when a worker needs direct inspection. With import_from, use prompt_append instead of rewriting an imported prompt.'
     : ''
+  if (fast) {
+    return [
+      'The user explicitly activated dsh-agent-teams fast mode (/dag fast). Follow this minimal single-ticket fast workflow:',
+      '1. Immediate Single-Step Dispatch: Call dag_run immediately on your VERY FIRST step using the user goal and conversation context. Do NOT explore the repository, read files, run shell commands, call dag_preset_subagent, or write .scratch/ spec files first—the worker will inspect and edit files in its own worktree. Do NOT split into multiple tickets, use models fan-out, or add manifest checks, ticket verify, review_gate, or final_verifier. If the user asks only to discuss or preview without executing, reply with a text draft without calling dag_run.',
+      '2. Distill Context into One Code Ticket: Package the goal together with essential context, file paths, or attachment details from this conversation into ONE self-contained code-committing ticket (choose the single best code preset such as implementer, debugger, frontend, or scribe; never a read-only preset or verifier). Inside the ticket prompt, instruct the worker to run relevant targeted tests/checks and review `git diff` in its worktree before committing with `DAG-Outcome: done`.',
+      '3. Immediate Start & Local Auto-Merge: Omit base_ref so the plugin automatically branches from and fast-forward merges back into the current checked-out branch (set base_ref only if the user explicitly named another target branch). Pass `fast: true` (or let the plugin apply fast defaults) and a stable runId to dag_run; it starts immediately in mode "active" without Plan Review or independent final verification. On completion, the plugin fast-forward merges locally and cleans up the worktree; if fast-forward merge is blocked, it retains both the local integration branch and worktree without pushing or creating a PR.',
+      '4. Wait for Notifications: After dag_run starts, briefly report the runId and single ticket summary to the user and end the turn to wait for completion and delivery notifications (do not manually run git merge while automatic merge-ff is pending).',
+      attachmentNote,
+      fast.goal
+        ? 'Goal: ' + fast.goal
+        : 'Goal: inspect the attached images/files to determine the single-ticket task, and clarify with the user only if critical intent remains unclear.',
+    ]
+      .filter(Boolean)
+      .join('\n')
+  }
   if (workflow) return [
     'The user explicitly selected the ' + workflow.template + ' workflow template. Use dag_template to draft the stages, not a new plan from scratch.',
     'Captain workflow: orchestrate only (do not investigate code, edit product files, run verification or repair yourself). Delegate read-only investigation via dag_preset_subagent before submitting if evidence is missing; never use native subagent/subagent_fork to bypass the DAG. If the user only asks to preview or not execute, show a text draft without writing files or calling dag_run.',
@@ -409,6 +447,7 @@ export function apply(ctx, config = {}, { importer = importTickets, reporter = w
   const investigators = new Map()
   const submitting = new Set()
   const submitted = new Set()
+  const fastGrants = new Map()
   const usageStream = new UsageStream()
   ctx.on('agent/assistant-stream', ({ agent, frame }) => {
     try { usageStream.observe(agent, frame) }
@@ -428,7 +467,10 @@ export function apply(ctx, config = {}, { importer = importTickets, reporter = w
   })
   ctx.on('agent/error', (payload) => fallbacks.onError(payload))
   ctx.on('agent/status', (payload) => fallbacks.onStatus(payload))
-  ctx.on('agent/disposed', ({ agent }) => fallbacks.unregister(agent?.id))
+  ctx.on('agent/disposed', ({ agent }) => {
+    fallbacks.unregister(agent?.id)
+    fastGrants.delete(agent?.id)
+  })
 
   async function captain(parentId) {
     if (closing) throw new Error('DAG plugin is stopping')
@@ -753,7 +795,21 @@ export function apply(ctx, config = {}, { importer = importTickets, reporter = w
         return { kind: 'reject' }
       return decision
     }
+    const hasUserMessage = Array.isArray(messages) && messages.some((m) => m?.source?.kind === 'user')
     const invoked = invocation(messages)
+    if (invoked?.fast && !invoked.fast.error) {
+      const existing = fastGrants.get(agent.id)
+      if (!existing || existing.turnKey !== invoked.turnKey || (turn !== undefined && existing.turn !== turn)) {
+        fastGrants.set(agent.id, { turn, turnKey: invoked.turnKey, usedRunId: null, usedSpecId: null })
+      }
+    } else if (hasUserMessage) {
+      fastGrants.delete(agent.id)
+    } else if (turn !== undefined) {
+      const existing = fastGrants.get(agent.id)
+      if (existing && existing.turn !== undefined && existing.turn !== turn) {
+        fastGrants.delete(agent.id)
+      }
+    }
     if (invoked === undefined) return decision
     return {
       ...decision,
@@ -879,17 +935,46 @@ export function apply(ctx, config = {}, { importer = importTickets, reporter = w
             if (submitting.has(agent.id)) throw new Error('This captain is already submitting a DAG')
             submitting.add(agent.id)
             try {
-              const prepared = prepareFinalPlan(manifest, settings().agents)
+              const grant = fastGrants.get(agent.id)
+              const reqSpecId =
+                manifest && typeof manifest === 'object' && !Array.isArray(manifest)
+                  ? (manifest.specId ?? manifest.spec_id)
+                  : undefined
+              const fastAuthorized = Boolean(
+                grant &&
+                  (grant.usedRunId === null ||
+                    (request.runId !== undefined && grant.usedRunId === request.runId) ||
+                    (request.runId === undefined && reqSpecId !== undefined && grant.usedSpecId === reqSpecId)),
+              )
+              const effectiveManifest =
+                fastAuthorized && manifest && typeof manifest === 'object' && !Array.isArray(manifest) && manifest.fast !== false
+                  ? {
+                      ...manifest,
+                      fast: true,
+                      ...(manifest.baseRef === undefined && manifest.base_ref === undefined ? { base_ref: 'HEAD' } : {}),
+                    }
+                  : manifest
+              const prepared = prepareFinalPlan(effectiveManifest, settings().agents)
               // An unmarked request may be replaying a frozen pre-verification
               // run. Only the coordinator, with the stored manifest and check
               // registry in hand, can accept that replay.
-              const canReplayLegacy = Array.isArray(manifest?.tickets) &&
-                !Object.hasOwn(manifest, 'finalVerification') && !Object.hasOwn(manifest, 'final_verification') &&
-                !manifest.tickets.some(ticket =>
+              const canReplayLegacy =
+                !prepared?.fast &&
+                Array.isArray(effectiveManifest?.tickets) &&
+                !Object.hasOwn(effectiveManifest, 'finalVerification') &&
+                !Object.hasOwn(effectiveManifest, 'final_verification') &&
+                !effectiveManifest.tickets.some(ticket =>
                   Object.hasOwn(ticket, 'finalVerifier') || Object.hasOwn(ticket, 'final_verifier'))
               const result = await coordinator.start({
-                ...request, manifest: prepared, ...(canReplayLegacy && { legacyInput: manifest }),
+                ...request,
+                manifest: prepared,
+                ...(fastAuthorized && prepared?.fast === true ? { fastAuthorized: true } : {}),
+                ...(canReplayLegacy && { legacyInput: effectiveManifest }),
               })
+              if (fastAuthorized && prepared?.fast === true && grant && grant.usedRunId === null) {
+                grant.usedRunId = result.runId ?? request.runId ?? null
+                grant.usedSpecId = result.specId ?? reqSpecId ?? null
+              }
               submitted.add(agent.id)
               const out = JSON.parse(JSON.stringify(result))
               if (importWarnings?.length) {
@@ -1306,12 +1391,14 @@ export function apply(ctx, config = {}, { importer = importTickets, reporter = w
         scope.commands.register({
           name: 'dag',
           description: 'run a goal as an Agent Teams ticket DAG (you become the captain)',
-          input: { hint: '<goal> | template <' + templateNames + '> <goal>', attachments: true },
+          input: { hint: '<goal> | fast <goal> | template <' + templateNames + '> <goal>', attachments: true },
           handler(invocation) {
             const goal = invocation.rawInput.trim()
             const attachments = Array.isArray(invocation.attachments) ? invocation.attachments : []
             if (!goal && attachments.length === 0) return { kind: 'error', text: 'Usage: /dag <goal>' }
-            const workflow = goal ? parseTemplateCommand(goal) : undefined
+            const fast = goal ? parseFastCommand(goal, { hasAttachments: attachments.length > 0 }) : undefined
+            if (fast?.error) return { kind: 'error', text: fast.error }
+            const workflow = !fast && goal ? parseTemplateCommand(goal) : undefined
             if (workflow?.error) return { kind: 'error', text: workflow.error }
             invocation.agent.followup(
               createUserMessage({
@@ -1319,9 +1406,14 @@ export function apply(ctx, config = {}, { importer = importTickets, reporter = w
                 source: { kind: 'user' },
               }),
             )
-            return { kind: 'success', text: workflow
-              ? 'Agent Teams activated: the captain will draft the ' + workflow.template + ' workflow.'
-              : 'Agent Teams activated: the captain will split the goal into tickets.' }
+            return {
+              kind: 'success',
+              text: fast
+                ? 'Agent Teams fast mode activated: the captain will run a single-ticket worktree and fast-forward merge on completion.'
+                : workflow
+                  ? 'Agent Teams activated: the captain will draft the ' + workflow.template + ' workflow.'
+                  : 'Agent Teams activated: the captain will split the goal into tickets.',
+            }
           },
         }),
       'dsh-agent-teams: /dag command',
