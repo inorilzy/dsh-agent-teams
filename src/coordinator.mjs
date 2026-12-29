@@ -1508,26 +1508,9 @@ export class Coordinator {
   }
   async _reclaimAbandonedCandidate(run, repo, sha) {
     if (!sha || run.db.intents().some((other) => other.candidateSha === sha)) return
-    const env = { ...process.env, GIT_TERMINAL_PROMPT: '0' }
-    for (const key of [
-      'GIT_DIR',
-      'GIT_WORK_TREE',
-      'GIT_COMMON_DIR',
-      'GIT_INDEX_FILE',
-      'GIT_NAMESPACE',
-      'GIT_OBJECT_DIRECTORY',
-      'GIT_ALTERNATE_OBJECT_DIRECTORIES',
-      'GIT_PREFIX',
-    ])
-      delete env[key]
     let kept = false
     try {
-      const program = await git.gitProgram(env)
-      const { stdout } = await execFileAsync(program, ['worktree', 'list', '--porcelain', '-z'], {
-        cwd: repo.root,
-        env,
-        windowsHide: true,
-      })
+      const stdout = await git.worktreePorcelain(repo)
       const candidatesRoot = await realpath(join(run.root, 'candidates')).catch(() => null)
       for (const rec of stdout.split('\0\0')) {
         const fields = rec.split('\0')
