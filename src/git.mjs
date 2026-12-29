@@ -234,6 +234,45 @@ async function abandonIncompleteWorktree(repo, wt) {
   return true
 }
 
+// Git 2.36 added -z to worktree list. Its older line-oriented output cannot
+// unambiguously represent every pathname or multi-line reason. Validate the
+// record shape and registration count before any ownership/cleanup decision;
+// fail closed rather than interpret an ambiguous old-Git listing.
+export async function worktreePorcelain(repo) {
+  try {
+    return await git(repo, 'worktree', 'list', '--porcelain', '-z')
+  } catch (err) {
+    if (err.code !== 129) throw err
+  }
+  let out = await git(repo, 'worktree', 'list', '--porcelain')
+  if (process.platform === 'win32') out = out.replace(/\r\n/g, '\n')
+  const invalid = 'Ambiguous legacy worktree list; use Git 2.36+ for these worktrees'
+  verify(out && !/[\r\0]/.test(out), invalid)
+  const records = out.replace(/\n+$/, '').split('\n\n').map((record) => {
+    const fields = record.split('\n')
+    const [path, head, state, ...attributes] = fields
+    verify(path?.startsWith('worktree ') && isAbsolute(path.slice(9)), invalid)
+    if (head === 'bare') {
+      verify(fields.length === 2, invalid)
+    } else {
+      verify(head?.startsWith('HEAD ') && oidPattern.test(head.slice(5)), invalid)
+      verify(state === 'detached' || /^branch refs\/heads\/[^\s]+$/.test(state ?? ''), invalid)
+      const flags = attributes.map((field) => /^(locked|prunable)(?: .*)?$/.exec(field)?.[1])
+      verify(flags.every(Boolean) && new Set(flags).size === flags.length, invalid)
+    }
+    return fields.join('\0')
+  })
+  const commonDir = typeof repo === 'object' && repo?.commonDir
+    ? repo.commonDir
+    : (await repoInfo(rootOf(repo))).commonDir
+  const registrations = await readdir(join(commonDir, 'worktrees'), { withFileTypes: true }).catch((err) => {
+    if (err.code === 'ENOENT') return []
+    throw err
+  })
+  verify(records.length === 1 + registrations.filter((entry) => entry.isDirectory()).length, invalid)
+  return records.join('\0\0') + '\0\0'
+}
+
 function parseWorktreeList(out) {
   const records = []
   let rec = { path: '', branch: '', prunable: false }
@@ -275,7 +314,7 @@ function requestedWorktreeBranch(args) {
 async function pruneStaleWorktreeRegistration(repo, wt, args) {
   let records
   try {
-    records = parseWorktreeList(await git(repo, 'worktree', 'list', '--porcelain', '-z'))
+    records = parseWorktreeList(await worktreePorcelain(repo))
   } catch {
     // list can hit the same commondir race as add; let add report it.
     return
@@ -374,7 +413,7 @@ export async function resolveRef(repo, ref) {
   return commit
 }
 
-/** Existence of an exact local branch. Git 2.43+ separates missing (2) from errors (1). */
+/** Existence of an exact local branch, including on Git older than 2.43. */
 export async function localRefExists(repo, ref) {
   verify(typeof ref === 'string' && ref.startsWith('refs/heads/'), 'Expected a full local branch ref')
   await git(repo, 'check-ref-format', ref)
@@ -383,12 +422,24 @@ export async function localRefExists(repo, ref) {
     return true
   } catch (err) {
     if (err.code === 2) return false
+    // Git 2.43+ distinguishes absence (2) from lookup errors (1). Older
+    // versions reject this fixed, validated invocation with usage exit 129.
+    // Don't turn a modern lookup error into a negative existence result.
+    if (err.code !== 129) throw err
+  }
+  try {
+    await git(repo, 'show-ref', '--verify', '--quiet', ref)
+    return true
+  } catch (err) {
+    // Legacy exact lookup silently exits 1 for a missing ref. Preserve
+    // diagnostics (and any other exit code) rather than hiding Git failures.
+    if (err.code === 1 && err.stderr === '' && err.stdout === '') return false
     throw err
   }
 }
 
 async function requireUnoccupied(repo, ref) {
-  const entries = (await git(repo, 'worktree', 'list', '--porcelain', '-z')).split('\0')
+  const entries = (await worktreePorcelain(repo)).split('\0')
   verify(!entries.includes('branch ' + ref), 'Integration target is checked out in a worktree: ' + ref)
 }
 
@@ -946,7 +997,7 @@ function inside(root, path) {
 
 async function worktreeList(repo) {
   const entries = []
-  for (const record of (await git(repo, 'worktree', 'list', '--porcelain', '-z')).split('\0\0')) {
+  for (const record of (await worktreePorcelain(repo)).split('\0\0')) {
     const fields = record.split('\0').filter(Boolean)
     const path = fields.find((f) => f.startsWith('worktree '))?.slice('worktree '.length)
     if (!path) continue
@@ -1034,7 +1085,7 @@ export async function fastForwardToBase(repo, { targetRef, baseRef, expectedSha,
   }
   const baseTip = await resolveRef(repo, baseBranchRef)
   const alreadyMerged = baseTip === tip || (await isAncestor(repo, tip, baseTip))
-  const worktrees = parseWorktreeList(await git(repo, 'worktree', 'list', '--porcelain', '-z'))
+  const worktrees = parseWorktreeList(await worktreePorcelain(repo))
   if (!alreadyMerged) {
     if (!(await isAncestor(repo, baseTip, tip))) {
       return {
@@ -1085,7 +1136,7 @@ export async function fastForwardToBase(repo, { targetRef, baseRef, expectedSha,
   let branchDeleted = false
   let branchDeleteSkippedReason = null
   if (deleteTarget) {
-    const freshWorktrees = parseWorktreeList(await git(repo, 'worktree', 'list', '--porcelain', '-z'))
+    const freshWorktrees = parseWorktreeList(await worktreePorcelain(repo))
     if (freshWorktrees.some((w) => w.branch === targetRef)) {
       branchDeleteSkippedReason = '集成分支正在其他工作树中检出，已保留'
     } else {
@@ -1492,7 +1543,7 @@ export async function sweepCheckouts(repo, runRoot, { retiredVerifiers = new Map
 /** HEAD commits of every registered worktree of the repository, main one included. */
 async function worktreeHeads(repo) {
   const heads = new Set()
-  for (const record of (await git(repo, 'worktree', 'list', '--porcelain', '-z')).split('\0\0')) {
+  for (const record of (await worktreePorcelain(repo)).split('\0\0')) {
     const head = record.split('\0').find((f) => f.startsWith('HEAD '))?.slice('HEAD '.length)
     if (head && oidPattern.test(head)) heads.add(head)
   }
