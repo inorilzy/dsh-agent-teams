@@ -98,6 +98,7 @@ function makeApprovalEndpoint(getLlm = () => llm, customApprove) {
 }
 
 function makeHostHarness(extraConfig = {}) {
+  const { agentPresets, ...pluginConfig } = extraConfig
   const tools = new Map()
   const events = new Map()
   const sections = []
@@ -127,6 +128,7 @@ function makeHostHarness(extraConfig = {}) {
     },
     get(service) {
       if (service === 'llm') return llm
+      if (service === 'agentPresets') return agentPresets
       return undefined
     },
     tools: {
@@ -171,7 +173,7 @@ function makeHostHarness(extraConfig = {}) {
       },
     },
   }
-  apply(ctx, { checks: {}, ...extraConfig })
+  apply(ctx, { checks: {}, ...pluginConfig })
   return {
     ctx,
     coordOpts,
@@ -583,7 +585,7 @@ test('tools/pre-execute reads readOnly from children/<childId>.json and enforces
   h.activations.at(-1).handle.resolve({ stopReason: 'completed', output: [] })
 
   // Writable DAG worker is still allowed to edit files and run shell commands, but cannot spawn subagents.
-  for (const name of ['write', 'edit', 'pwsh', 'bash']) {
+  for (const name of ['write', 'edit', 'pwsh', 'bash', 'run_code']) {
     const res = await preExecute({ agent: codeChild, name }, async () => ({ kind: 'allow' }))
     assert.equal(res.kind, 'allow', 'writable worker should allow ' + name)
   }
@@ -892,5 +894,134 @@ test('POST /api/agent-teams.approve with cloneOf expands sibling workers end-to-
   } finally {
     for (const p of pending) p.resolveResult({ ok: false, detail: 'cancelled' })
     await coordinator.close()
+  }
+})
+
+function mockNativePresetRegistry({ brokenId } = {}) {
+  const definitions = new Map()
+  return {
+    definitions,
+    async register(definition) {
+      assert.equal(definitions.has(definition.id), false)
+      definitions.set(definition.id, definition)
+      return async () => { definitions.delete(definition.id) }
+    },
+    async resolve(id) {
+      assert.ok(definitions.has(id), 'preset must exist before selection')
+      return id === brokenId ? { id, broken: 'native composition unavailable' } : { id }
+    },
+  }
+}
+
+test('PTC parent dispatches a read-only worker with a native allowlisted preset', async (t) => {
+  const dir = makeTempDir(t, 'dag-ptc-native-ro-')
+  const registry = mockNativePresetRegistry()
+  const h = makeHostHarness({ agentPresets: registry })
+  h.root.session.header.agentPreset = 'ptc'
+  try {
+    const handle = await h.coordOpts.launch({
+      parentId: 'root', childId: randomUUID(), cwd: dir, prompt: 'Inspect files',
+      readOnly: true, signal: new AbortController().signal, runId: 'r-ptc', ticketId: 'REV', attempt: 1,
+    })
+    const spec = h.activations.at(-1)
+    spec.handle.resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'review done' }] })
+    await handle.result
+    assert.equal(spec.agentPreset, 'dsh-agent-teams-readonly-worker')
+    const definition = registry.definitions.get(spec.agentPreset)
+    const native = definition.plugins.find(row => row.name === '@deepseek-ai/dsh-tool-registry-native')
+    assert.deepEqual(native.config.allow, ['read', 'read_image', 'glob', 'grep', 'web_search', 'web_fetch', 'dag_ask', 'dag_reply', 'dag_mailbox', 'dag_artifact'])
+    assert.equal(definition.plugins.some(row => row.name.includes('registry-ptc')), false)
+    const fileTools = definition.plugins.find(row => row.name === '@deepseek-ai/dsh-tool-fs')
+    assert.equal(fileTools.config.write, false)
+    assert.equal(fileTools.config.edit, false)
+    assert.equal(fileTools.config.applyPatch, false)
+    const ordinary = await h.coordOpts.launch({
+      parentId: 'root', childId: randomUUID(), cwd: dir, prompt: 'Implement changes',
+      readOnly: false, signal: new AbortController().signal, runId: 'r-ptc', ticketId: 'CODE', attempt: 1,
+    })
+    const code = h.activations.at(-1)
+    code.handle.resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'done' }] })
+    await ordinary.result
+    assert.equal(Object.hasOwn(code, 'agentPreset'), false, 'code worker must inherit the parent preset')
+  } finally {
+    const dispose = await h.close()
+    if (typeof dispose === 'function') await dispose()
+  }
+  assert.equal(registry.definitions.size, 0, 'preset leases must be released on disposal')
+})
+
+test('pre-DAG investigator selects native tools without DAG communication or execution tools', async () => {
+  const registry = mockNativePresetRegistry()
+  const h = makeHostHarness({ agentPresets: registry })
+  h.root.session.header.agentPreset = 'ptc'
+  try {
+    await h.tools.get('dag_preset_subagent').execute(
+      { preset: 'explorer', description: 'Inspect source', prompt: 'Locate the relevant file' },
+      { agent: h.root, signal: new AbortController().signal },
+    )
+    const spec = h.activations.at(-1)
+    spec.handle.resolve({ stopReason: 'completed', output: [] })
+    assert.equal(spec.agentPreset, 'dsh-agent-teams-readonly-investigation')
+    const definition = registry.definitions.get(spec.agentPreset)
+    const native = definition.plugins.find(row => row.name === '@deepseek-ai/dsh-tool-registry-native')
+    assert.deepEqual(native.config.allow, ['read', 'read_image', 'glob', 'grep', 'web_search', 'web_fetch'])
+  } finally {
+    const dispose = await h.close()
+    if (typeof dispose === 'function') await dispose()
+  }
+})
+
+test('a broken read-only native composition fails before launching a worker', async (t) => {
+  const dir = makeTempDir(t, 'dag-ptc-native-broken-')
+  const h = makeHostHarness({ agentPresets: mockNativePresetRegistry({ brokenId: 'dsh-agent-teams-readonly-worker' }) })
+  try {
+    await assert.rejects(h.coordOpts.launch({
+      parentId: 'root', childId: randomUUID(), cwd: dir, prompt: 'Read files',
+      readOnly: true, signal: new AbortController().signal, runId: 'r-ptc', ticketId: 'REV', attempt: 1,
+    }), /native read-only preset|read-only native preset/i)
+    assert.equal(h.activations.length, 0)
+  } finally {
+    for (const activation of h.activations) activation.handle.resolve({ stopReason: 'completed', output: [] })
+    const dispose = await h.close()
+    if (typeof dispose === 'function') await dispose()
+  }
+})
+
+test('native preset registration is shared even through different context service facades', async () => {
+  const { createReadOnlyPresets } = await import('../src/readonly-presets.mjs')
+  const registry = mockNativePresetRegistry()
+  const facade = () => ({ register: registry.register, resolve: registry.resolve })
+  const ctx = { get: () => facade(), inject: (_services, callback) => callback({ get: () => facade() }) }
+  const presets = createReadOnlyPresets(ctx, { worker: ['read'], investigation: ['read'] })
+  try {
+    assert.deepEqual(await presets.options('worker'), { agentPreset: 'dsh-agent-teams-readonly-worker' })
+    assert.deepEqual(await presets.options('investigation'), { agentPreset: 'dsh-agent-teams-readonly-investigation' })
+    assert.equal(registry.definitions.size, 2)
+  } finally { await presets.dispose() }
+  assert.equal(registry.definitions.size, 0)
+})
+
+test('a legacy read-only PTC worker rejects the next model step after the wrapper is denied', async (t) => {
+  const dir = makeTempDir(t, 'dag-legacy-ptc-')
+  const h = makeHostHarness()
+  const id = randomUUID()
+  try {
+    const handle = await h.coordOpts.launch({
+      parentId: 'root', childId: id, cwd: dir, prompt: 'Read files', readOnly: true,
+      signal: new AbortController().signal, runId: 'r-legacy', ticketId: 'REV', attempt: 1,
+    })
+    const child = { id, session: { header: { id, origin: 'subagent', parentSession: 'root', delegationDepth: 1, cwd: dir } } }
+    h.logs.set(id, { inheritedEventCount: 0, session: child.session.header, events: [{ type: 'subagent/descriptor', data: { label: 'dsh-agent-teams/r-legacy/REV#1' } }] })
+    const denied = await h.events.get('tools/pre-execute')({ agent: child, name: 'run_code' }, async () => ({ kind: 'allow' }))
+    assert.equal(denied.kind, 'deny')
+    const decision = await h.events.get('agent/pre-step')({ agent: child, messages: [], turn: 1, step: 2 }, async () => ({ kind: 'enter' }))
+    assert.equal(decision.kind, 'reject')
+    assert.match(denied.reason, /retry.*native read-only preset/i)
+    h.activations.at(-1).handle.resolve({ stopReason: 'completed', output: [] })
+    await handle.result
+  } finally {
+    for (const activation of h.activations) activation.handle.resolve({ stopReason: 'completed', output: [] })
+    const dispose = await h.close()
+    if (typeof dispose === 'function') await dispose()
   }
 })

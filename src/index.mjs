@@ -17,6 +17,7 @@ import {
   validateTicketRoutes,
 } from './dashboard.mjs'
 import { ModelFallbackController } from './fallback.mjs'
+import { createReadOnlyPresets } from './readonly-presets.mjs'
 import { createMailboxDelivery } from './mailbox-delivery.mjs'
 import { parseWorkerOutcome, READ_ONLY_REPORT_LIMIT } from './store.mjs'
 import { UsageStream } from './usage-ledger.mjs'
@@ -444,6 +445,15 @@ export function apply(ctx, config = {}, { importer = importTickets, reporter = w
   })
   const live = new Map()
   const readOnlyChildren = new Set()
+  const readOnlyPresets = createReadOnlyPresets(ctx, { worker: readOnlyWorkerTools, investigation: investigationTools })
+  const incompatiblePtcChildren = new WeakSet()
+  function denyReadOnlyTool(exec, reason) {
+    if (exec.name === 'run_code') {
+      incompatiblePtcChildren.add(exec.agent)
+      reason += ' Incompatible PTC composition. The captain must retry this task with the native read-only preset; do not repeat run_code.'
+    }
+    return { kind: 'deny', reason }
+  }
   const investigators = new Map()
   const submitting = new Set()
   const submitted = new Set()
@@ -552,8 +562,14 @@ export function apply(ctx, config = {}, { importer = importTickets, reporter = w
     if (readOnly) readOnlyChildren.add(childId)
     if (typeof onUsage === 'function') usageStream.register(childId, onUsage)
     try {
+      if (closing || ctx.agents.get(parentId) !== parent) throw new Error('Requires a live captain')
+      signal.throwIfAborted()
+      const presetOptions = readOnly ? await readOnlyPresets.options('worker') : {}
+      if (closing || ctx.agents.get(parentId) !== parent) throw new Error('Requires a live captain')
+      signal.throwIfAborted()
       activation = await ctx.subagents.startActivation({
         provider: 'spawn',
+        ...presetOptions,
         label,
         childId,
         parent,
@@ -784,6 +800,7 @@ export function apply(ctx, config = {}, { importer = importTickets, reporter = w
   // The captain directive rides on the same pre-step hook that fences retired workers.
   ctx.on('agent/pre-step', async ({ agent, messages, turn, step, modelSelection }, next) => {
     usageStream.select(agent, turn, step, modelSelection)
+    if (incompatiblePtcChildren.has(agent)) return { kind: 'reject' }
     if (!(await mayRun(agent))) return { kind: 'reject' }
     const decision = await next()
     if (decision?.kind !== 'enter') return decision
@@ -827,9 +844,9 @@ export function apply(ctx, config = {}, { importer = importTickets, reporter = w
     if (agent && !topLevel(agent)) {
       const identity = investigators.has(agent.id) ? { investigation: true } : await childIdentity(agent)
       if (identity?.investigation && !investigationTools.has(exec.name))
-        return { kind: 'deny', reason: 'Pre-DAG investigation can only read/search files. Put execution or verification in a DAG ticket.' }
+        return denyReadOnlyTool(exec, 'Pre-DAG investigation can only read/search files. Put execution or verification in a DAG ticket.')
       if (identity?.tagged && identity.readOnly && !readOnlyWorkerTools.has(exec.name))
-        return { kind: 'deny', reason: readOnlyDenyReason }
+        return denyReadOnlyTool(exec, readOnlyDenyReason)
       if (identity?.tagged && nativeSpawnTools.has(exec.name))
         return { kind: 'deny', reason: 'DAG workers cannot delegate outside their tickets; ask the captain through dag_ask.' }
     } else if (agent && nativeSpawnTools.has(exec.name) && hasSubmitted(agent.id)) {
@@ -839,7 +856,7 @@ export function apply(ctx, config = {}, { importer = importTickets, reporter = w
     if (agent && !topLevel(agent)) {
       const identity = await childIdentity(agent)
       if (identity?.tagged && identity.readOnly && !readOnlyWorkerTools.has(exec.name))
-        return { kind: 'deny', reason: readOnlyDenyReason }
+        return denyReadOnlyTool(exec, readOnlyDenyReason)
     }
     const decision = await next()
     if (decision?.kind !== 'deny' && exec.agent && !topLevel(exec.agent)) {
@@ -1302,6 +1319,10 @@ export function apply(ctx, config = {}, { importer = importTickets, reporter = w
         if (closing) throw new Error('Agent Teams plugin is stopping')
         if (ctx.agents.get(parent.id) !== parent) throw new Error('Requires a live calling agent')
         exec.signal?.throwIfAborted?.()
+        const presetOptions = await readOnlyPresets.options('investigation')
+        if (closing) throw new Error('Agent Teams plugin is stopping')
+        if (ctx.agents.get(parent.id) !== parent) throw new Error('Requires a live calling agent')
+        exec.signal?.throwIfAborted?.()
 
         const instructions = String(spec.instructions ?? '').trim()
         const text = (instructions ? `Role (${presetId}): ${instructions}\n\n` : '') +
@@ -1335,6 +1356,7 @@ export function apply(ctx, config = {}, { importer = importTickets, reporter = w
         try {
           started = await ctx.subagents.startActivation({
             provider: 'spawn',
+            ...presetOptions,
             label,
             childId: reservedId,
             ...(args.name !== undefined && { name: args.name }),
@@ -1428,6 +1450,7 @@ export function apply(ctx, config = {}, { importer = importTickets, reporter = w
       } finally {
         await Promise.allSettled([...live.values()].map((dispose) => dispose()))
         await Promise.allSettled([...notifying.values()])
+        await readOnlyPresets.dispose()
       }
     },
     'dsh-agent-teams: shutdown',
